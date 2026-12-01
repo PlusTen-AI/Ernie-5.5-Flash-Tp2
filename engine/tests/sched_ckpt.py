@@ -4,12 +4,16 @@ through the engine binding like sched_dspark.py (both ranks run the same schedul
   E55_GPU_LOCK=1 E55_TREE=ckpt tools/tp2.sh ckpt python3 engine/tests/sched_ckpt.py
 (--dry: the prompts' token counts and common prefixes only, no engine — one GPU-less container.)
 Serving shapes: 4 slots × 64K, chunk 8192, DSpark block 7, gate 0.3, the KV pool sized as the server sizes it (room
-left − 15 GiB), checkpoints 8 a slot every 8192 tokens. A ≈ 32.9K-token prompt (thinking on) runs first (64 greedy
-tokens); then, on the same scheduler:
+left − 15 GiB), checkpoints every 8192 tokens and before each prompt's last row, 5 a slot (--ck; the turn fills them:
+8,192 … 32,768 and len − 1). A ≈ 32.9K-token prompt (thinking on) runs first (64 greedy tokens); then, on the same
+scheduler:
+  (0) the same prompt again: the checkpoint at len − 1 restored, the last row read alone
   (a) the next turn as a client sends it without the last reply's reasoning (the template's empty think block): the
-      prompt-end checkpoint restored — its time to first token through the scheduler is the measured number
+      first prompt's len − 1 checkpoint restored; the slot is at its cap, so its checkpoint before the last row is
+      saved over the one at 8,192 (the lowest of the equal gaps; never the newest) — the engine keeps that entry's
+      chunks
   (b) the first prompt with one token changed at 20,000: the periodic checkpoint at 16,384 restored
-  (c) the first prompt changed at 12,000 while slot 0 is busy: an empty slot copies slot 0's checkpoint at 8,192
+  (c) the first prompt changed at 18,000 while slot 0 is busy: an empty slot copies slot 0's checkpoint at 16,384
 Each is served again from 0 on a fresh scheduler (no checkpoints, the same slot): the last prompt row's logits, the 64
 greedy DSpark tokens and every round's drafts, emitted tokens and verify logits (all rows) must be bitwise equal."""
 import argparse
@@ -40,6 +44,7 @@ ap.add_argument("--gate", type=float, default=0.3)
 ap.add_argument("--reserve", type=float, default=15.0, help="server.memory_free_gib")
 ap.add_argument("--tokens", type=int, default=32900, help="the first prompt's length (about)")
 ap.add_argument("--gen", type=int, default=64)
+ap.add_argument("--ck", type=int, default=5, help="server.checkpoints (5: case (a) saves at the cap)")
 ap.add_argument("--dry", action="store_true")
 a = ap.parse_args()
 R0 = a.rank == 0
@@ -101,7 +106,7 @@ def edited(at):
     return p
 
 
-P3, P4 = edited(20000), edited(12000)
+P3, P4 = edited(20000), edited(18000)
 
 
 def lcp(x, y):
@@ -112,7 +117,7 @@ def lcp(x, y):
 
 
 say(f"[prompts] P1 {len(P1):,} tokens ({n} entries) · P2 (next turn, reasoning dropped) {len(P2):,} · common prefix "
-    f"{lcp(P1, P2):,} · P3 / P4 = P1 edited at 20,000 / 12,000")
+    f"{lcp(P1, P2):,} · P3 / P4 = P1 edited at 20,000 / 18,000")
 if a.dry:
     sys.exit(0)
 
@@ -198,7 +203,7 @@ def sched(ck):
         kv = KvGuard(E, a.ctx, 32768, 4.0)
         kv.poll_s = float("inf")
     return Scheduler(tap, chat.eos, a.slots, a.ctx, a.chunk, think_end=chat.think_end, loop_guard=True, block=a.block,
-                     gate=a.gate, kv=kv, checkpoints=8 if ck else 0, checkpoint_every=8192)
+                     gate=a.gate, kv=kv, checkpoints=a.ck if ck else 0, checkpoint_every=8192)
 
 
 def cks(s, i):
@@ -211,10 +216,13 @@ S = sched(True)
 t = time.time()
 r1, out1, _ = serve(S, P1)
 desc, by, ch = cks(S, 0)
+pos = lambda i: sorted(p for p, _ in S.slots[i].ck.values())  # noqa: E731
+L1, L2 = len(P1), len(P2)
+allok = pos(0) == [8192, 16384, 24576, 32768, L1 - 1]  # the rule's places (P1: 32,770 … 40,960 tokens)
 say(f"[turn 1] P1 {len(P1):,} tokens from 0: first token {r1.t_first - r1.t0:.2f} s · {len(out1)} tokens · slot 0 "
     f"checkpoints: {desc} · per slot {by / 2**20:.2f} MiB in {ch} chunks ({ch * 2} MiB of the pool)")
-CASES = [("a", "next turn, last reasoning dropped", P2, ()), ("b", "edit at 20,000", P3, ()),
-         ("c", "edit at 12,000, slot 0 busy", P4, (0,))]
+CASES = [("0", "the same prompt again", P1, ()), ("a", "next turn, last reasoning dropped", P2, ()),
+         ("b", "edit at 20,000", P3, ()), ("c", "edit at 18,000, slot 0 busy", P4, (0,))]
 res = {}
 for key, what, P, busy in CASES:
     r, out, rec = serve(S, P, busy)
@@ -225,7 +233,10 @@ for key, what, P, busy in CASES:
     if key == "a":
         d, by, ch = cks(S, r.slot.i)
         say(f"[a] slot {r.slot.i} checkpoints now: {d} · {by / 2**20:.2f} MiB in {ch} chunks")
-allok = True
+        # at the cap: L2 − 1 saved over 8,192 (equal gaps → the lowest; the newest, L1 − 1, kept)
+        allok &= pos(r.slot.i) == [16384, 24576, 32768, L1 - 1, L2 - 1]
+    allok &= r.cached == {"0": L1 - 1, "a": L1 - 1, "b": 16384, "c": 16384}[key]
+say(f"[ckpt] checkpoint places and reuse as the rule says: {'yes' if allok else 'NO'}")
 for key, what, P, busy in CASES:
     Sr = sched(False)
     r, out, rec = serve(Sr, P, busy)

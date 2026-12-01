@@ -160,7 +160,8 @@ class Engine {
   int ckpt_cap() const { return ck_.empty() ? 0 : int(ck_[0].size()); }
   size_t ckpt_bytes(long pos) const;  // one checkpoint at history pos
   size_t ckpt_need(long pos) const { return KvPool::chunks_for(ckpt_bytes(pos)); }  // pool chunks it maps
-  bool ckpt_save(int slot, int k);     // entry k ← the slot's state at its history; false: too few free chunks
+  bool ckpt_save(int slot, int k);     // entry k ← the slot's state at its history (over the one it holds: its chunks
+                                       // kept); false: too few free chunks (the entry emptied)
   void ckpt_restore(int slot, int k);  // the slot back to entry k's position
   bool ckpt_copy(int dst, int src, int k);  // false (nothing changed): the pool cannot hold dst's rows
   void ckpt_drop(int slot, int k);

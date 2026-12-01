@@ -1,4 +1,4 @@
-// weights.h — tensor table + this rank's slice of each tensor (host bytes), same rules as tools/tp_plan.py:
+// weights.h — tensor table + this rank's slice of each tensor (host bytes), the rules tools/tensor_table.py writes:
 //   rep | col (dim0 halves) | row (dim1 halves) | seg:a,b,c (dim0 segments, each halved) | own:r | skip
 #pragma once
 #include <cstdint>

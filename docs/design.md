@@ -10,7 +10,7 @@ The model's math is [model.md](model.md). This page is how the engine computes i
 | routed experts | MXFP4 (e2m1 + UE8M0 per 32) | `kernels/moe/moe.cu`: W4A8 — activations MXFP8 (e4m3, UE8M0 per 32), `kind::mxf8f6f4` e2m1 × e4m3 |
 | DSA indexer | MXFP4 query and keys | `kernels/attn/dsa.cu`: `kind::mxf8f6f4` e2m1 × e2m1 |
 | KV caches | HCA: e4m3 (UE8M0 per 64) + bf16 rope · DSA: e4m3 (pow2 per 128) + bf16 rope | attention dequantizes rows to bf16 (exact) and runs bf16 tensor cores, fp32 softmax |
-| embedding, lm_head, routers, compressor, indexer wk / weights_proj | bf16 | bf16 tensor cores (`kernels/linear`, from Plus) |
+| embedding, lm_head, routers, compressor, indexer wk / weights_proj | bf16 | bf16 tensor cores (`kernels/linear`) |
 | mHC mixers | fp32 | `kernels/mhc`: fp32 FMAs on CUDA cores in one fixed order (64 chunks), post fused with the next pre |
 
 Every kernel is deterministic and batch-invariant: a row's result is the same chain of operations whatever M is or
@@ -54,7 +54,7 @@ DSA 6 × 724 B — about 4.5 KB per token per rank, so a 1M-token slot is ~4.5 G
 1. **Runs and answers correctly** — every kernel in its native format, NCCL collectives, plain scheduling. One gate:
    the engine against the reference forward ([tools/ref/ernie_ref.py](../tools/ref/ernie_ref.py), written from
    vLLM-ERNIE's code) layer by layer, prefill and the cached decode path ([engine/tests/gate.py](../engine/tests/gate.py)).
-   Then the server (Plus's layer, ERNIE's protocol from the checkpoint).
+   Then the server (the common serving layer, ERNIE's protocol from the checkpoint).
 2. **Speed** — measured first, then: DSpark drafts, RDMA all-reduce on both rails, overlap, PDL, larger GEMM / MoE
    tiles, FP4 indexer at the mxf4nvf4 rate, the indexer's exact threshold pre-filter, HCA compression on a side stream.
 
@@ -89,8 +89,8 @@ DSA 6 × 724 B — about 4.5 KB per token per rank, so a 1M-token slot is ~4.5 G
   sampling with the position's own counter) and a copied token is kept while the draw equals it, so the reply is plain
   decoding's; wide steps are bitwise one-row steps (batch invariance; checked to 64 rows, 140K context). Rounds shared
   by several requests never copy.
-- **Prefix checkpoints** (P146, `[server] checkpoints`): at every prompt's end and every `checkpoint_every` prefill
-  tokens a slot copies what cannot step back — each HCA layer's 128-row window ring, the compressor's open group, the
+- **Prefix checkpoints** (P146, `[server] checkpoints`): before every prompt's last row (which then runs as a 1-row
+  prompt chunk) and every `checkpoint_every` prefill tokens a slot copies what cannot step back — each HCA layer's 128-row window ring, the compressor's open group, the
   draft's context rows — into KV-pool chunks (2.9–21 MiB each); a prompt that leaves the history part-way restores
   the longest checkpoint at or below the common prefix and reads only the rest (bitwise a full prefill's). `decode.dspark = false` serves plain decoding.
 

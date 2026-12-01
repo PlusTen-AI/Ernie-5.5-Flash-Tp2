@@ -684,8 +684,14 @@ void Engine::ckpt_move(int slot, long pos, uint8_t* p, bool save) {
 bool Engine::ckpt_save(int slot, int k) {
   auto& e = ck_.at(slot).at(k);
   const long q = hist_.at(slot);
-  if (e.pos >= 0) ckpt_drop(slot, k);
-  if (ckpt_need(q) > pool_->free_chunks() || !pool_->grow(e.id, ckpt_bytes(q), s_)) return false;
+  // an entry that holds one (the scheduler saves over it at its cap) is overwritten in stream order with its chunks
+  // kept, more mapped only when this one needs them: no unmap / map (and no stream sync) for a slot at the cap — only
+  // a restore or a copy reads an entry, both on this stream. Too few free chunks: the entry is emptied.
+  e.pos = -1;
+  if (!pool_->grow(e.id, ckpt_bytes(q), s_)) {
+    ckpt_drop(slot, k);
+    return false;
+  }
   ckpt_move(slot, q, static_cast<uint8_t*>(pool_->ptr(e.id)), true);
   e.pos = q, e.draft = dsp_ != nullptr;
   return true;

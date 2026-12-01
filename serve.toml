@@ -78,8 +78,9 @@ memory_floor_gib = 4
 # Prefix checkpoints (patches.prefix_ckpt, needs the KV pool): a prompt that leaves a slot's history part-way (the
 # client did not send the last reply's reasoning back, an agent rewrote an earlier message) restores the slot's longest
 # checkpoint at or below the common prefix and reads only the rest, instead of reading from 0 — the same output. A
-# slot takes one at every prompt's end and after a prefill chunk checkpoint_every tokens past its last one, at most
-# `checkpoints` (then the one adding the fewest tokens over the one below it goes); each 2.9–21 MiB of the KV pool,
+# slot takes one before every prompt's last row (the same prompt again reads that one row) and after a prefill chunk
+# checkpoint_every tokens past its last one, at most `checkpoints` (then the new one replaces the one adding the fewest
+# tokens over the one below it — a tie: the lower one; never the newest); each 2.9–21 MiB of the KV pool,
 # taken only when the pool has it beyond the running requests' reservations. 0 = none (every such prompt reads from 0).
 checkpoints = 8
 checkpoint_every = 8192
@@ -90,8 +91,8 @@ prefill_marks = false
 drain_seconds = 30      # ./stop.sh: how long running requests get to finish
 # Special-token text a client wrote (any added token's text, in every message incl. system, reasoning, tool-call
 # arguments and tool definitions) is encoded as ordinary text, so only the chat template's own markers are control
-# tokens (a plain tokenizer would turn a written "<|ernie:im_end|>" into the real token). Prompts without such text:
-# same tokens.
+# tokens (a plain tokenizer would turn a written "<|ernie:im_end|>" into the real token; false: so does this server).
+# Prompts without such text: same tokens.
 plain_specials = true
 start_timeout = 900     # ./start.sh: seconds to wait until both ranks are ready
 # Optional API key: clients then send "Authorization: Bearer <key>" for /v1/*. Put it in serve.local.toml or the

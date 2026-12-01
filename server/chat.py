@@ -3,9 +3,11 @@ conversation into segments, tokens.py turns segments into ids, decoding_ernie.py
 HTTP front needs around it: the request's thinking decision, tool normalisation, incremental detokenising and a
 streaming parser. Pure Python on the head node; the engine never sees text.
 
-Client text can never become a control token: the renderer marks only its own literals as control segments, and
-everything else is BPE-encoded without the added tokens (tokens.py) — the checkpoint's own rule, so plain_specials
-needs no quoting here.
+Client text never becomes a control token: the renderer marks only its own literals as control segments, and
+everything else is BPE-encoded without the added tokens (tokens.py) — the checkpoint's own rule, so
+server.plain_specials (true, the default) needs no quoting here. server.plain_specials = false: every segment's
+added-token text becomes the token, as a plain tokenizer over the rendered text would do (a client's written
+"<|ernie:im_end|>" too).
 
 Parser (decoding_ernie.py's grammar, on token ids so a written marker stays text): the output starts in reasoning when
 thinking is on (the generation prompt ends with <ernie:think>), </ernie:think> switches to content, <ernie:tool_call>
@@ -13,6 +15,7 @@ starts a tool block of <invoke name="…"><parameter name="…">value</parameter
 </ernie:tool_call>; arguments are resolved against the tool's JSON schema as decoding_ernie does (string vs JSON
 value), raw strings when the schema cannot decide. <|ernie:im_end|> / <|ERNIE_MASK|> end the reply (generation_config
 eos 8 and 2; the scheduler stops there)."""
+import dataclasses
 import json
 import os
 
@@ -112,7 +115,8 @@ def normalize_messages(messages):
 
 
 class Chat:
-    def __init__(self, model_dir):
+    def __init__(self, model_dir, plain_specials=True):
+        self.plain = plain_specials  # server.plain_specials (false: client text may hold control tokens)
         self.seg = SegmentTokenizer(model_dir)
         self.tok = self.seg.full  # all added tokens (ids ↔ text)
         sp = self.seg.special
@@ -137,7 +141,10 @@ class Chat:
             raise TemplateError(str(e)) from e
 
     def encode_chat(self, rendered):
-        return self.seg.encode_segments(rendered.segments)
+        segs = rendered.segments
+        if not self.plain:  # every segment matches the added tokens, as a plain tokenizer over the whole text
+            segs = [s if s.allow_special else dataclasses.replace(s, allow_special=True) for s in segs]
+        return self.seg.encode_segments(segs)
 
     def force_ids(self, named=None):
         """tool_choice forcing: required — the <ernie:tool_call> token alone (what follows it is one BPE run in the
@@ -157,8 +164,10 @@ class Chat:
         return ids[:k]
 
     def encode(self, text):
-        """A raw prompt (/v1/completions, /tokenize): the tokenizer with its added tokens, as vLLM."""
-        return self.tok.encode(text, add_special_tokens=False).ids
+        """A raw prompt (/v1/completions, /tokenize): the tokenizer with its added tokens, as vLLM. encode_batch of one:
+        the same ids, and the image's tokenizers (0.23) lets go of the GIL only there — on a 13.5M-character text encode
+        held every other thread 6.2 s, encode_batch 0.18 s (the prep thread runs it beside the HTTP loop)."""
+        return self.tok.encode_batch([text], add_special_tokens=False)[0].ids
 
     def decode(self, ids, skip_special_tokens=True):
         return self.tok.decode(list(ids), skip_special_tokens=skip_special_tokens)

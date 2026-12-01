@@ -3,12 +3,15 @@
 reasoning_content / content / tool_calls deltas; `stream_options.include_usage` adds a usage chunk; usage carries
 prompt_tokens_details.cached_tokens (prefix reuse: the prompt tokens not read again — a slot's history continued, or a
 prefix checkpoint restored). A dropped client cancels its request. Parameters the engine does not implement (logprobs,
-n > 1, guided decoding) are refused with 400 rather than silently ignored."""
+n > 1, guided decoding) are refused with 400 rather than silently ignored. A prompt's template render and tokenization
+run in one prep thread, off the event loop: the other requests' streams go on meanwhile."""
 import asyncio
+import functools
 import hmac
 import json
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
@@ -74,7 +77,8 @@ UNSUPPORTED = {
     "n": (1, "n > 1 is unavailable on this server"),
     "best_of": (None, "best_of is unavailable on this server"),
     "guided_json": (None, "guided decoding is unavailable on this server"),
-    # Hermes drops response_format and retries when the text has "response_format" with "unavailable" / "json_schema"
+    # agent clients drop response_format and retry when the text has "response_format" with "unavailable" /
+    # "json_schema"
     "response_format": (None, "response_format json_object / json_schema is unavailable on this server (no guided "
                               "decoding)"),
 }
@@ -85,6 +89,12 @@ ERR_TYPE = {400: "BadRequestError", 401: "AuthenticationError", 404: "NotFoundEr
 def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
     think_cfg = think_cfg or {}
     app = FastAPI()
+    prep = ThreadPoolExecutor(1, thread_name_prefix="prep")  # render + tokenize: first come, first through
+
+    async def off(fn, *a, **kw):
+        """fn(*a, **kw) in the prep thread; the event loop serves the other requests meanwhile (the tokenizer lets go
+        of the GIL while it runs)"""
+        return await asyncio.get_running_loop().run_in_executor(prep, functools.partial(fn, *a, **kw))
 
     def err(code, msg, param=None):
         """vLLM's error body: {"error": {message, type, param, code}}."""
@@ -124,8 +134,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
         return temp, (top_k if top_k > 0 else 0), top_p, seed, min_p, (rep, freq, pres)
 
     def limits(b, n_prompt):
-        """vLLM's rules: a prompt with no room left is an error (the window and the token count in the text — clients
-        such as Hermes read them to adapt); max_tokens beyond the room is cut to it; omitted = server.max_tokens (0: all the
+        """vLLM's rules: a prompt with no room left is an error (the window and the token count in the text — agent
+        clients read them to adapt); max_tokens beyond the room is cut to it; omitted = server.max_tokens (0: all the
         room), cut to the room."""
         room = ctx - n_prompt
         if room < 1:
@@ -232,9 +242,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
 
     @app.get("/metrics")
     async def metrics():
-        """Prometheus text with vLLM's names for what the bench reads (requests running / waiting, token counters),
-        decode steps by sequences (count, ms inside the step, ms between step starts and its count) and the tokens
-        each slot's caches hold."""
+        """Prometheus text with vLLM's names for what the bench reads (requests running / waiting, token counters,
+        speculative counters — also per draft position), the DSpark rounds per draft position and slot, P168 copy
+        lookups / rounds, decode steps by sequences (count, ms inside the step, ms between step starts and its count)
+        and the tokens each slot's caches hold."""
         run, wait = sched.counts()
         st, lab = sched.stats, f'{{model_name="{served}"}}'
         rows = [("gauge", "vllm:num_requests_running", run), ("gauge", "vllm:num_requests_waiting", wait),
@@ -246,6 +257,20 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
                 ("counter", "vllm:spec_decode_num_draft_tokens_total", st.get("draft_tokens", 0)),
                 ("counter", "vllm:spec_decode_num_accepted_tokens_total", st.get("accepted", 0))]
         txt = "".join(f"# TYPE {n.removesuffix('_total')} {t}\n{n}{lab} {v}\n" for t, n, v in rows)
+        ap, vp = list(st.get("acc_pos", ())), list(st.get("ver_pos", ()))  # DSpark rounds, per draft position
+        if ap:
+            txt += "# TYPE vllm:spec_decode_num_accepted_tokens_per_pos counter\n" + "".join(
+                f'vllm:spec_decode_num_accepted_tokens_per_pos_total{{model_name="{served}",position="{i}"}} {v}\n'
+                for i, v in enumerate(ap))
+            txt += "".join(f'e55_spec_verified_per_pos_total{{position="{i}"}} {v}\n' for i, v in enumerate(vp))
+            n = len(ap)
+            for s, z in sorted(dict(st.get("slot_pos", {})).items()):  # by slot (a stream while it holds the slot)
+                z = list(z)
+                txt += f'e55_spec_slot_rounds_total{{slot="{s}"}} {z[0]}\n' + "".join(
+                    f'e55_spec_slot_{w}_per_pos_total{{slot="{s}",position="{i}"}} {z[o + i]}\n'
+                    for w, o in (("accepted", 1), ("verified", 1 + n)) for i in range(n))
+        if getattr(sched, "copy", None) is not None:  # P168 copy drafts: lookups with a copy / none, rounds, whole
+            txt += "".join(f'e55_copy_{k}_total {v}\n' for k, v in dict(sched.copy.c).items())
         for B, v in sorted(dict(sched.rstats).items()):
             for name, x in zip(("steps", "engine_ms", "wall_ms", "wall_steps"), v):
                 txt += f'e55_decode_{name}_total{{b="{B}"}} {x}\n'
@@ -279,11 +304,12 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
             b = await req.json()
             if "messages" in b:
                 thinking, level = thinking_mode(b)
-                rd = chat.render(normalize_messages(b["messages"]), normalize_tools(b.get("tools")), thinking, level,
-                                 b.get("chat_template_kwargs"), add_generation_prompt=b.get("add_generation_prompt", True))
-                ids = chat.encode_chat(rd)
+                rd = await off(chat.render, normalize_messages(b["messages"]), normalize_tools(b.get("tools")),
+                               thinking, level, b.get("chat_template_kwargs"),
+                               add_generation_prompt=b.get("add_generation_prompt", True))
+                ids = await off(chat.encode_chat, rd)
             else:
-                ids = chat.encode(str(b["prompt"]))
+                ids = await off(chat.encode, str(b["prompt"]))
         except (TemplateError, ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))
         strs = [chat.tok.id_to_token(i) for i in ids] if b.get("return_token_strs") else None
@@ -317,9 +343,9 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
             one_call = bool(tl) and tc != "none" and (tc == "named" or b.get("parallel_tool_calls") is False)
             if b.get("parallel_tool_calls") is False:  # the template's own switch: no "parallel_tool_calls=True" line
                 kw["options"] = dict(kw.get("options") or {}, parallel_tool_calls=False)
-            rd = chat.render(normalize_messages(b["messages"]), tl, thinking, level, kw)
+            rd = await off(chat.render, normalize_messages(b["messages"]), tl, thinking, level, kw)
             th.append(time.time())
-            prompt = chat.encode_chat(rd)
+            prompt = await off(chat.encode_chat, rd)
             n_prompt = len(prompt)
             th.append(time.time())
             # tool_choice required / named: the reply starts with a call (vLLM: a grammar from the first token, or right
@@ -456,7 +482,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
         b = await req.json()
         try:
             p = b["prompt"]
-            prompt = list(p) if isinstance(p, list) and all(isinstance(x, int) for x in p) else chat.encode(str(p))
+            given = isinstance(p, list) and all(isinstance(x, int) for x in p)  # token ids already
+            prompt = list(p) if given else await off(chat.encode, str(p))
             r, q = submit(prompt, b, "completion")
         except (ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))

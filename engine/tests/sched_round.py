@@ -15,10 +15,12 @@ sequence (the fake's verify lengths 0 … 7, accepts cycling 0 … 4). Engine ca
           socket) — and each engine round taking --gpu-ms with the GIL released (the real binding is nogil): the gap
           between one round's return and the next one's start (what the GPU idles), mean / median / p90 / max
   metrics /metrics' speculative counters at B = 4 = the fake engine's own tallies: num_drafts the sequence-rounds that
-          verified ≥ 1 draft (some verify 0), num_draft_tokens the verified drafts, accepted the accepted ones
+          verified ≥ 1 draft (some verify 0), num_draft_tokens the verified drafts, accepted the accepted ones; per
+          draft position and slot, the same sums
   pieces  server.decode_chunk 2048 (chunk 8192): a 20,000-token prompt arriving while two requests decode is read in
           pieces (each ≥ 512 rows) with rounds between them, every row once and in order, and the slot's prefix
-          checkpoints at the same positions as with decode_chunk 0 (the chunks' ends and the prompt's)
+          checkpoints at the same positions as with decode_chunk 0 (the chunks' ends and before the prompt's last
+          row, which runs alone)
   guard   the incremental loop guard (when the scheduler has it) = scheduler.looping / loop_room on random, periodic and
           nearly periodic streams (every token)"""
 import argparse
@@ -340,10 +342,17 @@ def metrics():
     st, ver = sch.stats, int(eng.st["verified"])
     want = (eng.nd, ver, int(eng.st["accepted"]))
     have = (st["drafts"], st["draft_tokens"], st["accepted"])
-    ok = have == want
+    ap, vp = st.get("acc_pos"), st.get("ver_pos")  # per draft position (no copy rounds here: the same totals)
+    sp = st.get("slot_pos", {}).values()
+    pos = ap is None or (sum(ap) == want[2] and sum(vp) == ver and vp[0] == eng.nd and
+                         all(x >= y for x, y in zip(vp, vp[1:])) and len(sp) == 4 and
+                         sum(sum(z[1:1 + BLOCK]) for z in sp) == want[2] and
+                         sum(sum(z[1 + BLOCK:]) for z in sp) == ver)
+    ok = have == want and bool(pos)
     print(f"[metrics] {'ok' if ok else 'FAIL'} · num_drafts {have[0]:,} (sequence-rounds with ≥ 1 draft {want[0]:,}, "
           f"all {int(eng.st['seqs']):,}) · num_draft_tokens {have[1]:,} ({want[1]:,}) · accepted {have[2]:,} "
-          f"({want[2]:,})")
+          f"({want[2]:,})" + (f" · per position accepted {ap} verified {vp} (sums and slots agree: {bool(pos)})"
+                              if ap is not None else ""))
     return ok
 
 
@@ -382,8 +391,11 @@ def pieces():
         res[dch] = (rows, cover, eng.saves[s], len(set(between)))
     r0, r1 = res[0], res[2048]
     sizes = [n for _, n in r1[0]]
-    ok = (r0[1] and r1[1] and r0[2] == r1[2] and max(sizes) <= 2048 and min(sizes) >= S.MIN_PIECE
-          and len(r1[0]) > len(r0[0]))
+    # (with checkpoints the prompt's last row runs alone after its checkpoint at L − 1: a 1-row last step either way)
+    one = getattr(S, "CKPT_MIN", None) is None
+    ok = (r0[1] and r1[1] and r0[2] == r1[2] and max(sizes) <= 2048 and
+          min(sizes[:-1] if one else sizes) >= S.MIN_PIECE and len(r1[0]) > len(r0[0]) and
+          (not one or (sizes[-1] == 1 and r0[0][-1][1] == 1 and r0[2][-1] == L - 1)))
     print(f"[pieces] {'ok' if ok else 'FAIL'} · decode_chunk 0: {len(r0[0])} steps {[n for _, n in r0[0]]} · 2048: "
           f"{len(r1[0])} steps {sizes} (rows in order, each once: {r0[1]} / {r1[1]}; rounds between the steps "
           f"{r1[3]}) · checkpoints at {r0[2]} / {r1[2]}")

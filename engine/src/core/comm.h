@@ -1,6 +1,6 @@
-// comm.h — TP=2 collectives between C (rank 0) and D (rank 1) over the CX7 link.
+// comm.h — TP=2 collectives between the head (rank 0) and the worker (rank 1) over the CX7 link.
 // Bootstrap: rank 0 listens on <head_ip>:<port>, rank 1 connects and receives the NCCL unique id. NCCL then runs over
-// RoCE (NCCL_IB_HCA / NCCL_IB_GID_INDEX / NCCL_SOCKET_IFNAME from the environment, as in tools/dump/run_dump.sh).
+// RoCE (NCCL_IB_HCA / NCCL_IB_GID_INDEX / NCCL_SOCKET_IFNAME from the environment, set by the launcher).
 // All-reduces (bf16 and fp32) go over P001 rdma_ar (dual-rail RDMA WRITE, kernels/comm/rdma_ar.h; its own QPs,
 // bootstrap on port + 1) when the patch is on, else NCCL; all-gathers too with P076 rdma_gather. Both are the same sums
 // (2 ranks: one commutative add) and the same bytes, so the patches change no bits.

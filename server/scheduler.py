@@ -4,13 +4,14 @@ caches after the request ends so the next request can continue from them (prefix
 reply token but the last (the last one is never run). The HCA caches (a 128-token ring window and the compressor's open
 group) cannot step back, so a prompt that leaves the history part-way (the client did not send the last reply's
 reasoning back, an agent rewrote an earlier message) needs a checkpoint (P146 prefix_ckpt, engine ckpt_*): a copy of
-what the slot's caches hold beyond their positional rows at one point of its history, taken at every prompt's end and
-after a prefill chunk at least server.checkpoint_every tokens past the slot's last one, at most server.checkpoints a
-slot (when full, the one adding the fewest tokens over the one below it goes; 2.9–21 MiB each, KV pool chunks, only
-when the pool has them beyond the running requests' reservations). Such a prompt restores the slot's longest checkpoint
-at or below the common prefix (the slot's entries above it go) and reads the rest — or, when only a busy slot has one,
-an empty slot takes it (that slot's rows below it copied); else the slot idle longest starts over. The same bits as
-reading the whole prompt.
+what the slot's caches hold beyond their positional rows at one point of its history, taken before every prompt's last
+row (at len − 1: the same prompt sent again restores there and runs that one row) and after a prefill chunk at least
+server.checkpoint_every tokens past the slot's last one, at most server.checkpoints a slot (when full, the new one is
+saved over the one adding the fewest tokens over the one below it — a tie: the lower one; never the newest; 2.9–21 MiB
+each, KV pool chunks, only when the pool has them beyond the running requests' reservations). Such a prompt restores
+the slot's longest checkpoint at or below the common prefix (the slot's entries above it go) and reads the rest — or,
+when only a busy slot has one, an empty slot takes it (that slot's rows below it copied); else the slot idle longest
+starts over. The same bits as reading the whole prompt.
 Memory (kvguard.KvGuard, P125 kv_pool): the slots' caches come from one shared pool; a request is placed when the pool
 can hold its prompt + min(max_tokens, server.output_reserve) beside the running requests' reservations (idle slots give
 theirs back first), a reply takes more as it grows, and new requests wait while either node's MemFree is below
@@ -46,7 +47,8 @@ drawn as plain decoding draws it) — under the same caps; rounds shared by seve
 rounds of the warm-up, before the scheduler, are not in them): verified drafts (DSpark's and copies) — what the round's
 verify lengths chose (decode.verify, the cap), not what was drafted — and accepted ones; num_drafts counts the
 sequence-rounds that verified ≥ 1 draft (spec_verified after each round), as vLLM counts a request's step only when it
-had drafts (the engine's `seqs` counts every sequence of a round, also one whose verify length was 0).
+had drafts (the engine's `seqs` counts every sequence of a round, also one whose verify length was 0); per draft
+position (DSpark rounds only, not copy rounds) the sequence-rounds whose draft i was verified / accepted, also by slot.
 Round cost on this thread (the GPU idles meanwhile; engine/tests/sched_round.py measures it at B = 4 / 8 / 16 against a
 fake engine): one spec_round for all decoding sequences, per sequence the caps (an incremental loop guard: O(periods) a
 token, not a scan of its 256-token tail), the round's tokens into the replies. Tokens for the HTTP thread (Req.push)
@@ -70,7 +72,7 @@ GIL_SWITCH_S = 0.0005  # Python's switch interval while the scheduler runs (defa
 PUSH_DELAY_S = 0.0002  # the pusher starts this long after a wake-up: the engine call has released the GIL by then
 MIN_PIECE = 512        # server.decode_chunk: a prompt piece has at least this many rows (fewer read the experts for
                        # too few rows; the bits are the same for any piece)
-CKPT_MIN = 1024  # P146: no checkpoint below this history (it would save less prefill than its chunks are worth)
+PLACE_RETRY_S = 0.05   # a request waiting to be placed while nothing runs is tried again this soon
 # P143 verify_joint (decode.verify = "cost"): ms of a DSpark round, measured 2026-11-25 on TP2 at context ≈ 9.4K: the
 # verify target step by sequences B and total rows R — (R, ms) points (B = 1: step_prof --verify; B = 4: sampled rounds,
 # sched_dspark.py --do cost), linear in R between them and along the end segments past them — and the rest of a round
@@ -254,7 +256,11 @@ class Scheduler:
         self.inbox = queue.Queue()
         self.waiting, self.running = [], []
         # running totals (also read by /metrics from the HTTP thread: plain int updates, no lock needed)
-        self.stats = {"requests": 0, "prompt": 0, "cached": 0, "out": 0, "drafts": 0, "draft_tokens": 0, "accepted": 0}
+        self.stats = {"requests": 0, "prompt": 0, "cached": 0, "out": 0, "drafts": 0, "draft_tokens": 0, "accepted": 0,
+                      # DSpark rounds only (not P168 copy rounds), per draft position i: sequence-rounds whose draft i
+                      # was accepted (vLLM's spec_decode_num_accepted_tokens_per_pos) / verified
+                      "acc_pos": [0] * block, "ver_pos": [0] * block,
+                      "slot_pos": {}}  # the same by slot: [sequence-rounds, accepted × block, verified × block]
         # the engine's speculative totals when serving begins (the scheduler is made after the warm-up's rounds)
         self._spec0 = self.peek.spec_stats(False) if self.block else None
         # decode steps by sequences: [steps, ms inside the step, ms from this step's start to the next one's (only
@@ -372,18 +378,28 @@ class Scheduler:
         del s.ck[k]
 
     def _ck_take(self, s):
-        """A checkpoint of slot s at its history (a prompt's end, a prefill chunk's), if the pool has the chunks beyond
-        the running requests' reservations; at the cap first the one adding the fewest positions over the one below"""
+        """A checkpoint of slot s at its history (before a prompt's last row, a prefill chunk's end), if the pool has
+        the chunks beyond the running requests' reservations; at the cap it is saved over the one adding the fewest
+        positions over the one below (a tie: the lower one; never the newest)"""
         q = len(s.hist)
-        if not self.ck_n or q < CKPT_MIN or any(p == q for p, _ in s.ck.values()):
+        # (any length: a short prompt's end is where its next turn leaves the history — the template renders the last
+        # reply's reasoning as an empty think block when the client does not send it back — and the chunks come back
+        # first when the pool is short)
+        if not self.ck_n or q < 1 or any(p == q for p, _ in s.ck.values()):
             return
-        if len(s.ck) >= self.ck_n:
+        need, old, full = self.peek.ckpt_need(q), 0, len(s.ck) >= self.ck_n
+        if full:
+            # the newest is kept: a resent or edited prompt returns to the newest checkpoint below its end. The new one
+            # is saved over the one that goes (the engine keeps its chunks: no unmap / map for a slot at the cap).
             ps = sorted((p, k) for k, (p, _) in s.ck.items())
-            self._ck_drop(s, min((p - (ps[j - 1][0] if j else 0), k) for j, (p, k) in enumerate(ps))[1])
-        need = self.peek.ckpt_need(q)
-        if self.kv is not None and not self.kv.ckpt_room(self, need):
+            k = min((p - (ps[j - 1][0] if j else 0), p, k) for j, (p, k) in enumerate(ps[:-1] or ps))[2]
+            old = s.ck.pop(k)[1]
+        else:
+            k = next(k for k in range(self.ck_n) if k not in s.ck)
+        if self.kv is not None and not self.kv.ckpt_room(self, max(0, need - old)):
+            if full:  # no room for the new one: the old one goes all the same
+                self.eng.ckpt_drop(s.i, k)
             return
-        k = next(k for k in range(self.ck_n) if k not in s.ck)
         if self.eng.ckpt_save(s.i, k):
             s.ck[k] = (q, need)
 
@@ -414,6 +430,13 @@ class Scheduler:
             c1 = c0 + self.dchunk
             if r.cend - c1 < MIN_PIECE:
                 c1 = r.cend
+        # P146: the prompt's last row runs as a step of its own, after a checkpoint at len(P) − 1 — the same prompt sent
+        # again (and a next turn that leaves the history at this prompt's end) restores there and runs that one row
+        # (a checkpoint at the prompt's end can't serve it: its last row must run again for its logits). That row is a
+        # prompt chunk (prefill kind): the same bits as reading it with the rows before it (pf_check.py).
+        end1 = self.ck_n and len(P) >= 2 and c1 == len(P)
+        if end1 and c1 - c0 >= 2:
+            c1 = len(P) - 1
         n = c1 - c0
         self._flush()
         if c1 < len(P):
@@ -425,9 +448,12 @@ class Scheduler:
             r.pf = c1
             if self.copy:
                 self._copy_sync(s)
-            if self.ck_n and c1 == r.cend and c1 - max((p for p, _ in s.ck.values()), default=0) >= self.ck_every:
-                self._ck_take(s)  # P146: every checkpoint_every prefill tokens
+            if end1 or (self.ck_n and c1 == r.cend and
+                        c1 - max((p for p, _ in s.ck.values()), default=0) >= self.ck_every):
+                self._ck_take(s)  # P146: every checkpoint_every prefill tokens, and at len(P) − 1
             return
+        if end1:
+            self._ck_take(s)  # P146: at len(P) − 1 (the prompt's rest was one row: no fill before it)
         if self.block:  # DSpark: a plain step (its logits row gathered), the first token from it, the first drafts
             # (rows = [], prefill = True: the step's kind, engine core/step_kind.h — a prompt chunk; fill() always is)
             self.eng.step(P[c0:c1], list(range(c0, c1)), [s.i], [0, n], False, [], True)
@@ -445,7 +471,6 @@ class Scheduler:
         self._deliver(r, t)
         if self.block:
             self._redraft(r, t)
-        self._ck_take(s)  # P146: the prompt's end (after its first token: the caches change only with the next step)
 
     # ---- decode -------------------------------------------------------------------------------------------------
     def _round(self, rs):
@@ -569,8 +594,18 @@ class Scheduler:
         x[0] += 1
         x[1] += 1e3 * (time.perf_counter() - t0)
         self._prev = (B, t0)
-        self._spec_count()
-        for r, toks in zip(rs, outs):
+        nv = list(self.peek.spec_verified())  # drafts each sequence verified (the round's order)
+        self._spec_count(nv)
+        ap, vp, sa = self.stats["acc_pos"], self.stats["ver_pos"], self.stats["slot_pos"]
+        for r, k, toks in zip(rs, nv, outs):
+            z = sa.setdefault(r.slot.i, [0] + [0] * (2 * len(ap)))  # [sequence-rounds, accepted / verified a position]
+            z[0] += 1
+            for i in range(min(k, len(vp))):
+                vp[i] += 1
+                z[1 + len(ap) + i] += 1
+            for i in range(min(len(toks) - 1, len(ap))):  # (the round's tokens but the last: accepted drafts)
+                ap[i] += 1
+                z[1 + i] += 1
             r.slot.hist.append(r.last)
             r.slot.hist += toks[:-1]
             self._take(r, toks)
@@ -582,12 +617,12 @@ class Scheduler:
         self.copy.t["chunk"] += time.perf_counter() - t
         self.copy.c["chunk"] += 1
 
-    def _spec_count(self):
+    def _spec_count(self, nv=None):
         """/metrics' speculative-decoding counters (vLLM's names), after a round — local reads, nothing goes over the
-        link: the sequence-rounds that verified ≥ 1 draft (the round's spec_verified; the engine's `seqs` also counts
-        the ones whose verify length was 0), the engine's running totals of verified drafts (DSpark's and copy drafts:
-        what the verify lengths chose) and accepted ones."""
-        self.stats["drafts"] += sum(1 for k in self.peek.spec_verified() if k > 0)
+        link: the sequence-rounds that verified ≥ 1 draft (the round's spec_verified, or nv when read already; the
+        engine's `seqs` also counts the ones whose verify length was 0), the engine's running totals of verified drafts
+        (DSpark's and copy drafts: what the verify lengths chose) and accepted ones."""
+        self.stats["drafts"] += sum(1 for k in (self.peek.spec_verified() if nv is None else nv) if k > 0)
         st = self.peek.spec_stats(False)
         self.stats["draft_tokens"], self.stats["accepted"] = (
             int(st[k] - self._spec0[k]) for k in ("verified", "accepted"))
@@ -772,8 +807,10 @@ class Scheduler:
                 if block:
                     self._flush(True)
                 while True:  # (kvguard: idle, the loop still wakes for the memory watch)
-                    r = self.inbox.get(block=block, timeout=self.kv.poll_s if block and self.kv is not None else
-                                       (0.05 if block and self.waiting else None))
+                    # (a request waiting to be placed: retried within PLACE_RETRY_S — the memory watch alone would
+                    # sleep kv.poll_s before the next try)
+                    r = self.inbox.get(block=block, timeout=PLACE_RETRY_S if block and self.waiting else
+                                       self.kv.poll_s if block and self.kv is not None else None)
                     if r is not None:  # None: a wake-up (drain)
                         self.waiting.append(r)
                     block = False

@@ -244,10 +244,11 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
   running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
   `finish_reason: length` only when the pool is full. A prompt no pool could hold gets a 400.
-- **Prefix checkpoints**: at every prompt's end and every 8,192 prefill tokens a slot keeps what cannot step back
-  (HCA window rings, the open compressor group, the draft's context rows) in the pool. A prompt that leaves the
+- **Prefix checkpoints**: before every prompt's last row and every 8,192 prefill tokens a slot keeps what cannot step
+  back (HCA window rings, the open compressor group, the draft's context rows) in the pool. A prompt that leaves the
   history part-way (an agent that drops the last reply's reasoning, an edited earlier message) restores the longest
-  one at or below the common prefix: a 33K-token turn's first token 9.49 s → 0.19 s, bitwise a full prefill's.
+  one at or below the common prefix: a 33K-token turn's first token 9.49 s → 0.19 s, bitwise a full prefill's; the
+  same prompt sent again reads one row.
 - While either node's free memory is under `memory_floor_gib` (4), new requests wait and `/health` says so.
 
 ## Settings

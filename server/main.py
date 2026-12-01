@@ -203,7 +203,7 @@ from scheduler import Scheduler  # noqa: E402
 eng = load_engine(0)
 eng.init(a.model, a.table, 0, head, sv["slots"], sv["context"], max(sv["chunk"], LOGIT_ROWS), LOGIT_ROWS,
          cl["nccl_port"], KV_POOL)
-chat = Chat(a.model)
+chat = Chat(a.model, bool(sv["plain_specials"]))
 m = link.Mirror(eng, sock)
 if BLOCK:
     t0 = time.time()

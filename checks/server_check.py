@@ -480,7 +480,8 @@ def needle():
                 break
             k = int(k * n / got * 0.999)
         t0 = time.time()
-        r = chat(msgs, max_tokens=64, temperature=0)
+        # thinking off, yet at ~1M a model may reason in its reply before the codes — room for that
+        r = chat(msgs, max_tokens=1024, temperature=0)
         ans = r["choices"][0]["message"]["content"] or ""
         found = [code in ans for _, _, code in facts]
         say(all(found), "needle", f"{r['usage']['prompt_tokens']:,} tokens · depth 10/50/90%: "

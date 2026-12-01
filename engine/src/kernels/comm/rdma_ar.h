@@ -18,8 +18,9 @@
 // The NIC only touches the pinned host region (cudaHostAlloc, GPU-mapped): no GPUDirect / dma-buf needed
 // (GB10: cudaMalloc memory cannot be exported as dma-buf).
 //
-// Rails: env E55_RDMA_HCA, else NCCL_IB_HCA (comma list, same rail order on both ranks, e.g. C "roceP2p1s0f0,
-// rocep1s0f0" ↔ D "roceP2p1s0f1,rocep1s0f1"); port 1; RoCE v2 IPv4 GID found per HCA (E55_RDMA_GID_INDEX overrides).
+// Rails: env E55_RDMA_HCA, else NCCL_IB_HCA (comma list, same rail order on both ranks, e.g. head "roceP2p1s0f0,
+// rocep1s0f0" ↔ worker "roceP2p1s0f1,rocep1s0f1"); port 1; RoCE v2 IPv4 GID found per HCA (E55_RDMA_GID_INDEX
+// overrides).
 // Proxy CPU: the highest-capacity CPU allowed (E55_RDMA_CPU=n to choose, -1 = unpinned). E55_RDMA_TIMEOUT_S=s makes a
 // GPU wait longer than s seconds trap instead of hanging (default 0 = wait forever, like NCCL). Tuning (defaults are
 // the measured best): E55_RDMA_LL_MAX (bytes, 16384), E55_RDMA_CHUNK_KB (1024), E55_RDMA_COPY_BLOCKS (2),

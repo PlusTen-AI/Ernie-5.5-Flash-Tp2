@@ -2,6 +2,15 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.7.0 — 2026-12-02
+- server, prefix checkpoints P146: a checkpoint before every prompt's last row (at len − 1, which then runs as a 1-row prompt chunk on the prefill kernels: the same bits), instead of after the first token — the same prompt sent again restores there and reads one row; no minimum length any more (was 1,024: a short conversation's next turn read from 0); at a slot's cap the new checkpoint is saved over the one adding the fewest positions over the one below (a tie: the lower one; never the newest — it was the newest that went, again and again), and the engine keeps that entry's pool chunks (no unmap / map, no stream sync for a save)
+- server: a request waiting to be placed while nothing runs is tried again within 0.05 s (it slept the memory watch's 5 s)
+- server: `server.plain_specials` takes effect (false: client text may hold control tokens, as a plain tokenizer; the default, true, was unaffected); a prompt's template render and tokenization (chat, /tokenize, /v1/completions) run in a prep thread, off the event loop; a raw prompt is tokenized with encode_batch of one (the same ids; the image's tokenizers lets go of the GIL only there: a 13.5M-character /tokenize held the loop 5.2 → 1.0 s)
+- /metrics: vLLM's `spec_decode_num_accepted_tokens_per_pos`, verified drafts per position, both per slot too (DSpark rounds), P168 copy lookups / rounds
+- `./start.sh download`: an interrupted download resumes when run again (a marker file in the folder while it fills; `./start.sh` refuses a folder that still has it), a `SOURCE` file names the repository and full commit, a full 40-character revision skips the commit lookup
+- the development server (tools/dev.sh) runs each node's `ernie55-plus:dev` image instead of building and copying the deployed tag
+- server_check needle: answer up to 1,024 tokens (was 64)
+
 ## 0.6.0
 - concurrency up to 16 requests (server.slots 1 … 16, default still 4): every step carries its kind, set by its caller — a prompt chunk is prefill, decode / verify / draft steps are decode (core/step_kind.h, `Engine::step(…, prefill)`) — and the kind, never M alone, chooses the kernels (a 1-row prompt chunk after a restore takes the prefill kernels, a 128-row verify the decode ones); the DSpark draft head (P081's NVFP4 lm_head) called in 64-row pieces, bitwise at B ≥ 10; nothing else in the engine was fixed at 4 (16 sequences a round, logit rows slots × 8)
 - verify / draft steps of 5–16 sequences, bitwise: P066's one-launch decode MoE at 33 … 64 rows P190 (×1.05 at 40–64 rows), P078's column-half split weights at 17 … 64 rows P191, mHC one CTA a chunk at 33 … 64 rows P192 (post + pre a step 4.22 → 2.71 ms at 64 rows, 2.86 → 2.18 at 48), the router / compressor pair kernel at 33 … 64 rows P193 (47 → 22 µs at 40 rows, 56 → 28 at 64); MoE at 65 … 128 rows P194 measured, off (×1.07 at 65 rows, ×0.94 at 128)
@@ -25,7 +34,7 @@ One line per change. The newest heading is the engine's version (shown on the se
 - prefill, bitwise: P100's o exchange put straight into the peer's registered receive buffer P176 (+129 MiB a rank) — 8192-row chunk at 0 2,111 → 2,094 ms (3,912 tok/s); long-context HCA attention with the K-tile gather rescheduled, from 5 key chunks P172 — chunk at 131K 3,027 → 2,850 ms, at 524K 5,247 → 5,185
 - measured, not built: decode verify step's small parts (knock-outs: 8.1 ms at 5 rows vs ~4.4 floor, each gap a redesign), HCA long-context attention ‖ MoE on one GPU (2.2 % / 0.3 % — no lane overlap), CUDA graphs (no launch gap), a warp-specialized HCA long-context attention P180 (setmaxnreg, bitwise; 524K 15.72 → 16.52 ms a call, 1M 39.35 → 38.97 — off: the 2-buffer K ring in 99 KB of shared memory and the exact FP8 → bf16 K fill bound it)
 - serving (./start.sh, 0.5.0): server_check smoke / tools / thinking pass; a 1,655-token file rewrite over HTTP at the default sampling 306.7 tok/s, the file exact; bench_lite decode 1 at once (8K, thinking) 54.7 → 57.3 tok/s; start 204 s with the one-time engine build (140 s), ~1 min without
-- serving: HTTP port 8888 by default (as Plus; the ops paths — llama-swap proxy, the bench — use it); /metrics has vLLM's speculative counters (spec_decode_num_drafts / _num_draft_tokens / _num_accepted_tokens, copy drafts included, the warm-up's rounds not)
+- serving: HTTP port 8888 by default; /metrics has vLLM's speculative counters (spec_decode_num_drafts / _num_draft_tokens / _num_accepted_tokens, copy drafts included, the warm-up's rounds not)
 - server_check: the streamed tool call passes with an empty thinking (at T 1 ERNIE may close it at once — a plain draw of the first token)
 - tools: wide_check.py, sched_copy.py, round_prof.py, test_markov_back.py, test_overlap.py, zcmem.py; scheduler round cost ROUND_REST_MS 5.9 / 11.0
 

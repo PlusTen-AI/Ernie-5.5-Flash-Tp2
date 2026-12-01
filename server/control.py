@@ -7,7 +7,8 @@ Stdlib only (Python >= 3.11 on the host). ./start.sh and ./stop.sh call it.
   restart                               stop, then start
   check                                 everything start needs, one line each (nothing is changed)
   download                              the checkpoint from Hugging Face (paths.weights_repo @ weights_revision) into
-                                        paths.weights on the head, then copied to the worker (HF_TOKEN used if set)
+                                        paths.weights on the head, then copied to the worker (HF_TOKEN used if set);
+                                        an interrupted one resumes when run again
   stop                                  both ranks down; their logs are kept in <work>/results/serve/ for 7 days
   status                                containers and /health
   logs [N]                              rank 0's last N screen lines
@@ -34,10 +35,14 @@ import settings  # noqa: E402
 LABEL = "project=ernie-5.5-flash"
 SERVE = os.environ.get("E55_CONTAINER") or "ernie55-tp2-plus"  # model-tp<nodes>-engine; the development server runs
 # as ernie55-tp2-plus-dev (E55_CONTAINER), so it never touches a server the model proxy started from the deployed copy
+# The development server (tools/dev.sh: a -dev container) runs each node's development image <image>:dev (the one the
+# development tools use), never built, tagged or copied here; the deployed server the <image>:<Dockerfile sha> one
+DEV = SERVE.endswith("-dev")
 PASS_ENV = ("E55_RDMA_INIT", "E55_RDMA_TIMEOUT_S", "E55_SYNC", "CUDA_LAUNCH_BLOCKING", "NCCL_DEBUG")  # if set here
 SYNC_EXCLUDE = (".git", ".claude", ".venv", "__pycache__", ".DS_Store", "results/raw", "build")
 SCREEN = r"^(.\[36m)?\[[^]]+\]"  # the `[tag] line` screen lines in a container log
 KEEP_DAYS = 7  # a run's saved logs (rank<R>-<time>.log, timing-<time>.log) are removed after this many days
+PARTIAL = ".ernie55-download"  # in a checkpoint folder while ./start.sh download fills it (a rerun resumes there)
 
 
 def q(s):
@@ -59,7 +64,7 @@ class Ctl:
         w = p["work"]
         self.work = {0: w, 1: (self.repo[1] + w[len(REPO):]) if w.startswith(REPO + os.sep) else w}
         with open(os.path.join(REPO, "docker", "Dockerfile"), "rb") as f:
-            self.tag = f"{p['image']}:{hashlib.sha256(f.read()).hexdigest()[:8]}"
+            self.tag = f"{p['image']}:dev" if DEV else f"{p['image']}:{hashlib.sha256(f.read()).hexdigest()[:8]}"
         self.host = socket.gethostname()
 
     # ---- shell on either node ------------------------------------------------------------------------------------
@@ -96,6 +101,8 @@ class Ctl:
             qlog.fail("start", f"set {' and '.join(miss)} in serve.local.toml (see serve.local.toml.example)")
         if not os.path.isfile(os.path.join(p["weights"], "config.json")):
             qlog.fail("start", f"no checkpoint at {p['weights']} (paths.weights)")
+        if os.path.exists(os.path.join(p["weights"], PARTIAL)):
+            qlog.fail("start", f"the download into {p['weights']} did not finish — ./start.sh download resumes it")
         r = self.sh(1, "true", timeout=20)
         if r.returncode:
             qlog.fail("start", f"ssh {self.worker} failed: {r.stderr.strip()[-200:]} (cluster.worker; key login needed)")
@@ -246,8 +253,15 @@ class Ctl:
         return r.stdout.strip() if r.returncode == 0 else ""
 
     def prepare(self):
-        """First start: the image where it is missing, the tensor table when it is missing or the checkpoint changed."""
-        self.build_image()
+        """First start: the image where it is missing (the development server: each node's own, never built here), the
+        tensor table when it is missing or the checkpoint changed."""
+        if DEV:
+            miss = [self.node(r) for r in (0, 1) if not self.image_id(r)]
+            if miss:
+                qlog.fail("setup", f"development image {self.tag} missing on {', '.join(miss)} (built by the dev "
+                                   "tools)")
+        else:
+            self.build_image()
         self.table()
 
     def image_id(self, rank):
@@ -362,7 +376,10 @@ class Ctl:
             line(ok, f"docker {n}", f"Docker {d.stdout.split()[0]} · NVIDIA container toolkit" if ok else
                  (d.stdout + d.stderr).strip()[-160:] + " (needs Docker for this user and the NVIDIA container toolkit)")
             iid = self.image_id(r)
-            if r == 0:
+            if DEV:
+                line(bool(iid), f"image {n}", self.tag + (f" · {iid[7:19]} (this node's development image)" if iid
+                                                          else " — missing (built by the dev tools)"))
+            elif r == 0:
                 line(True if iid else None, f"image {n}", self.tag + ("" if iid else " — built here on the first start"))
             else:
                 h = self.image_id(0)
@@ -408,21 +425,29 @@ class Ctl:
         """only: a file pattern (e.g. config.json) — fetch just that, to try the whole path (revision lookup, download,
         copy to the worker, comparison) without the 154 GiB."""
         p = self.S["paths"]
-        w, repo, rev = p["weights"], p["weights_repo"], p["weights_revision"]
+        w, repo, rev = p["weights"].rstrip("/"), p["weights_repo"], p["weights_revision"]
         if not w:
             qlog.fail("download", "set paths.weights in serve.local.toml (where the checkpoint goes, same path on both nodes)")
-        if only or not os.path.isfile(os.path.join(w, "config.json")):
-            if os.path.exists(w) and os.listdir(w):
+        # PARTIAL marks a folder being filled: a rerun after an interruption resumes there (snapshot_download keeps
+        # what it has), and the folder counts as a checkpoint only once the marker is gone; SOURCE says what came
+        has = os.path.isfile(os.path.join(w, "config.json")) and not os.path.exists(os.path.join(w, PARTIAL))
+        src = os.path.join(w, "SOURCE")
+        if only or not has:
+            if os.path.exists(w) and os.listdir(w) and not os.path.exists(os.path.join(w, PARTIAL)):
                 qlog.fail("download", f"{w} exists, is not empty and has no config.json — choose an empty folder")
             self.build_image((0,))
             os.makedirs(w, exist_ok=True)
+            open(os.path.join(w, PARTIAL), "w").close()
             code = ("import shutil, sys\n"
                     "from huggingface_hub import HfApi, snapshot_download\n"
                     f"repo, pre = {repo!r}, {rev!r}\n"
-                    "rev = next((c.commit_id for c in HfApi().list_repo_commits(repo) if c.commit_id.startswith(pre)), None)\n"
+                    "api = HfApi()\n"
+                    "rev = pre if len(pre) == 40 else next((c.commit_id for b in api.list_repo_refs(repo).branches\n"
+                    "    for c in api.list_repo_commits(repo, revision=b.name) if c.commit_id.startswith(pre)), None)\n"
                     "if not rev: sys.exit(f'no commit {pre} in {repo}')\n"
                     "print('revision', rev, flush=True)\n"
-                    f"snapshot_download(repo, revision=rev, local_dir='/m', allow_patterns={[only] if only else None!r})\n"
+                    "snapshot_download(repo, revision=rev, local_dir='/m', "
+                    f"allow_patterns={[only] if only else None!r}, ignore_patterns={[PARTIAL]!r})\n"
                     "shutil.rmtree('/m/.cache', ignore_errors=True)\n")
             log = f"{self.work[0]}/results/setup/download-{time.strftime('%Y%m%d-%H%M%S')}.log"
             os.makedirs(os.path.dirname(log), exist_ok=True)
@@ -440,15 +465,21 @@ class Ctl:
                     got = sum(os.path.getsize(os.path.join(d, x)) for d, _, fs in os.walk(w) for x in fs) / 2**30
                     qlog.info("download", f"{got:.1f} GiB · {time.time() - t0:.0f} s")
             if pr.returncode:
-                qlog.fail("download", f"failed · {log}")
+                qlog.fail("download", f"failed · {log} (run it again to resume)")
+            if not only:
+                full = next((x.split()[1] for x in open(log) if x.startswith("revision ")), rev)  # (printed above)
+                with open(src, "w") as f:
+                    f.write(f"{repo} @ {full}\n")
+                os.remove(os.path.join(w, PARTIAL))
             qlog.ok("download", f"{self.host}: done · {time.time() - t0:.0f} s")
         else:
             qlog.info("download", f"{self.host}: {w} already has a checkpoint")
         if only:  # a trial: copy what came, compare checksums, done
             self.sh(1, f"mkdir -p {q(w)}")
-            r = subprocess.run(["rsync", "-a", "-e", "ssh -o BatchMode=yes", w + "/", f"{self.worker}:{w}/"],
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
-            sums = {k: self.sh(k, f"cd {q(w)} && find . -type f | sort | xargs md5sum").stdout.strip() for k in (0, 1)}
+            r = subprocess.run(["rsync", "-a", f"--exclude=/{PARTIAL}", "-e", "ssh -o BatchMode=yes", w + "/",
+                                f"{self.worker}:{w}/"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            sums = {k: self.sh(k, f"cd {q(w)} && find . -type f ! -name {PARTIAL} | sort | xargs md5sum").stdout.strip()
+                    for k in (0, 1)}
             if r.returncode or not sums[0] or sums[0] != sums[1]:
                 qlog.fail("download", f"trial copy / comparison failed: {r.stderr.strip()[-200:]} · {sums}")
             qlog.ok("download", f"trial ok · {len(sums[0].splitlines())} file(s) on both nodes · "
