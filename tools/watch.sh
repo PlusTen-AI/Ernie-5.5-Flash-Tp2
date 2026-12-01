@@ -1,0 +1,77 @@
+#!/bin/bash
+# watch.sh — (Mac, development) the parallel-agent queue on the head (A) and the worker (B), every 60 s, read-only.
+# Prints one line only when something needs a look, so it can run as a monitor beside many agents:
+#   ORPHAN        a node-side waiter or container of tools/agent.sh / tools/tp2.sh whose Mac caller is gone (it would
+#                 still run later, with nobody reading it)
+#   STALE LOCK    an extension build lock (<work>/dev/<name>/ext/<module>/lock) older than 15 min: an interrupted build
+#                 left it and the next build of that module waits forever
+#   TP2 run       started / finished clean / FAILED? (errors in either rank's log, <work>/results/runs/tp2-*)
+#   LEFTOVER      a container of this project that exited or never started
+#   LOW MEMORY    MemAvailable < 5 GiB on a node
+#   LONG RUN      a container (not the dev server) up an hour or more
+#   WINDOW        a server window (gpu.share held exclusive) held 30 min or more, every 15 min; and its release
+#   REPEATS       container starts of one agent / tree / node since the watch started (or since $1, epoch s): 8, 16, …
+# Run: tools/watch.sh [since-epoch]  (state in ${TMPDIR:-/tmp}/ernie55-watch; delete it to start counting afresh)
+set -uo pipefail
+cd "$(dirname "$0")/.." && . tools/dev.sh
+S="${TMPDIR:-/tmp}/ernie55-watch"; mkdir -p "$S"; touch "$S/seen"
+SINCE=${1:-$(date +%s)}
+once() { grep -qxF "$1" "$S/seen" || { echo "$1" >> "$S/seen"; echo "$2"; }; }
+P='ernie55-(agent|pre)-[a-z0-9-]+'
+snap_cmd="ps -eo pid,etimes,args | grep -E '$P' | grep -v grep | grep -oE '^ *[0-9]+ +[0-9]+|$P' | paste - - ;
+  docker ps -a --filter label=project=ernie-5.5-flash --format '{{.Names}}|{{.Status}}|{{.RunningFor}}';
+  awk '/MemAvailable/{print \"mem\", int(\$2/1048576)}' /proc/meminfo;
+  find $WORK/dev -maxdepth 4 -name lock -path '*/ext/*' -mmin +15 2>/dev/null | sed 's/^/lock /';
+  ps -eo etimes,args | grep 'flock $WORK/cache/gpu.share' | grep -v -- ' -s ' | grep -v grep | awk 'NR==1{print \"window\", int(\$1/60)}'"
+ev_cmd="docker events --since $SINCE --until 0s --filter event=start --filter label=project=ernie-5.5-flash --format '{{.Actor.Attributes.name}}'"
+held=0
+while true; do
+  for nd in A B; do
+    snap=$(on $nd "$snap_cmd" 2>/dev/null) || { once "ssh-$nd-$(date +%H%M)" "[watch] ssh to $nd failed $(date +%H:%M)"; continue; }
+    win=""
+    while IFS= read -r l; do
+      [ -z "$l" ] && continue
+      nm=$(grep -oE "$P" <<<"$l" | head -1)
+      if [ -n "$nm" ]; then
+        mp=${nm##*-}
+        [[ $mp =~ ^[0-9]+$ ]] && ! ps -p "$mp" >/dev/null 2>&1 && once "orphan-$nd-$nm" "[watch] ORPHAN on $nd: $nm (Mac caller $mp gone) — $l"
+      fi
+      case "$l" in
+        mem\ *) m=${l#mem }; [ "$m" -lt 5 ] && once "mem-$nd-$(date +%H%M)" "[watch] LOW MEMORY on $nd: ${m} GiB available" ;;
+        lock\ *) once "lock-$nd-${l#lock }" "[watch] STALE LOCK on $nd (> 15 min): ${l#lock } — its next build waits forever" ;;
+        window\ *) win=${l#window } ;;
+        *'|Exited'*|*'|Created'*|*'|Dead'*) once "left-$nd-${l%%|*}-${l#*|}" "[watch] LEFTOVER container on $nd: $l" ;;
+      esac
+      if [[ $l == ernie55-*'|Up '* ]] && [[ $l != ernie55-tp2-plus* ]] && [[ $l =~ (hour|day) ]]; then
+        once "long-$nd-${l%%|*}-$(date +%H)" "[watch] LONG RUN on $nd: $l"
+      fi
+    done <<<"$snap"
+    if [ $nd = A ]; then
+      if [ -n "$win" ]; then
+        held=1; [ "$win" -ge 30 ] && once "win-$SINCE-$((win / 15))" "[watch] WINDOW held ${win} min (GPU runs and compiles wait)"
+      elif [ $held = 1 ]; then
+        held=0; echo "[watch] WINDOW released $(date +%H:%M)"
+      fi
+    fi
+  done
+  # TP2 runs: new run folders on A; a run is finished when rank 1's log exists (tools/tp2.sh writes it at the end)
+  for d in $(on A "ls -dt $WORK/results/runs/tp2-* 2>/dev/null | head -6" 2>/dev/null); do
+    b=$(basename "$d"); grep -qxF "done-$b" "$S/seen" && continue
+    if ! grep -qxF "start-$b" "$S/seen"; then
+      echo "start-$b" >> "$S/seen"
+      # a run older than the watch is not announced (its result is read below once)
+      [ "$(on A "stat -c %Y $d" 2>/dev/null || echo 0)" -ge "$SINCE" ] && echo "[watch] TP2 run started: $b"
+    fi
+    r=$(on A "test -f $d/rank1.log && echo FIN; grep -hE 'Traceback|Error|error:|FAILED|Killed|OOM|out of memory|\[31m|timed out' $d/rank0.log $d/rank1.log 2>/dev/null | head -3" 2>/dev/null)
+    if grep -q '^FIN' <<<"$r"; then
+      echo "done-$b" >> "$S/seen"
+      [ "$(on A "stat -c %Y $d" 2>/dev/null || echo 0)" -ge "$SINCE" ] || continue
+      e=$(grep -v '^FIN' <<<"$r" | cut -c1-200 | tr '\n' ' ')
+      [ -n "$e" ] && echo "[watch] TP2 run FAILED? $b: $e" || echo "[watch] TP2 run finished clean: $b"
+    fi
+  done
+  # repeats: container starts per agent / tree / node since SINCE (the trailing Mac pid stripped)
+  { on A "$ev_cmd" 2>/dev/null; on B "$ev_cmd" 2>/dev/null; } | sed -E 's/-[0-9]+$//' | sort | uniq -c |
+    while read -r c nm; do [ "$c" -ge 8 ] && once "rep-$SINCE-$nm-$((c / 8))" "[watch] REPEATS: $nm started $c times"; done
+  sleep 60
+done
