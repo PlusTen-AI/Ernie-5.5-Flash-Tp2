@@ -13,7 +13,7 @@ namespace p047 {
 // grid: M rows × HS head slices (32 / HS heads each); 256 threads = dims
 __global__ void __launch_bounds__(256) k_vha_gate(const bf16* __restrict__ o, const float* __restrict__ z,
                                                   const float* __restrict__ V, const bf16* __restrict__ gate, bf16* y,
-                                                  int HS) {
+                                                  int HS, long ldo) {
   __shared__ float Vs[kLH * kVhaRank];
   const int m = blockIdx.x / HS, hs = blockIdx.x % HS, d = threadIdx.x;
   const int nh = kLH / HS, h0 = hs * nh;
@@ -29,14 +29,15 @@ __global__ void __launch_bounds__(256) k_vha_gate(const bf16* __restrict__ o, co
 #pragma unroll
     for (int r = 0; r < kVhaRank; r++) a += Vs[hh * kVhaRank + r] * zr[r];
     const size_t i = ((size_t)m * kLH + h) * kMlaV + d;
-    const float v = __bfloat162float(__float2bfloat16_rn(__bfloat162float(o[i]) + a));
+    const float v = __bfloat162float(__float2bfloat16_rn(__bfloat162float(o[(size_t)m * ldo + h * kMlaV + d]) + a));
     y[i] = __float2bfloat16_rn(v * __bfloat162float(gate[i]));
   }
 }
 
-inline void run(const bf16* o, const float* z, const float* V, const bf16* gate, int M, bf16* y, cudaStream_t s) {
+inline void run(const bf16* o, const float* z, const float* V, const bf16* gate, int M, bf16* y, cudaStream_t s,
+                long ldo) {
   const int HS = M < 48 ? 8 : 1;
-  k_vha_gate<<<M * HS, 256, 0, s>>>(o, z, V, gate, y, HS);
+  k_vha_gate<<<M * HS, 256, 0, s>>>(o, z, V, gate, y, HS, ldo);
   CUDA_CHECK(cudaGetLastError());
 }
 

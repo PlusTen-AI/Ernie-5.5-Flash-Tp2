@@ -47,7 +47,7 @@ port = 8888
 # sequences, and verify steps are checked bitwise up to 128 rows (16 slots). More requests than slots wait for one.
 slots = 4
 # Tokens per request at most (prompt + output), up to 1,048,576 (the model's limit). With the KV pool (patches.kv_pool,
-# on by default) this costs no memory up front: the caches come from the pool as a request grows (~4.4 KiB a token on
+# on by default) this costs no memory up front: the caches come from the pool as a request grows (~2.3 KiB a token on
 # each node), and the HTTP front's max_model_len is this or what the whole pool holds, whichever is less. Without the
 # pool every slot gets the caches for this many at start.
 context = 1048576

@@ -34,8 +34,21 @@ Heads, output groups and FFN intermediates are split; whatever feeds both halves
 
 - **HCA**: q / kv down projections, compressor, KV caches replicated (one shared KV row, MQA); heads 32 + 32, wo_a
   groups 4 + 4, o_proj row-split. Collectives: VHA's rank-16 term (fp32 all-reduce of Σ U·o), o_proj partial sums.
-- **DSA**: q_a / kv_a, the indexer (all 64 heads: its scores sum over heads) and both caches replicated; MLA heads
-  32 + 32 (W_UK / W_UV per head from kv_b_proj), o_proj row-split. Same two collectives.
+- **DSA**: q_a / kv_a and the indexer's projections replicated; the MLA latent rows (656 B) and indexer keys (68 B)
+  **split by position** — token t lives on rank `(t >> 8) & 1` (256-token pages alternate) at local row
+  `((t >> 9) << 8) | (t & 255)` ([kernels/attn/dsa.h](../engine/src/kernels/attn/dsa.h)); nothing is replicated.
+  Selection: each rank scores its own candidates with all 64 indexer heads and keeps its top 2048 (the same select
+  kernels on its local rows), their logits go to the peer (an all-gather of 16 KiB a row), and both ranks merge the
+  two lists to the same global top 2048 — by logit, then the lower position: exactly the set and order of one select
+  over the whole cache — plus the window; each rank keeps its share as local rows in position order. Attention: each
+  rank attends with all 64 heads over its share; the partials are merged exactly. Decode / verify / draft steps: q576
+  of this rank's 32 heads rides the candidates' all-gather, the fp32 partial of the peer's heads (m, l, unnormalized o:
+  the chunk merge's terms without the sink) goes to the peer, and dsa_merge_lat merges the two ranks as one more level
+  of the chunk merge (rank order, the sink last) → W_UV, VHA and o_proj on this rank's 32 heads as before (2 more
+  collectives a layer). Prefill chunks (the prefill rule, gate `--pf`): q of all 64 heads from q_b and W_UK whole on
+  each rank, each rank's partial (o / l bf16, lse) through W_UV of all 64 heads, and the merge in V space — with P100
+  the peer's rows of V and lse go to their owner (32 KiB + 256 B a row) and are merged there before the output side;
+  without it the peer's 32 heads of every row are exchanged. MLA heads 32 + 32 for W_UV / VHA / o_proj (row-split).
 - **MoE**: routers and fc1 / fc2 latent projections replicated; every routed expert's intermediate split 1024 + 1024
   (balanced: each rank reads half of each selected expert); shared expert split. One bf16 all-reduce of
   [latent partial 2048 ‖ shared partial 4096] (both rounded to bf16 first, as vLLM's two bf16 all-reduces), then
@@ -46,8 +59,12 @@ Heads, output groups and FFN intermediates are split; whatever feeds both halves
   rows, all-gather in / reduce-scatter out), attention output to the row owners by one o all-to-all (P100), whose peer
   half lands straight in the owner's NIC-registered receive buffer (P176).
 
-Per rank: 73.7 GiB of weights. Caches per token: HCA 37 × 584 B / 128 (+ window and compressor state per slot),
-DSA 6 × 724 B — about 4.5 KB per token per rank, so a 1M-token slot is ~4.5 GB.
+Per rank: 73.7 GiB of weights (+0.14 GiB for the split prefill: the peer's q_b rows and kv_b heads). Caches per
+token on one rank: DSA 6 × 724 B / 2 (split by position) + HCA 37 × 584 B / 128 (replicated, + window and compressor
+state per slot) — 2,341 B a token (0.6.0, both replicated: 4,513 B), so a 1M-token slot is ~2.3 GB. The HCA
+compressed entries (7 % of those bytes) stay replicated: split by position each of the 37 layers would add two
+collectives (q of all heads, the partials) and a merge — measured with those added to a verify step: +2.6 ms at c = 1
+(+4.5 %), +7.8 ms at c = 4 (+6.3 %).
 
 ## Phases
 
@@ -71,7 +88,7 @@ DSA 6 × 724 B — about 4.5 KB per token per rank, so a 1M-token slot is ~4.5 G
   are bitwise plain decoding's. Rollback: the HCA window ring (by position % 128) rows of the rejected rows are saved
   before the step and put back; when the block closes a compressor group and the closing row is rejected, the state
   rows the new group overwrote come back and the kept rows' state is written from the step's stashed projections.
-  Positional caches (DSA latent / indexer keys, compressed entries) need nothing.
+  Positional caches (DSA latent / indexer keys on their owner, compressed entries) need nothing.
 - **Verify length**: fixed (`depth`), gated by the draft's confidence head (P121 conf_gate: verify draft j while
   Π_{i≤j} σ(conf_i) ≥ gate), or (the default, `[decode] verify = "cost"`, P143 verify_joint) chosen for the whole round:
   the total rows whose expected tokens (the confidence products) per ms of the round's measured cost by sequences and
@@ -90,7 +107,9 @@ DSA 6 × 724 B — about 4.5 KB per token per rank, so a 1M-token slot is ~4.5 G
   decoding's; wide steps are bitwise one-row steps (batch invariance; checked to 64 rows, 140K context). Rounds shared
   by several requests never copy.
 - **Prefix checkpoints** (P146, `[server] checkpoints`): before every prompt's last row (which then runs as a 1-row
-  prompt chunk) and every `checkpoint_every` prefill tokens a slot copies what cannot step back — each HCA layer's 128-row window ring, the compressor's open group, the
-  draft's context rows — into KV-pool chunks (2.9–21 MiB each); a prompt that leaves the history part-way restores
+  prompt chunk) and every `checkpoint_every` prefill tokens a slot copies what cannot step back — each HCA layer's
+  128-row window ring, the compressor's open group, the draft's context rows — into KV-pool chunks (2.9–21 MiB each;
+  the positional rows stay where they are, the DSA rows each on its own rank); a prompt that leaves the history
+  part-way restores
   the longest checkpoint at or below the common prefix and reads only the rest (bitwise a full prefill's). `decode.dspark = false` serves plain decoding.
 

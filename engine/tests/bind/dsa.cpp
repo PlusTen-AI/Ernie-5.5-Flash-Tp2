@@ -84,6 +84,56 @@ void vha_gate(torch::Tensor o, torch::Tensor z, torch::Tensor V, torch::Tensor g
   e55::dsa_vha_gate(B(o), z.data_ptr<float>(), V.data_ptr<float>(), B(gate), int(o.size(0)), B(y), st());
 }
 
+// ---- the position split (dsa.h): rank r's local caches (split = 1), its selection records and the merges
+e55::DsaCache CS(torch::Tensor mla, torch::Tensor idx, int rank) {
+  e55::DsaCache c = C(mla, idx);
+  c.split = 1, c.rank = rank;
+  return c;
+}
+void mla_rows_s(torch::Tensor kvn, torch::Tensor kpe, torch::Tensor meta, torch::Tensor inv, torch::Tensor mla,
+                torch::Tensor idx, int rank) {
+  e55::dsa_mla_rows(B(kvn), int(kvn.stride(0)), B(kpe), int(kpe.stride(0)), MT(meta), inv.data_ptr<float>(),
+                    int(meta.size(0)), CS(mla, idx, rank), st());
+}
+void idx_prep_s(torch::Tensor kw, torch::Tensor qi, torch::Tensor knw, torch::Tensor knb, torch::Tensor meta,
+                torch::Tensor inv, torch::Tensor mla, torch::Tensor idx, torch::Tensor qf4, torch::Tensor qs,
+                torch::Tensor wts, int rank) {
+  e55::dsa_idx_prep(B(kw), B(qi), B(knw), B(knb), MT(meta), inv.data_ptr<float>(), int(meta.size(0)),
+                    CS(mla, idx, rank), qf4.data_ptr<uint8_t>(), qs.data_ptr<uint8_t>(), wts.data_ptr<float>(), st(),
+                    true, int(qi.stride(0)));
+}
+// cand: int32 [M, 2, 2048, 2] (key, pos)
+void cand(torch::Tensor qf4, torch::Tensor qs, torch::Tensor wts, torch::Tensor meta, torch::Tensor mla,
+          torch::Tensor idx, torch::Tensor list, torch::Tensor cd, int rank) {
+  e55::dsa_cand(qf4.data_ptr<uint8_t>(), qs.data_ptr<uint8_t>(), wts.data_ptr<float>(), MT(meta), CS(mla, idx, rank),
+                int(meta.size(0)), list.data_ptr<int>(), reinterpret_cast<e55::DsaCand*>(cd.data_ptr<int>()), st());
+}
+void sel_merge(torch::Tensor cd, torch::Tensor meta, int rank, torch::Tensor list, torch::Tensor cnt,
+               torch::Tensor cnt2) {
+  e55::dsa_sel_merge(reinterpret_cast<const e55::DsaCand*>(cd.data_ptr<int>()), MT(meta), int(meta.size(0)), rank,
+                     list.data_ptr<int>(), cnt.data_ptr<int>(), cnt2.data_ptr<int>(), st());
+}
+// the partial of rank r's keys: f32 [M, kDsaSlab] (part32 defined) or o bf16 [M, 32·512] + lse fp32 [M, ≥ 32]
+void attn_part(torch::Tensor q576, torch::Tensor list, torch::Tensor cnt, torch::Tensor meta, torch::Tensor mla,
+               torch::Tensor idx, int max_keys, torch::Tensor ws, int rank, torch::Tensor part32, torch::Tensor po,
+               torch::Tensor lse) {
+  e55::DsaPart P;
+  if (part32.numel()) P.f32 = part32.data_ptr<float>();
+  else P.o = B(po), P.ldo = po.stride(0), P.lse = lse.data_ptr<float>(), P.ldl = lse.stride(0);
+  e55::dsa_attn(B(q576), list.data_ptr<int>(), cnt.data_ptr<int>(), MT(meta), CS(mla, idx, rank), nullptr,
+                int(meta.size(0)), max_keys, nullptr, ws.data_ptr<float>(), size_t(ws.numel()) * 4, st(), &P);
+}
+void merge_lat(torch::Tensor p0, torch::Tensor p1, torch::Tensor cnt2, torch::Tensor sink, torch::Tensor olat) {
+  e55::dsa_merge_lat(p0.data_ptr<float>(), p1.data_ptr<float>(), cnt2.data_ptr<int>(), sink.data_ptr<float>(),
+                     int(p0.size(0)), B(olat), st());
+}
+void merge_v(torch::Tensor v0, torch::Tensor l0, torch::Tensor v1, torch::Tensor l1, torch::Tensor cnt2,
+             torch::Tensor sink, int H, torch::Tensor o) {
+  e55::dsa_merge_v(B(v0), v0.stride(0), l0.data_ptr<float>(), l0.stride(0), B(v1), v1.stride(0), l1.data_ptr<float>(),
+                   l1.stride(0), cnt2.data_ptr<int>(), sink.data_ptr<float>(), H, int(v0.size(0)), B(o), o.stride(0),
+                   st());
+}
+
 // the k64 FP4 MMA's peak (dsa_peak.cu): (ms, cycles of CTA 0, MMAs)
 std::tuple<double, int64_t, double> mma_peak(int ctas, int threads, int chains, int iters) {
   float ms = 0.f;
@@ -117,5 +167,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("attn", &attn);
   m.def("vha_gate", &vha_gate);
   m.def("flush", &flush);
+  m.def("mla_rows_s", &mla_rows_s);
+  m.def("idx_prep_s", &idx_prep_s);
+  m.def("cand", &cand);
+  m.def("sel_merge", &sel_merge);
+  m.def("attn_part", &attn_part);
+  m.def("merge_lat", &merge_lat);
+  m.def("merge_v", &merge_v);
   m.def("mma_peak", &mma_peak);
 }

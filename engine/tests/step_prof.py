@@ -15,8 +15,9 @@ a DSpark verify's target step without the draft's context rows), wall and staged
 --ab "+p,-q;+r": the --verify steps also with each patch set (switched in the process; restored after), timed the
 same way (timing only: a repeated verify-shaped step is not rewound exactly — no DSpark rollback — so its logits are
 not compared here; bits: patch_check.py --wide --w32).
---vseqs B: the --verify steps over B sequences of N rows each (B·N rows, as a B-sequence verify; slots 0…B-1 each
-prefilled to --ctx from its own rotation of doc_long, so the rows' tokens and the expert union differ by sequence).
+--vseqs B,…: the --verify steps over B sequences of N rows each (B·N rows, as a B-sequence verify; slots 0…B-1 each
+prefilled to --ctx from its own rotation of doc_long, so the rows' tokens and the expert union differ by sequence); several
+counts: each in turn (e.g. 1,4: c = 1 and c = 4 verify steps in one run).
 --lanes L,…: the --prefill-at chunks also with E55_LANES=L (P075 lanes per part; 1 = one lane, no overlap)."""
 import argparse
 import collections
@@ -43,7 +44,7 @@ ap.add_argument("--prefill-at", default="", help="also time one 4096-row prefill
 ap.add_argument("--full", action="store_true", help="every stage line (name:line ms calls), not only the top ones")
 ap.add_argument("--rows", default="4096", help="--prefill-at chunk sizes (rows), e.g. 4096,8192,16384")
 ap.add_argument("--verify", default="", help="also N-row verify-shaped steps at each --ctx, e.g. 4,8")
-ap.add_argument("--vseqs", type=int, default=1, help="--verify steps over this many sequences of N rows each")
+ap.add_argument("--vseqs", default="1", help="--verify steps over this many sequences of N rows each (several: 1,4)")
 ap.add_argument("--experts", action="store_true", help="after the --verify timings: dspark_init, then the verify step's "
                 "distinct routed experts a layer (the MoE union, for its byte floor)")
 ap.add_argument("--ab", default="", help="--verify also with these patch sets, ';'-separated (e.g. '+f8_mid32;-dsa_select_pf'), "
@@ -66,7 +67,8 @@ ROWS = [int(x) for x in a.rows.split(",")]
 VR = [int(x) for x in a.verify.split(",") if x]
 LANES = [int(x) for x in a.lanes.split(",") if x]
 AB = [x for x in a.ab.split(";") if x]
-VB = max(1, a.vseqs)
+VBS = [max(1, int(x)) for x in a.vseqs.split(",") if x]
+VB = max(VBS)
 E.init(a.model, a.table, a.rank, a.head_ip, VB,
        max(ctxs + [x + max(ROWS) for x in PF]) + 2 * a.steps + 8 + max(VR + [0]) + (8192 if a.nsys else 0),
        max(ROWS + [4096]), max(VR + [1]) * VB, a.port)
@@ -175,13 +177,13 @@ for ctx in ctxs:
             c1 = min(p, c0 + 4096)
             E.fill(ib[c0:c1], list(range(c0, c1)), [b], [0, c1 - c0])
         VS.append(ib[p:])
-    for nv in VR:
+    for nb, nv in [(nb, nv) for nb in VBS for nv in VR]:
         def vstep(k):
             for _ in range(k):
-                for b in range(VB):
+                for b in range(nb):
                     E.set_history(b, p)
-                E.step([t for v in VS for t in v[:nv]], [q for _ in range(VB) for q in range(p, p + nv)],
-                            list(range(VB)), [b * nv for b in range(VB + 1)], True)
+                E.step([t for v in VS[:nb] for t in v[:nv]], [q for _ in range(nb) for q in range(p, p + nv)],
+                            list(range(nb)), [b * nv for b in range(nb + 1)], True)
         for var in [""] + AB:  # the defaults, then each --ab variant (patches switched in this process)
             for x in [x for x in var.split(",") if x]:
                 E.patch(x[1:], x[0] == "+")
@@ -196,7 +198,7 @@ for ctx in ctxs:
             staged = 1e3 * (time.time() - t) / a.steps
             rows = E.prof()
             E.sync_mode(0)
-            say(f"[prof] verify {VB}×{nv} rows at {p:,}{' [' + var + ']' if var else ''}: wall {wall:.1f} ms/step · "
+            say(f"[prof] verify {nb}×{nv} rows at {p:,}{' [' + var + ']' if var else ''}: wall {wall:.1f} ms/step · "
                 f"staged {staged:.1f} ms/step")
             g = collections.Counter()
             for name, line, ms, n in rows:
@@ -215,7 +217,7 @@ for ctx in ctxs:
             vstep(2)
             ex, n = E.expert_take()
             u = ex[1:]
-            say(f"[prof] verify {VB}×{nv} rows: routed experts a layer (distinct, of 512) mean {sum(u) / len(u):.1f} · "
+            say(f"[prof] verify {nb}×{nv} rows: routed experts a layer (distinct, of 512) mean {sum(u) / len(u):.1f} · "
                 f"min {min(u):.0f} · max {max(u):.0f} · sum over 42 layers {sum(u):.0f}")
     E.set_history(0, p)
 

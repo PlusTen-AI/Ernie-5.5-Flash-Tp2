@@ -139,15 +139,15 @@ __global__ void k_embed4_pick(const int* __restrict__ ids, int vh, bf16* R) {
 
 // P100: grid (M, D / 128), 128 threads; the chains as hca.cu k_vha_partial (32 heads, ranks outer, heads inner)
 __global__ void k_vha_z(const bf16* __restrict__ o, const float* __restrict__ U, const bf16* __restrict__ o2,
-                        const float* __restrict__ U2, const float* zo, int D, float* z) {
+                        const float* __restrict__ U2, const float* zo, int D, float* z, long ldo) {
   constexpr int kLH = kHeads / 2;
   const int m = blockIdx.x, d = blockIdx.y * 128 + threadIdx.x;
   float x[kLH], x2[kLH];
 #pragma unroll
-  for (int h = 0; h < kLH; h++) x[h] = __bfloat162float(o[((size_t)m * kLH + h) * D + d]);
+  for (int h = 0; h < kLH; h++) x[h] = __bfloat162float(o[(size_t)m * ldo + h * D + d]);
   if (o2) {
 #pragma unroll
-    for (int h = 0; h < kLH; h++) x2[h] = __bfloat162float(o2[((size_t)m * kLH + h) * D + d]);
+    for (int h = 0; h < kLH; h++) x2[h] = __bfloat162float(o2[(size_t)m * ldo + h * D + d]);
   }
 #pragma unroll
   for (int r = 0; r < kVhaRank; r++) {
@@ -227,10 +227,10 @@ void embed4_pick(const int* ids, int M, int vh, bf16* R, cudaStream_t s) {
   CUDA_CHECK(cudaGetLastError());
 }
 void vha_z(const bf16* o, const float* U, const bf16* o2, const float* U2, const float* zo, int D, int M, float* z,
-           cudaStream_t s) {
+           cudaStream_t s, long ldo) {
   if (M <= 0) return;
   if (D % 128 || (!o2 && !zo)) qlog::fail("misc", "vha_z: D %d", D);
-  k_vha_z<<<dim3(M, D / 128), 128, 0, s>>>(o, U, o2, U2, zo, D, z);
+  k_vha_z<<<dim3(M, D / 128), 128, 0, s>>>(o, U, o2, U2, zo, D, z, ldo ? ldo : long(kHeads / 2) * D);
   CUDA_CHECK(cudaGetLastError());
 }
 void halves_to_rows(const float* src, int R, int Vh, float* dst, cudaStream_t s) {

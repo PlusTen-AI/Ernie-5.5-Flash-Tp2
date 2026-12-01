@@ -837,7 +837,7 @@ inline bool run(const uint8_t* qf4, const uint8_t* qs, const float* wts, const R
   const int kr = ((maxc + ks0 - 1) / ks0 + SK - 1) / SK * SK;
   const int ks_n = (maxc + kr - 1) / kr;
   int *hist, *ctr, *bnd;
-  p091::bufs(pass, hist, ctr, bnd);  // P091's per-row counts and per-group counters (zero, kept zero), and bounds
+  p091::bufs(pass, hist, ctr, bnd, s);  // P091's per-row counts and per-group counters (zero, kept zero), and bounds
   static uint8_t* aux = nullptr;  // [pass][ks_n][kC] uint16 offsets, then [pass][ks_n] headers
   static size_t na = 0;
   if ((size_t)pass * ks_n > na) {

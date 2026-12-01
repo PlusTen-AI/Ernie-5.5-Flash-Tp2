@@ -73,7 +73,7 @@ template <bool EP>
 __global__ void __launch_bounds__(kThreads, 1)
     k_attn(const bf16* __restrict__ q, const int* __restrict__ list, const int* __restrict__ cnt,
            const RowMeta* __restrict__ meta, DsaCache c, const float* __restrict__ sink, int row0, int nch, int cpc,
-           float* ws, int* ctr, bf16* __restrict__ olat) {
+           float* ws, int* ctr, bf16* __restrict__ olat, DsaPart P) {
   extern __shared__ __align__(16) uint8_t smraw[];
   Smem& S = *reinterpret_cast<Smem*>(smraw);
   const int ngrp = (nch + cpc - 1) / cpc;
@@ -316,9 +316,11 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
   };
   fetch(0);
+  const bool fin = !P.f32 && !P.o;  // (DsaPart: this rank's partial, no sink)
+  float* sl = P.f32 ? P.f32 + (size_t)r * kDsaSlab : nullptr;
   if (tid < NH) {
     const int h = tid;
-    const float sk = sink[h];
+    const float sk = fin ? sink[h] : -INFINITY;
     float mv[MC], lv[MC];
 #pragma unroll
     for (int cc = 0; cc < MC; cc++) {
@@ -333,11 +335,13 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll
     for (int cc = 0; cc < MC; cc++)
       if (cc < nchr) den += expf(mv[cc] - Mx) * lv[cc];
-    den += expf(sk - Mx);
+    if (fin) den += expf(sk - Mx);
 #pragma unroll
     for (int cc = 0; cc < MC; cc++)
       if (cc < nchr) S.mf[cc][h] = expf(mv[cc] - Mx);
     S.den[h] = den;
+    if (sl) sl[h] = Mx, sl[kLH + h] = den;
+    if (P.lse) P.lse[(size_t)r * P.ldl + h] = Mx + logf(den);
   }
   __syncthreads();
 #pragma unroll 1
@@ -354,8 +358,13 @@ __global__ void __launch_bounds__(kThreads, 1)
           const float4 xv = x[u][cc];
           a0 += f * xv.x, a1 += f * xv.y, a2 += f * xv.z, a3 += f * xv.w;
         }
+      if (sl) {
+        *reinterpret_cast<float4*>(sl + 2 * kLH + 4 * i) = make_float4(a0, a1, a2, a3);
+        continue;
+      }
       const float den = S.den[h];
-      *reinterpret_cast<uint2*>(olat + (size_t)r * kLH * kKvLora + 4 * i) =
+      bf16* dst = P.o ? P.o + (size_t)r * P.ldo + 4 * i : olat + (size_t)r * kLH * kKvLora + 4 * i;
+      *reinterpret_cast<uint2*>(dst) =
           make_uint2(pack_bf16x2(__fdiv_rn(a0, den), __fdiv_rn(a1, den)), pack_bf16x2(__fdiv_rn(a2, den), __fdiv_rn(a3, den)));
     }
   }
@@ -371,14 +380,14 @@ __global__ void __launch_bounds__(kThreads, 1)
 inline bool wanted(int M, int max_keys, int nsm) { return 2 * M * std::max(1, (max_keys + kChunk - 1) / kChunk) > nsm; }
 template <bool EP = false>
 inline void run(const bf16* q576, const int* list, const int* cnt, const RowMeta* meta, DsaCache c, const float* sink,
-                int M, int max_keys, bf16* olat, float* ws, size_t ws_bytes, cudaStream_t s) {
+                int M, int max_keys, bf16* olat, float* ws, size_t ws_bytes, cudaStream_t s, DsaPart P = {}) {
   static int* ctr = nullptr;
   static size_t nctr = 0;
   if ((size_t)M > nctr) {
     if (ctr) CUDA_CHECK(cudaFree(ctr));
     nctr = std::max<size_t>((size_t)M, 1 << 14);
     CUDA_CHECK(cudaMalloc(&ctr, nctr * 4));
-    CUDA_CHECK(cudaMemset(ctr, 0, nctr * 4));
+    CUDA_CHECK(cudaMemsetAsync(ctr, 0, nctr * 4, s));  // (on s: the legacy stream would race it)
   }
   static bool attr = false;
   if (!attr) {
@@ -395,7 +404,7 @@ inline void run(const bf16* q576, const int* list, const int* cnt, const RowMeta
   const int ngrp = (nch + cpc - 1) / cpc;
   for (int r0 = 0; r0 < M; r0 += pass) {
     const int n = std::min(pass, M - r0);
-    k_attn<EP><<<n * ngrp, kThreads, sizeof(Smem), s>>>(q576, list, cnt, meta, c, sink, r0, nch, cpc, ws, ctr, olat);
+    k_attn<EP><<<n * ngrp, kThreads, sizeof(Smem), s>>>(q576, list, cnt, meta, c, sink, r0, nch, cpc, ws, ctr, olat, P);
     CUDA_CHECK(cudaGetLastError());
   }
 }

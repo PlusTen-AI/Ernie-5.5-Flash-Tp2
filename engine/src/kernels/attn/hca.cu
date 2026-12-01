@@ -271,11 +271,11 @@ __global__ void __launch_bounds__(256) k_merge(const RowMeta* __restrict__ meta,
 
 // ---- VHA ---------------------------------------------------------------------------------------------------------
 // zp[m][r][d] = Σ_h U[h][r] · o[m][h][d]; grid (M, D/128), 128 threads
-__global__ void k_vha_partial(const bf16* __restrict__ o, int D, const float* __restrict__ U, float* zp) {
+__global__ void k_vha_partial(const bf16* __restrict__ o, int D, const float* __restrict__ U, float* zp, long ldo) {
   const int m = blockIdx.x, d = blockIdx.y * 128 + threadIdx.x;
   float x[kLocalHeads];
 #pragma unroll
-  for (int h = 0; h < kLocalHeads; h++) x[h] = __bfloat162float(o[((size_t)m * kLocalHeads + h) * D + d]);
+  for (int h = 0; h < kLocalHeads; h++) x[h] = __bfloat162float(o[(size_t)m * ldo + h * D + d]);
 #pragma unroll
   for (int r = 0; r < kVhaRank; r++) {
     float a = 0.f;
@@ -387,9 +387,9 @@ void hca_ring_store(const uint8_t* rows, const RowMeta* meta, int M, HcaCache c,
   CUDA_CHECK(cudaGetLastError());
 }
 
-void vha_partial(const bf16* o, int D, const float* U, int M, float* zp, cudaStream_t s) {
+void vha_partial(const bf16* o, int D, const float* U, int M, float* zp, cudaStream_t s, long ldo) {
   if (M <= 0) return;
-  k_vha_partial<<<dim3(M, D / 128), 128, 0, s>>>(o, D, U, zp);
+  k_vha_partial<<<dim3(M, D / 128), 128, 0, s>>>(o, D, U, zp, ldo ? ldo : long(kLocalHeads) * D);
   CUDA_CHECK(cudaGetLastError());
 }
 

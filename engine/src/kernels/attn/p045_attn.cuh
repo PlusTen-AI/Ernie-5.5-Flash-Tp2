@@ -73,7 +73,7 @@ template <int NH>
 __global__ void __launch_bounds__(kThreads, 1)
     k_attn(const bf16* __restrict__ q, const int* __restrict__ list, const int* __restrict__ cnt,
            const RowMeta* __restrict__ meta, DsaCache c, const float* __restrict__ sink, int row0, int nch, int cpc,
-           float* ws, int* ctr, bf16* __restrict__ olat) {
+           float* ws, int* ctr, bf16* __restrict__ olat, DsaPart P) {
   constexpr int HS = 32 / NH, NQ = NH / 16;  // head sets per row, m16 head tiles in P·V
   constexpr int NHG = NH / 8, NQW = 2 * NHG;  // n8 head groups; score warps (2 key halves × head groups)
   extern __shared__ __align__(16) uint8_t smraw[];
@@ -278,19 +278,24 @@ __global__ void __launch_bounds__(kThreads, 1)
   __syncthreads();
   if (!S.last) return;
   __threadfence();
-  // ---- the last CTA of (row, head set): merge the chunk partials (base k_mla_merge arithmetic)
+  // ---- the last CTA of (row, head set): merge the chunk partials (base k_mla_merge arithmetic; DsaPart: this rank's
+  // partial, no sink)
   const float* wr = ws + (size_t)ri * nch * HS * SL + (size_t)hs * SL;
   const size_t cs = (size_t)HS * SL;  // chunk stride
+  const bool fin = !P.f32 && !P.o;
+  float* sl = P.f32 ? P.f32 + (size_t)r * kDsaSlab : nullptr;
   if (tid < NH) {
     const int h = tid;
-    const float sk = sink[hb + h];
+    const float sk = fin ? sink[hb + h] : -INFINITY;
     float Mx = sk;
     for (int cc = 0; cc < nchr; cc++) Mx = fmaxf(Mx, __ldcg(wr + cc * cs + h));
     float den = 0.f;
     for (int cc = 0; cc < nchr; cc++) den += expf(__ldcg(wr + cc * cs + h) - Mx) * __ldcg(wr + cc * cs + NH + h);
-    den += expf(sk - Mx);
+    if (fin) den += expf(sk - Mx);
     for (int cc = 0; cc < nchr; cc++) S.mf[cc][h] = expf(__ldcg(wr + cc * cs + h) - Mx);
     S.den[h] = den;
+    if (sl) sl[hb + h] = Mx, sl[kLH + hb + h] = den;
+    if (P.lse) P.lse[(size_t)r * P.ldl + hb + h] = Mx + logf(den);
   }
   __syncthreads();
   for (int i = tid; i < NH * kKvLora / 4; i += kThreads) {
@@ -301,8 +306,13 @@ __global__ void __launch_bounds__(kThreads, 1)
       const float4 x = __ldcg(reinterpret_cast<const float4*>(wr + cc * cs + 2 * NH) + i);
       a0 += f * x.x, a1 += f * x.y, a2 += f * x.z, a3 += f * x.w;
     }
+    if (sl) {
+      *reinterpret_cast<float4*>(sl + 2 * kLH + (size_t)hb * kKvLora + 4 * i) = make_float4(a0, a1, a2, a3);
+      continue;
+    }
     const float den = S.den[h];
-    *reinterpret_cast<uint2*>(olat + ((size_t)r * kLH + hb) * kKvLora + 4 * i) =
+    bf16* dst = P.o ? P.o + (size_t)r * P.ldo + (size_t)hb * kKvLora + 4 * i : olat + ((size_t)r * kLH + hb) * kKvLora + 4 * i;
+    *reinterpret_cast<uint2*>(dst) =
         make_uint2(pack_bf16x2(__fdiv_rn(a0, den), __fdiv_rn(a1, den)), pack_bf16x2(__fdiv_rn(a2, den), __fdiv_rn(a3, den)));
   }
   __syncthreads();
@@ -315,7 +325,7 @@ __global__ void __launch_bounds__(kThreads, 1)
 
 template <int NH>
 void launch(const bf16* q576, const int* list, const int* cnt, const RowMeta* meta, DsaCache c, const float* sink,
-            int M, int nch, int cpc, bf16* olat, float* ws, size_t ws_bytes, int* ctr, cudaStream_t s) {
+            int M, int nch, int cpc, bf16* olat, float* ws, size_t ws_bytes, int* ctr, cudaStream_t s, DsaPart P) {
   constexpr int HS = 32 / NH;
   const size_t per_row = (size_t)nch * HS * slab(NH) * 4;
   if (ws_bytes < per_row) qlog::fail("dsa", "attention workspace too small");
@@ -328,13 +338,13 @@ void launch(const bf16* q576, const int* list, const int* cnt, const RowMeta* me
   for (int r0 = 0; r0 < M; r0 += pass) {
     const int n = std::min(pass, M - r0);
     k_attn<NH><<<n * ((nch + cpc - 1) / cpc) * HS, kThreads, sizeof(Smem<NH>), s>>>(q576, list, cnt, meta, c, sink, r0,
-                                                                                    nch, cpc, ws, ctr, olat);
+                                                                                    nch, cpc, ws, ctr, olat, P);
     CUDA_CHECK(cudaGetLastError());
   }
 }
 
 inline void run(const bf16* q576, const int* list, const int* cnt, const RowMeta* meta, DsaCache c, const float* sink,
-                int M, int max_keys, bf16* olat, float* ws, size_t ws_bytes, cudaStream_t s) {
+                int M, int max_keys, bf16* olat, float* ws, size_t ws_bytes, cudaStream_t s, DsaPart P = {}) {
   // per (row, head set) chunk counters: zero when allocated, every merge resets its own — they stay zero between
   // launches, so no memset launch (sized for the largest pass: M rows × 2 sets)
   static int* ctr = nullptr;
@@ -345,13 +355,13 @@ inline void run(const bf16* q576, const int* list, const int* cnt, const RowMeta
     if (ctr) CUDA_CHECK(cudaFree(ctr));
     nctr = std::max<size_t>((size_t)M * 2, 1 << 14);
     CUDA_CHECK(cudaMalloc(&ctr, nctr * 4));
-    CUDA_CHECK(cudaMemset(ctr, 0, nctr * 4));
+    CUDA_CHECK(cudaMemsetAsync(ctr, 0, nctr * 4, s));  // (on s: the legacy stream would race it)
   }
   const int nch = std::max(1, (max_keys + kChunk - 1) / kChunk);
   // few CTAs (decode): 16 heads per CTA; many (prefill): 3 chunks per CTA (the prologue amortized over 24 tiles)
   const int cpc = M * nch >= 8 * nsm ? kCpc : 1;
-  if (2 * M * nch <= nsm) launch<16>(q576, list, cnt, meta, c, sink, M, nch, 1, olat, ws, ws_bytes, ctr, s);
-  else launch<32>(q576, list, cnt, meta, c, sink, M, nch, cpc, olat, ws, ws_bytes, ctr, s);
+  if (2 * M * nch <= nsm) launch<16>(q576, list, cnt, meta, c, sink, M, nch, 1, olat, ws, ws_bytes, ctr, s, P);
+  else launch<32>(q576, list, cnt, meta, c, sink, M, nch, cpc, olat, ws, ws_bytes, ctr, s, P);
 }
 
 }  // namespace p045

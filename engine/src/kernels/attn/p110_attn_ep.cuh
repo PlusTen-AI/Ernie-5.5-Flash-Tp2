@@ -14,8 +14,8 @@ namespace p110 {
 
 inline bool wanted(int M, int max_keys, int nsm) { return p092::wanted(M, max_keys, nsm); }
 inline void run(const bf16* q576, const int* list, const int* cnt, const RowMeta* meta, DsaCache c, const float* sink,
-                int M, int max_keys, bf16* olat, float* ws, size_t ws_bytes, cudaStream_t s) {
-  p092::run<true>(q576, list, cnt, meta, c, sink, M, max_keys, olat, ws, ws_bytes, s);
+                int M, int max_keys, bf16* olat, float* ws, size_t ws_bytes, cudaStream_t s, DsaPart P = {}) {
+  p092::run<true>(q576, list, cnt, meta, c, sink, M, max_keys, olat, ws, ws_bytes, s, P);
 }
 
 }  // namespace p110
