@@ -38,6 +38,6 @@ void embed4_pick(const int* ids, int M, int vh, bf16* R, cudaStream_t s);
 // zo null, the same chain over (o2, U2) — the two ranks' partials added as the VHA all-reduce adds them (one fp32 add,
 // commutative). D % 128 == 0.
 void vha_z(const bf16* o, const float* U, const bf16* o2, const float* U2, const float* zo, int D, int M, float* z,
-           cudaStream_t s);
+           cudaStream_t s, long ldo = 0);  // ldo: o / o2 row stride (0: 32·D)
 
 }  // namespace e55

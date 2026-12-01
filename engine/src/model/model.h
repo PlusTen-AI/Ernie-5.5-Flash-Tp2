@@ -229,7 +229,20 @@ class Engine {
   float* mm_ = nullptr;  // multimax r0…r3, t0…t3
   float *inv_hca_ = nullptr, *inv_dsa_ = nullptr;
   std::vector<HcaCache> hc_;  // per HCA layer (all slots)
-  std::vector<DsaCache> dc_;  // per DSA layer
+  std::vector<DsaCache> dc_;  // per DSA layer (split by position: dsa.h)
+  long dsa_cap_ = 0;          // local DSA rows a slot (both ranks alike)
+  // the position split's scratch (attn_dsa_a): both ranks' selection records of a call's rows [cand_rows_][2][kIdxTop],
+  // the selection counts by rank [MR][2]; decode: this rank's / the peer's head-group partials and the peer's partial
+  // of this rank's heads [3][dec_rows_][kDsaSlab], the peer's q576 [dec_rows_][32·576]; prefill: lse of all 64 heads
+  // [MR + 1][64] and the peer's (received, non-P176) [MR + 1][64]; the select's view of the rows (pos = this rank's
+  // candidates + 127)
+  DsaCand* dcand_ = nullptr;
+  int cand_rows_ = 0, dec_rows_ = 0;
+  int* d_cnt2_ = nullptr;
+  float *slab_ = nullptr, *lse_ = nullptr, *lse_rx_ = nullptr;
+  bf16* q576p_ = nullptr;
+  RowMeta* d_smeta_ = nullptr;
+  std::vector<RowMeta> smeta_;  // (its host copy: kept until the upload ran — pinned-free async copy of a member)
   std::vector<int> hist_;
   // P125 kv_pool: per slot its arrays (kind 0 MLA rows, 1 indexer rows, 2 HCA compressed entries) and the positions
   // they all cover now; kv_cap_: positions an array's range holds (≥ ctx + kKvSlack)
@@ -282,6 +295,7 @@ class Engine {
   // P176 zc_a2a: the o exchange's receive rows, NIC-registered (Comm::zc_alloc; null: none) — each lane's own half
   // compact at a2a_rx(ln) rows (≤ zr_rows_ × 32 KiB); zr_on_: this step's exchanges land there (puts)
   uint8_t* zr_ = nullptr;
+  float* zr_lse_ = nullptr;  // (after zr_rows_ rows: the DSA prefill exchange's lse rows, 256 B each)
   size_t zr_rows_ = 0;
   bool zr_on_ = false;
   std::vector<int> sp_lb_;   // its lane bounds
@@ -347,6 +361,10 @@ class Engine {
   // same rows), the peer's half of send goes to it (ticket); then the attention's output side of this rank's rows with
   // all 64 heads (VHA z, VHA out, wo_a, gate, o_proj as both K halves) → aout's rows (layer index il / id)
   int a2a(const void* send, void* recv, int w, const Lane& ln, bool async);
+  // the position split's prefill exchange (a2a_on_): the peer's rows of lane ln — V (W_UV of all 64 heads over this
+  // rank's keys, rows of 32 KiB at V) and their lse (rows of 64 fp32 at lse) — to the peer; this rank's rows of the
+  // peer's arrive in zr_ / zr_lse_ (P176) or o_ / lse_rx_ (attn_own merges them)
+  int a2a_dsa(const bf16* V, const float* lse, const Lane& ln, bool async);
   size_t a2a_rx(const Lane& ln) const;  // P176: lane ln's first row in zr_ (the own halves of the earlier lanes)
   void attn_own(Layer& l, int i, const Lane& ln, bf16* g = nullptr);  // g: the gates (P101), else made here
   void attn_gate(Layer& l, int i, const Lane& ln, bf16* g);

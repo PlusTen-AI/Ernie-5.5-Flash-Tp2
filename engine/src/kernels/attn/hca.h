@@ -48,8 +48,9 @@ void hca_attn(const bf16* q, const uint8_t* rows, const RowMeta* meta, HcaCache 
 // after attention: the ring takes each sequence's last ≤ 128 rows of this step
 void hca_ring_store(const uint8_t* rows, const RowMeta* meta, int M, HcaCache c, cudaStream_t s);
 
-// VHA, this rank's heads h0 … h0+31 of 64: zp fp32 [M, 16, D] = Σ_h U[h] · o_h (partial; all-reduced by the caller)
-void vha_partial(const bf16* o, int D, const float* U, int M, float* zp, cudaStream_t s);
+// VHA, this rank's heads h0 … h0+31 of 64: zp fp32 [M, 16, D] = Σ_h U[h] · o_h (partial; all-reduced by the caller);
+// o rows at stride ldo (0: 32·D)
+void vha_partial(const bf16* o, int D, const float* U, int M, float* zp, cudaStream_t s, long ldo = 0);
 // o' = bf16(o + Σ_r V[h][r] z_r) for this rank's heads; HCA: inverse RoPE at pos on dims 448…, then FP8 1×128 into
 // the group-major activation of wo_a: q [4][M][4096] e4m3, sc [4][M][32] UE8M0
 void hca_vha_out(const bf16* o, const float* z, const float* V, const RowMeta* meta, const float* inv_freq, int M,

@@ -19,6 +19,11 @@ struct Engine::DsaW {
   uint8_t *wuk8 = nullptr, *wuv8 = nullptr;  // P073 dsa_bmm_f8: kv_b_proj's e4m3 bytes (W_UK transposed, W_UV as stored)
   float* kvs = nullptr;                      // P073: its block scales, fp32 [32·448 / 128][4]
   float *sink = nullptr, *U = nullptr, *V = nullptr;
+  // the position split's prefill (all 64 heads over this rank's keys): the peer's q_b rows, W_UK / W_UV of the peer's
+  // heads (bf16, as wuk / wuv) and both ranks' sinks in head order [64]
+  F8Lin qbp;
+  bf16 *wukp = nullptr, *wuvp = nullptr;
+  float* sink64 = nullptr;
 };
 struct Engine::FfnW {
   bool dense = false;

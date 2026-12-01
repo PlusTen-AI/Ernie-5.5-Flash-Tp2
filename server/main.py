@@ -65,13 +65,14 @@ for x in os.environ.get("E55_PATCHES", "").split(","):
 # 2026-11-24, tests/mem_report.py at 4 slots × 64K, chunk 4096, DSpark: MemFree drop over init + dspark_init + the first
 # steps, 88.4 GiB on the larger rank, less those slots' 1.2 GiB of caches) + 1.5 GiB per 4096 chunk rows above 4096
 # (estimate: activations / FFN scratch) + its slots' fixed state (37 × (128-row window + the compressor's 128 × 1024
-# fp32 state)) + the caches: per token 6 DSA caches × (656 + 68) B + 37 HCA compressed rows × 584 / 128 — with the pool
+# fp32 state)) + the caches: per token 6 DSA caches × (656 + 68) B / 2 (split by position between the ranks) + 37 HCA
+# compressed rows × 584 / 128 — with the pool
 # at least one chunk's prompt (kv_pool_init takes the rest and checks again), else slots × context up front.
 ENGINE_GIB = 87.2 + max(0, sv["chunk"] - 4096) * 1.5 / 4096
 with open("/proc/meminfo") as f:
     free = next(int(x.split()[1]) for x in f if x.startswith("MemFree:")) / 1048576
 toks = (max(sv["chunk"], 8192) if KV_POOL else sv["slots"] * sv["context"])
-need = (toks * (6 * 724 + 37 * 584 / 128) + sv["slots"] * 37 * (128 * 584 + 128 * 4096)) / 2**30
+need = (toks * (6 * 724 / 2 + 37 * 584 / 128) + sv["slots"] * 37 * (128 * 584 + 128 * 4096)) / 2**30
 room = free - ENGINE_GIB - sv["memory_free_gib"]
 if need > room:
     qlog.fail("serve", (f"no room for the KV pool: about {room:.1f} GiB left after the engine and memory_free_gib "

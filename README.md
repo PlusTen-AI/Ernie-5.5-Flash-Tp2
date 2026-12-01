@@ -32,7 +32,7 @@ MXFP4 kernels, DSpark speculative decoding, two-rail RDMA between the Sparks. No
 │ reading a 990K prompt *                                     │        1,894 tok/s · 523 s │
 │ an agent's next turn after a tool result                    │       3.3 s to first token │
 │ rewriting a file with one edit (copy drafts)                │                  307 tok/s │
-│ context a request · KV pool (12 GiB kept free)              │          1,048,576 · ~2.9M │
+│ context a request · KV pool (12 GiB kept free)              │          1,048,576 · ~5.4M │
 └─────────────────────────────────────────────────────────────┴────────────────────────────┘
   our bench (2026-11-25, engine 0.5.0) · effort max (engine high) · default sampling (T 1.0, top_p 0.95) · seed 1
   * updated 2026-11-28, engine 0.6.0 (server/bench_lite.py: the coding item at ≈9.4K context; prefill_marks)
@@ -225,8 +225,9 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 
 ## Memory and the KV pool
 
-- Each rank holds 73.7 GiB of weights. The caches are ~4.5 KB a token on each node (HCA compressed entries and DSA
-  latent / indexer rows), so a 1M-token request is ~4.5 GB a node.
+- Each rank holds 73.7 GiB of weights. The caches are ~2.3 KB a token on each node: the DSA latent / indexer rows are
+  split by position between the two nodes (each holds half of the positions, nothing replicated), the HCA compressed
+  entries are on both — so a 1M-token request is ~2.3 GB a node.
 - After the warm-up the pool takes what is left on the node with less of it, less `memory_free_gib`, at most
   `kv_pool_gib`. One request is at most 1,048,576 tokens (the model's limit); the pool is shared by the slots (4 by
   default, up to 16; beside the pool each slot takes ~40 MB and each logit row ~3.2 MB, estimated).

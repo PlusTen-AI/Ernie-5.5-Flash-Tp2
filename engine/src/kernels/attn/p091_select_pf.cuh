@@ -614,8 +614,9 @@ __global__ void __launch_bounds__(256, 2)
 }
 
 // per-row 11-bit counts [nh][2048], per-group counters [nh] and (P153) per-row bounds [nh] for ≥ `rows` rows: zero
-// when allocated, left zero by their users (P091's and P153's selecting CTAs) — one set for both patches
-inline void bufs(size_t rows, int*& hist, int*& ctr, int*& bnd) {
+// when allocated, left zero by their users (P091's and P153's selecting CTAs) — one set for both patches. Zeroed on the
+// caller's stream s (a cudaMemset on the legacy stream would race the engine's non-blocking stream's next kernel)
+inline void bufs(size_t rows, int*& hist, int*& ctr, int*& bnd, cudaStream_t s) {
   static int* h = nullptr;
   static int* c = nullptr;
   static size_t nh = 0;
@@ -627,8 +628,8 @@ inline void bufs(size_t rows, int*& hist, int*& ctr, int*& bnd) {
     nh = std::max<size_t>(rows, 64);
     CUDA_CHECK(cudaMalloc(&h, nh * kBins * 4));
     CUDA_CHECK(cudaMalloc(&c, nh * 2 * 4));
-    CUDA_CHECK(cudaMemset(h, 0, nh * kBins * 4));
-    CUDA_CHECK(cudaMemset(c, 0, nh * 2 * 4));
+    CUDA_CHECK(cudaMemsetAsync(h, 0, nh * kBins * 4, s));
+    CUDA_CHECK(cudaMemsetAsync(c, 0, nh * 2 * 4, s));
   }
   hist = h, ctr = c, bnd = c + nh;
 }
@@ -645,7 +646,7 @@ inline bool run(const uint8_t* qf4, const uint8_t* qs, const float* wts, const R
   const int ks_n = std::max(1, (maxc + 4095) / 4096);
   const int kr = ((maxc + ks_n - 1) / ks_n + SK - 1) / SK * SK;
   int *hist, *ctr, *bnd;
-  bufs(pass, hist, ctr, bnd);
+  bufs(pass, hist, ctr, bnd, s);
   static bool attr = false;
   if (!attr) {
     CUDA_CHECK(cudaFuncSetAttribute(k_select, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem))));

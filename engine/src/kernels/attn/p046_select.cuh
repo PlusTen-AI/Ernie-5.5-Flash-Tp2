@@ -572,8 +572,8 @@ inline bool run(const uint8_t* qf4, const uint8_t* qs, const float* wts, const R
     nh = std::max<size_t>(pass, 64);
     CUDA_CHECK(cudaMalloc(&hist, nh * kBins * 4));
     CUDA_CHECK(cudaMalloc(&ctr, nh * 4));
-    CUDA_CHECK(cudaMemset(hist, 0, nh * kBins * 4));
-    CUDA_CHECK(cudaMemset(ctr, 0, nh * 4));
+    CUDA_CHECK(cudaMemsetAsync(hist, 0, nh * kBins * 4, s));  // (on s: the legacy stream would race it)
+    CUDA_CHECK(cudaMemsetAsync(ctr, 0, nh * 4, s));
   }
   static bool attr = false;
   if (!attr) {
