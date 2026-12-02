@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_gemm.py — the FP8 block GEMM (kernels/gemm/fp8.cu) on real checkpoint weights, both ranks' slices.
+"""test_gemm.py — the FP8 block GEMM (the library's e8b, kernels/gemm/gemm.cu) on real checkpoint weights, both ranks' slices.
   python3 engine/tests/test_gemm.py --model /models/ERNIE-5.5-Flash-Preview --table /work/cache/table.tsv [--quick]
   … --sites all [--variants cur,patch,c3,c6s] [--sm 300,1000]: the prefill call sites of model.cc (8192-row chunk),
   current (P1010 / P1011 off) → patch, bitwise and ms (P1011 f8_situ_epi: site moe.gd)
@@ -40,7 +40,7 @@ ap.add_argument("--variants", default="", help="--sites: comma list of cur / pat
                 "'s': + P1011); default cur,patch")
 ap.add_argument("--runs", type=int, default=20)
 a = ap.parse_args()
-m = ext.load("gemm", ["src/kernels/gemm/fp8.cu", "src/core/weights.cc", "src/model/patches.cc"])
+m = ext.load("gemm", ["src/kernels/gemm/gemm.cu", "src/core/weights.cc", "src/model/patches.cc"])
 m.open(a.model, a.table)
 wm = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
 files = {}

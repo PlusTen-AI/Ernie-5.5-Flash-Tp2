@@ -104,7 +104,7 @@ __global__ void __launch_bounds__(kNT, 3) k_chain(Args a) {
     if (pass + 1 < kRows / 32) load(pass + 1, cb ^ 1);
     float w[32];
     if (v < a.Vh) {
-      const float sc = ue8m0_f32(scb[cb]);
+      const float sc = gk::ue8m0_f32(scb[cb]);
 #pragma unroll
       for (int q2 = 0; q2 < 2; q2++) {
         const uint4 u = wq[cb][q2];

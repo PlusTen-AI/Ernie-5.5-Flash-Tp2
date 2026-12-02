@@ -5,7 +5,7 @@
 
 #include "core/log.h"
 #include "kernels/attn/attn_common.cuh"
-#include "kernels/gemm/mma.cuh"
+#include "kernels/gemm/gemm_act.cuh"
 #include "kernels/latent/flat.cuh"  // the base attention (hca_attn)
 #include "model/patches.h"
 
@@ -39,7 +39,7 @@ __global__ void k_q_prep(bf16* q, const RowMeta* __restrict__ meta, const float*
 #pragma unroll
   for (int j = 0; j < 8; j++) ss += v[j] * v[j];
   __shared__ float red[2];
-  ss = warp_sum(ss);
+  ss = gk::warp_sum(ss);
   if ((i & 31) == 0) red[i >> 5] = ss;
   __syncthreads();
   const float rs = rsqrtf(__fdiv_rn(red[0] + red[1], float(kHeadDim)) + kEps);
@@ -73,12 +73,12 @@ __global__ void __launch_bounds__(512) k_compress(const float* __restrict__ ckv,
   float cv = 0.f;
   for (int t = t0; t <= p; t++) cv += __fdiv_rn(expf(score(t) - mx), sum) * kvv(t);
   __shared__ float red[16], cn[512];
-  float ss = warp_sum(cv * cv);
+  float ss = gk::warp_sum(cv * cv);
   if ((d & 31) == 0) red[d >> 5] = ss;
   __syncthreads();
   if (d < 32) {
     float x = d < 16 ? red[d] : 0.f;
-    x = warp_sum(x);
+    x = gk::warp_sum(x);
     if (d == 0) red[0] = x;
   }
   __syncthreads();
@@ -202,11 +202,11 @@ __global__ void k_hca_vha_out(const bf16* __restrict__ o, const float* __restric
   for (int j = 0; j < 8; j++) amax = fmaxf(amax, fabsf(v[j]));
 #pragma unroll
   for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-  const uint32_t e = act_scale_e8(amax, 1e-10f);
+  const uint32_t e = gk::act_scale_e8(amax, 1e-10f);
   const int gi = h >> 3, col = (h & 7) * kHeadDim + d0;
   uint32_t lo = 0, hi = 0;
 #pragma unroll
-  for (int j = 0; j < 4; j++) lo |= quant_e4m3(v[j], e) << (8 * j), hi |= quant_e4m3(v[4 + j], e) << (8 * j);
+  for (int j = 0; j < 4; j++) lo |= gk::quant_e4m3(v[j], e) << (8 * j), hi |= gk::quant_e4m3(v[4 + j], e) << (8 * j);
   *reinterpret_cast<uint2*>(q + ((size_t)gi * M + m) * 4096 + col) = make_uint2(lo, hi);
   if ((d0 & 127) == 0) sc[((size_t)gi * M + m) * 32 + col / 128] = uint8_t(e);
 }

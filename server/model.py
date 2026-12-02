@@ -32,6 +32,17 @@ PROMPTS_FALLBACK = "/work/results/ref/v3/prompts.json"
 # tests (engine/tests/conc_prof.py): the draft's passes have no chk points of their own; the template thinks
 DRAFT_PREFIXES = ()
 CHAT_THINKING = True
+# tests (engine/tests/step_prof.py's group profile, group_prof.py): the stage groups by stage name prefix (model.cc chk
+# names, the first match) and the prefill lanes variable --lanes sets (E55_LANES: P075 lanes per part; 1 = one lane)
+# (the op tables' collectives: their stages are "<op> coll" — model/layer.cc)
+PROF_GROUPS = [("collectives", ("comm_", "embed coll", "hca.a coll", "hca.b coll", "hca.core coll", "dsa.a coll",
+                                "dsa.b coll", "dsa.sel coll", "dsa.core coll", "dense coll", "dense.tp coll", "moe.a coll",
+                                "moe.ex coll", "shared coll")),
+               ("attention", ("hca_", "dsa_", "vha_", "mul_bf16", "sigmoid")), ("FP8 GEMM", ("f8_forward", "act")),
+               ("bf16 GEMM", ("lin_forward",)), ("MoE", ("moe_",)),
+               ("mHC", ("mhc_",)), ("norms / FFN act", ("rmsnorm", "situ", "add_bf16")),
+               ("head / logits", ("hc_head", "lm_head", "logits"))]
+LANES_ENV = "LANES"
 
 # P805 verify_joint (decode.verify = "cost"): ms of a DSpark round, measured 2026-11-25 on TP2 at context ≈ 9.4K: the
 # verify target step by sequences B and total rows R — (R, ms) points (B = 1: step_prof --verify; B = 4: sampled rounds),

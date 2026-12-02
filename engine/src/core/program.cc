@@ -205,8 +205,8 @@ const Program::Plan& Program::plan(int M, const PMode& m0) {
   if (!init_) qlog::fail("program", "plan before init");
   if (insts_.empty()) flatten();
   PMode m = m0;
-  const bool lanes = m.lanes && !m.lanes->empty() && !sync_mode();
-  if (sync_mode()) m = PMode{};
+  const bool lanes = m.lanes && !m.lanes->empty();
+  if (sync_mode()) m.sides = m.l2pf = false, m.cuts.clear();  // (lanes stay: the rows each call takes)
   std::vector<long> key{M, m.sides, m.l2pf, m.sp && lanes, m.nside, comm_ ? comm_->rank() : 0, long(m.cuts.size())};
   for (int c : m.cuts) key.push_back(c);
   key.push_back(lanes ? long(m.lanes->b.size()) : -1L);
@@ -354,11 +354,11 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
       if (in.layer != layer) it.push_back(It{It::kLayer, pos, 0, 0, -1, 0, in.layer}), layer = in.layer;
       if (in.op->run) it.push_back(It{It::kRun, pos, 0, M, -1, 0});
       if (!con[pos]) continue;
-      if (m.l2pf) {  // the weights read next, up to the second collective after this one, inside this part
-        std::vector<L2Range> r, w;
+      if (m.l2pf) {  // the weights read next, up to the second collective after this one, inside this part (a side
+        std::vector<L2Range> r, w;  // op's too when it forks after this collective; one running already reads its own)
         int seen = 0;
         for (int j = pos + 1; j < ps[p + 1] && seen < 2 && int(r.size()) < kL2pfMax; j++) {
-          if (sid[j]) continue;
+          if (sid[j] && fork[j] <= pos) continue;
           if (insts_[j].op->weights) {
             w.clear();
             insts_[j].op->weights(insts_[j].layer, w);
@@ -394,6 +394,11 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   // P673 whole_lanes: a kWhole op's all-reduce (e.g. the experts' output) issued lane by lane — a reduce-scatter like the lanes' when
   // only SP ops read it — so each lane's next calls wait for that lane's rows only
   const bool whole_lanes = patch::on(patch::whole_lanes);
+  // kWhole ops that run as one call at this M (POp::whole_rows: lane by lane above it)
+  auto whole = [&](int i) {
+    const POp& o = *insts_[i].op;
+    return o.rows == Rows::kWhole && (o.whole_rows <= 0 || M <= o.whole_rows);
+  };
   // which ops run sequence parallel
   std::vector<char> spon(N, 0);
   for (int i = 0; i < N && sp; i++) {
@@ -416,12 +421,12 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
         if (half[k]) {
           int q = lastw[k];
           if (!spon[q]) qlog::fail("program", "%s: a half buffer from a non-SP op", in.op->name.c_str());
-          while (q + 1 < i && spon[q + 1]) q++;
+          while (q + 1 < i && spon[q + 1] && !insts_[q + 1].op->defer) q++;  // (a deferred op's lanes run later)
           if (!has(gat[q], k / K)) gat[q].push_back(k / K);
           half[k] = 0;
         }
     for (int k : in.wk) half[k] = spon[i], lastw[k] = i;
-    if (in.op->coll.kind == PColl::kAllReduce && !in.op->coll.f32 && (in.op->rows != Rows::kWhole || whole_lanes)) {
+    if (in.op->coll.kind == PColl::kAllReduce && !in.op->coll.f32 && (!whole(i) || whole_lanes)) {
       const int k = bkey(in.op->coll.buf, in.layer);
       bool ok = true, any = false;
       for (int j = i + 1; j < N && ok; j++) {  // (a later all-reduce of the same buffer: its run writes it first)
@@ -436,20 +441,20 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   std::vector<char> end(N, 0);
   for (int i = 0; i < N; i++) {
     const POp& o = *insts_[i].op;
-    if (o.rows == Rows::kWhole) {
+    if (whole(i)) {
       end[i] = 1;
       if (i) end[i - 1] = 1;
     }
-    if (o.coll.kind != PColl::kNone || !gat[i].empty()) end[i] = 1;
+    if (o.coll.kind != PColl::kNone || !gat[i].empty() || o.seg_end) end[i] = 1;
   }
   end[N - 1] = 1;
   // deferred lanes: valid when nothing from the op up to the next kWhole op conflicts with it
   std::vector<int> defer(N, 0);
   for (int i = 0; i < N; i++) {
     const POp& o = *insts_[i].op;
-    if (o.defer <= 0 || o.rows == Rows::kWhole) continue;
+    if (o.defer <= 0 || whole(i)) continue;
     int w = i + 1;
-    while (w < N && insts_[w].op->rows != Rows::kWhole) w++;
+    while (w < N && !whole(w)) w++;
     bool ok = w < N;
     for (int j = i + 1; j <= w && ok; j++) ok = !conflict(i, j);
     if (ok) defer[i] = std::min(o.defer, nln);
@@ -561,10 +566,27 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     if (!gat[i].empty()) gather(i, k);
   };
   std::vector<std::pair<int, int>> later;  // deferred (op, lane)
+  std::vector<char> done(N, 0);            // hoisted (emitted already)
   for (int a = 0; a < N;) {
     int e = a;
     while (!end[e]) e++;
-    if (insts_[a].op->rows == Rows::kWhole) {
+    if (whole(a) && (a == 0 || !whole(a - 1))) {
+      // a run of kWhole ops: first the `hoist` ops after it up to the next kWhole op, lane by lane, each where nothing
+      // from the run's start up to it (but the ops hoisted with it) conflicts with it
+      int w = a;
+      while (w < N && whole(w)) w++;
+      std::vector<int> h;
+      for (int j = w; j < N && !whole(j); j++) {
+        if (!insts_[j].op->hoist) continue;
+        bool ok = true;
+        for (int q = a; q < j && ok; q++) ok = has(h, q) || !conflict(j, q);
+        if (ok) h.push_back(j);
+      }
+      for (int k = 0; k < nln; k++)
+        for (int j : h) emit(j, k);
+      for (int j : h) done[j] = 1;
+    }
+    if (whole(a)) {
       const Range all{0, M};
       if (insts_[a].op->run) run(a, all, -1, true);
       if (whole_lanes && insts_[a].op->coll.kind == PColl::kAllReduce) {  // P673: lane by lane (each its own ticket)
@@ -577,6 +599,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     } else {
       for (int k = 0; k < nln; k++)
         for (int i = a; i <= e; i++) {
+          if (done[i]) continue;
           if (defer[i] && k >= nln - defer[i]) later.push_back({i, k});
           else emit(i, k);
         }
@@ -617,7 +640,8 @@ void Program::exec(const Plan& P, int part) {
           if (o.coll.kind == PColl::kAllReduce) {
             const Buf& b = bufs_[o.coll.buf];
             uint8_t* q = static_cast<uint8_t*>(b.p) + size_t(x.r0) * b.row;
-            if (x.b) t = comm_->reduce_scatter(reinterpret_cast<bf16*>(q), size_t(x.n / world) * b.row / 2, main_, async);
+            if (x.b) t = comm_->reduce_scatter(reinterpret_cast<bf16*>(q), size_t((x.n + world - 1) / world) * b.row / 2,
+                                               main_, async);
             else t = comm_->all_reduce(q, size_t(x.n) * b.row / (o.coll.f32 ? 4 : 2), o.coll.f32, main_, async);
           } else if (o.coll.kind == PColl::kGather) {
             AgPiece pc[kAgMaxPieces];
@@ -634,7 +658,7 @@ void Program::exec(const Plan& P, int part) {
         case It::kGather: {
           AgPiece pc[kAgMaxPieces];
           int np = 0;
-          const int h = x.n / world;
+          const int h = (x.n + world - 1) / world;  // (Lanes::part)
           for (int b : P.sp[x.b]) {
             const Buf& B = bufs_[b];
             uint8_t* base = static_cast<uint8_t*>(B.p) + size_t(x.r0) * B.row;

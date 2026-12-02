@@ -159,9 +159,10 @@ static Topo topo2(int rank, const std::string& head_ip, int port) {
   t.world = 2, t.rank = rank, t.head_ip = head_ip, t.port = port;
   return t;
 }
-Comm::Comm(int rank, const std::string& head_ip, int port) : Comm(topo2(rank, head_ip, port)) {}
+Comm::Comm(int rank, const std::string& head_ip, int port, size_t staging)
+    : Comm(topo2(rank, head_ip, port), staging) {}
 
-Comm::Comm(const Topo& t) : rank_(t.rank), world_(t.world) {
+Comm::Comm(const Topo& t, size_t staging) : rank_(t.rank), world_(t.world) {
   const int rank = t.rank, port = t.port;
   const std::string& head_ip = t.head_ip;
   if (world_ < 2 || rank < 0 || rank >= world_) qlog::fail("comm", "rank %d of world %d", rank, world_);
@@ -237,19 +238,22 @@ Comm::Comm(const Topo& t) : rank_(t.rank), world_(t.world) {
   if (patch::on(patch::rdma_ar) || std::getenv(PLUS_ENV("RDMA_INIT"))) {  // XX_RDMA_INIT=1: tests switch P001 per call
     // (world > 2: the ring, always — checked above)
     // staging per call (pinned, 4 buffers; larger calls are split in calls of this size, the pipeline draining at each
-    // boundary): 8 MiB, or with P079 ar_staging 32 MiB — a 4096-row chunk's lane all-reduces (e.g. two
-    // 32 MiB activations) in one call each; XX_RDMA_STAGING_MB overrides
+    // boundary): 8 MiB, or with P079 ar_staging the caller's `staging` elements (0: 32 MiB) — a 4096-row chunk's lane
+    // all-reduces (e.g. two 32 MiB activations) in one call each; XX_RDMA_STAGING_MB overrides
     const char* st = std::getenv(PLUS_ENV("RDMA_STAGING_MB"));
-    const size_t mb = st ? size_t(std::max(1, std::atoi(st))) : patch::on(patch::ar_staging) ? 32 : 8;
+    const size_t elems = st ? size_t(std::max(1, std::atoi(st))) << 19
+                         : !patch::on(patch::ar_staging) ? size_t(8) << 19
+                         : staging                       ? staging
+                                                         : size_t(32) << 19;
     t0 = std::chrono::steady_clock::now();
     if (world_ == 2) {
-      rd_ = std::make_unique<RdmaAR>(rank, head_ip, port + 1, mb << 19);
+      rd_ = std::make_unique<RdmaAR>(rank, head_ip, port + 1, elems);
     } else {
       Topo tt = t;
       const char* lk = std::getenv(PLUS_ENV("LINKS"));  // tests: the rails when the binding had none (cfg.links)
       std::string err;
       if (tt.next.rails.empty() && lk && !parse_links(lk, tt, &err)) qlog::fail("comm", "%s", err.c_str());
-      rd_ = make_ring_transport(tt, mb << 19);
+      rd_ = make_ring_transport(tt, elems);
     }
     ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     qlog::ok("rdma", "rank%d · %s · all-reduce over %d rail%s · %.0f ms", rank, rd_->name(), rd_->rails(),
@@ -268,6 +272,21 @@ Comm::~Comm() {
   if (ready_) cudaEventDestroy(ready_);
   if (cs_) cudaStreamDestroy(cs_);
   cudaFree(scratch_);
+  for (void* p : scratch_old_) cudaFree(p);
+}
+
+// a step graph captured with an all-gather through scratch_ keeps that address: a bigger need takes a new buffer and
+// keeps the old one until close (freeing it left such a graph writing freed memory on its next replay: P076 off, a
+// 6-row verify graph replayed after a 12-row call had grown the scratch — illegal memory access)
+void* Comm::scratch(size_t need) {
+  if (need > scratch_bytes_) {
+    const size_t n = std::max(need, 2 * scratch_bytes_);
+    void* p = nullptr;
+    CUDA_CHECK(cudaMalloc(&p, n));
+    if (scratch_) scratch_old_.push_back(scratch_);
+    scratch_ = p, scratch_bytes_ = n;
+  }
+  return scratch_;
 }
 
 // the transport of every collective, chosen per call (tests switch P001 in-process; the RDMA queue pairs exist only
@@ -296,14 +315,7 @@ void Comm::ag_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
   if (np < 1 || np > kAgMaxPieces) qlog::fail("comm", "all_gather_rows: %d pieces", np);
   size_t W = 0;
   for (int j = 0; j < np; j++) W += size_t(p[j].width);
-  const size_t need = size_t(world_) * W * size_t(M);
-  if (need > scratch_bytes_) {
-    CUDA_CHECK(cudaStreamSynchronize(s));
-    cudaFree(scratch_);
-    CUDA_CHECK(cudaMalloc(&scratch_, need));
-    scratch_bytes_ = need;
-  }
-  char* sc = static_cast<char*>(scratch_);
+  char* sc = static_cast<char*>(scratch(size_t(world_) * W * size_t(M)));
   const size_t part = W * size_t(M);
   for (int j = 0, pre = 0; j < np; j++) {
     const AgPiece& q = p[j];
@@ -335,14 +347,7 @@ void Comm::ring_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg)
   const size_t cap = rd_->max_elems() * 2;  // bytes of one call's contribution
   if (!(bits & 15) && W <= cap) return rd_->all_gather(p, np, M, s, bg);
   const size_t Wp = (W + 15) & ~size_t(15), part = Wp * size_t(M);
-  const size_t need = part * size_t(world_ + 1);  // [own rows][world × rows of world · Wp]
-  if (need > scratch_bytes_) {
-    CUDA_CHECK(cudaStreamSynchronize(s));
-    cudaFree(scratch_);
-    CUDA_CHECK(cudaMalloc(&scratch_, need));
-    scratch_bytes_ = need;
-  }
-  char* own = static_cast<char*>(scratch_);
+  char* own = static_cast<char*>(scratch(part * size_t(world_ + 1)));  // [own rows][world × rows of world · Wp]
   char* all = own + part;  // row m: rank r's Wp bytes at m · world · Wp + r · Wp
   for (int j = 0, pre = 0; j < np; j++) {
     const AgPiece& q = p[j];

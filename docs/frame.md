@@ -15,12 +15,12 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
   disjoint regions (a ring's step rows vs its older rows) as different buffers.
 - `POp`: `run(PCtx)` (stream, sid for per-stream workspaces, layer, rows [r0, r0 + n), lane, rank), `reads` / `writes`,
   `rows` (kRep replicated per row · kHeads this rank's heads, row-wise · kCols a partial for the collective after it ·
-  kWhole one call over all rows), `causal`, `coll` (kAllReduce in place on a buffer · kGather row pieces · kCustom a
+  kWhole one call over all rows — up to `whole_rows` rows, lane by lane above: a kernel's call limit), `causal`, `coll` (kAllReduce in place on a buffer · kGather row pieces · kCustom a
   call returning a ticket; `window` = its prefetch budget; `on` = issued only while true at plan time), `weights(layer)`,
   and the placement hints: `side`, `side_rows`, `early`, `stream`, `gate` (a patch id), `pdl(M)`; `sp`, `own_first`,
-  `defer`.
+  `defer`, `hoist`.
 - `kind(name, ops)`, `pre(ops)` (layer −1), `post(ops)` (layer nlayers), `layers({kind…})`; `init(PComm*, main, l2pf
-  defaults)`; `plan(M, PMode)` (cached; sync mode → eager), `exec(plan[, part])`, `run(plan, GraphCache*, key, cap)`,
+  defaults)`; `plan(M, PMode)` (cached; sync mode → no sides / l2pf / parts, lanes kept), `exec(plan[, part])`, `run(plan, GraphCache*, key, cap)`,
   `count` / `describe` / `table()` (TSV per op instance for `tools/floor.py`), `auto_cuts(first, grow)`
   (XX_GRAPH_SPLIT overrides). Collectives through `PComm` (`CommP` wraps Comm; tests a one-GPU stand-in).
 - Passes (`PMode`, each a patch of the caller; the eager plan is the base, every pass bitwise it):
@@ -32,16 +32,19 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
     op whose one side dependency would be joined right at it and is its stream's last op runs behind it on that stream
     (no join, no fork). Each join is an event wait and a cut before main's next programmatic launch: side ops pay off
     only when they are long enough to hide that.
-  - `l2pf` (P350): before each collective on main, `L2Prefetch::issue` of the weights of the main ops after it up to the
-    second collective after it, inside its part (≤ 16 ranges; the window budget cuts the bytes).
+  - `l2pf` (P350): before each collective on main, `L2Prefetch::issue` of the weights of the ops after it up to the
+    second collective after it — main ops and side ops that fork after it (one forked before reads its own) —, inside
+    its part (≤ 16 ranges; the window budget cuts the bytes).
   - `cuts` (P383): graph parts before the given layers; each part ends with every side stream and prefetch joined.
   - conc rows (P530): `decode_path()` picks the decode plan for decode-kind steps; a side op also needs M ≤ `side_rows`.
   - `lanes` (P075 / P260): the table cut into segments at every collective (and SP gather) and every kWhole op; a
     segment runs lane by lane (each lane a sub-step: `PCtx::lane`), collectives asynchronous (tickets), joined only
     before the first call touching their rows (`causal`: all earlier rows; kWhole / flat buffers: everything); kWhole
     ops once over all rows (experts reading their weights once a chunk); `defer` n: the last n lanes after the next
-    kWhole op. P673 whole_lanes: a kWhole op's all-reduce lane by lane (a reduce-scatter when only SP ops read it).
-  - `sp` (P261, TP2, even lanes): kRep ops with `sp` (no persistent writes) run on this rank's half of each lane; what a
+    kWhole op; `hoist`: lane by lane before the run of kWhole ops before it (a later layer's lookup and its all-reduce
+    under an FFN front; the decode / eager plans keep its place). P673 whole_lanes: a kWhole op's all-reduce lane by lane (a reduce-scatter when only SP ops read it).
+  - `seg_end`: a segment also ends after the op (e.g. every lane's exchange-free work before the first join).
+  - `sp` (P261, TP2, even lanes — or `odd_last`): kRep ops with `sp` (no persistent writes) run on this rank's half of each lane; what a
     non-SP call reads is all-gathered in place right after the run of SP ops that wrote it (one gather of ≤ 5 buffers
     ending a segment, so every lane's front runs before the attentions); a bf16 all-reduce read only by SP ops becomes
     a reduce-scatter (comm `reduce_scatter_bf16`: the residual stays SP); `own_first`: a row-wise op reading a gathered
@@ -107,7 +110,8 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
 - `parse_cuts(s, n)`, `parse_list(s, v, n, sep)` — env strings.
 
 ## core/lanes.h
-- `Lanes::plan(M, want, align)`, `n()`, `off(k)`, `rows(k)`, `half(k)`, `own(k, rank)`, `even()`.
+- `Lanes::plan(M, want, align)`, `n()`, `off(k)`, `rows(k)`, `half(k)`, `own(k, rank)`, `even()`; `odd_last`: the last
+  lane may be odd (parts of ⌈rows / 2⌉, rank 1's last SP row a scratch row past the step the model's buffers hold).
 - `ag_flat_async(comm, send, recv, bytes, s)` → ticket; `sp_gather(comm, lanes, k, rank, {(buffer, bytes a row)…}, s)`
   → ticket (sequence-parallel halves gathered in place). The model keeps its per-layer phase order; it joins each
   ticket (`comm.join`) only where the rows are read.
@@ -120,6 +124,11 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
 - `Spec(slots, rows, ndraft, vocab, stream)` — `first(q, row)`, `round(target, seqs, draft_next, gate_on, gate)`,
   `copy(target, q, tokens, follow, draft_next)`, `stats`. Prob drafts: the drafter records `qd[slot]` and writes `qs`
   (`qs_alloc()`); the round verifies them with that q (standard speculative sampling) or one-hot q for greedy drafts.
+  A round's arrays go as one pinned copy (StepInputs). `xr_first` / `xr_acc`: seeds of the first / copy-round draws and
+  of the accept (q.seed ^ …; a model's earlier streams). P019 sparse_logits (optional SpecTarget `cands`, `full`,
+  `halves`): while `Spec::sparse` a verify may leave each rank's vocab-half candidate records (penalties then the
+  target's, `pen_rows` while `pen_on`); accept / copy draws from records, a row they cannot decide from the full rows;
+  a sparse drafter keeps its drafts' records in `qc` and this rank's half in `qs` (`qd.sparse`).
   The gate stops at the first draft whose running Π σ(conf) falls below `gate` (a stopping time: exact).
 - `SpecRule` (P684, `Spec::rule`, XX_SPEC_TH): the drafter's own stop while it drafts — draft j + 1 only while
   Π_{i≤j} qp_i ≥ th[j + 1] (`SpecSeq::qp`: each draft's q probability), in calls of ≤ `solo` sequences; else `fixed`.

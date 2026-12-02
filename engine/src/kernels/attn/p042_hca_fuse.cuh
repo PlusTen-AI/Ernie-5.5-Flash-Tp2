@@ -30,12 +30,12 @@ __device__ __forceinline__ void compress_row(const float* __restrict__ ckv, cons
   for (int t = t0; t <= p; t++) sum += expf(score(t) - mx);
   float cv = 0.f;
   for (int t = t0; t <= p; t++) cv += __fdiv_rn(expf(score(t) - mx), sum) * kvv(t);
-  float ss = warp_sum(cv * cv);
+  float ss = gk::warp_sum(cv * cv);
   if ((d & 31) == 0) red[d >> 5] = ss;
   __syncthreads();
   if (d < 32) {
     float x = d < 16 ? red[d] : 0.f;
-    x = warp_sum(x);
+    x = gk::warp_sum(x);
     if (d == 0) red[0] = x;
   }
   __syncthreads();
@@ -171,11 +171,11 @@ __global__ void __launch_bounds__(64) k_vha_own(const bf16* __restrict__ om, con
       for (int j = 0; j < 8; j++) amax = fmaxf(amax, fabsf(v[j]));
 #pragma unroll
       for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-      const uint32_t e = act_scale_e8(amax, 1e-10f);
+      const uint32_t e = gk::act_scale_e8(amax, 1e-10f);
       const int gi = h >> 3, col = (h & 7) * kHeadDim + d0;
       uint32_t lo = 0, hi = 0;
 #pragma unroll
-      for (int j = 0; j < 4; j++) lo |= quant_e4m3(v[j], e) << (8 * j), hi |= quant_e4m3(v[4 + j], e) << (8 * j);
+      for (int j = 0; j < 4; j++) lo |= gk::quant_e4m3(v[j], e) << (8 * j), hi |= gk::quant_e4m3(v[4 + j], e) << (8 * j);
       *reinterpret_cast<uint2*>(q + ((size_t)gi * M + m) * 4096 + col) = make_uint2(lo, hi);
       if ((d0 & 127) == 0) sc[((size_t)gi * M + m) * 32 + col / 128] = uint8_t(e);
     }
@@ -197,17 +197,17 @@ __device__ __forceinline__ void store_kv_row8_l8(uint8_t* row, int d0, const flo
 #pragma unroll
   for (int off = 4; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffu, amax, off));
   if (d0 < kNope) {
-    const uint32_t e = act_scale_e8(amax, 1e-4f);
+    const uint32_t e = gk::act_scale_e8(amax, 1e-4f);
     uint32_t lo = 0, hi = 0;
 #pragma unroll
-    for (int j = 0; j < 4; j++) lo |= quant_e4m3(v[j], e) << (8 * j), hi |= quant_e4m3(v[4 + j], e) << (8 * j);
+    for (int j = 0; j < 4; j++) lo |= gk::quant_e4m3(v[j], e) << (8 * j), hi |= gk::quant_e4m3(v[4 + j], e) << (8 * j);
     *reinterpret_cast<uint2*>(row + d0) = make_uint2(lo, hi);
     if ((d0 & 63) == 0) row[576 + d0 / 64] = uint8_t(e);
     if (d0 == 0) row[583] = 0;
   } else {
     uint2* dst = reinterpret_cast<uint2*>(row + kNope + 2 * (d0 - kNope));
-    dst[0] = make_uint2(pack_bf16x2(v[0], v[1]), pack_bf16x2(v[2], v[3]));
-    dst[1] = make_uint2(pack_bf16x2(v[4], v[5]), pack_bf16x2(v[6], v[7]));
+    dst[0] = make_uint2(gk::pack_bf16x2(v[0], v[1]), gk::pack_bf16x2(v[2], v[3]));
+    dst[1] = make_uint2(gk::pack_bf16x2(v[4], v[5]), gk::pack_bf16x2(v[6], v[7]));
   }
 }
 struct CompSmem {
@@ -293,14 +293,14 @@ __global__ void __launch_bounds__(512) k_pre_dec(const bf16* __restrict__ kv, in
 #pragma unroll 16
     for (int t = 0; t < kRatio; t++) cv += S.sc[t][tid] * S.kv[t][tid];
     S.cv[tid] = cv;
-    const float ss = warp_sum(cv * cv);
+    const float ss = gk::warp_sum(cv * cv);
     if ((tid & 31) == 0) __stcg(xs + (size_t)r * 16 + 2 * x + (tid >> 5), ss);
   }
   asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
   asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
   if (tid < 32) {  // k_compress's second level over the 16 warp sums, every CTA alike
     float v = tid < 16 ? __ldcg(xs + (size_t)r * 16 + tid) : 0.f;
-    v = warp_sum(v);
+    v = gk::warp_sum(v);
     if (tid == 0) S.red[0] = v;
   }
   __syncthreads();

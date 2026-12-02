@@ -7,10 +7,10 @@ Formats: fp8b (FP8 block, fp32 scales), a8 (MXFP8 W8A8), e8 (FP8 block, power-of
      bytes; the dec kind at M ≤ 8 quantizes in the CTA, the same bytes by contract): |y − ref| ≤ ulp_bf16(ref) + 2^-20 ·
      Σ|x·w| at M 1 (decode), 100 (mid), 1024 (prefill)
   2. dec kind: rows alone (M 1) == the same rows of M 16 / M 100 calls; prefill kind: M 1024 == rows [0, 300) +
-     [300, 1024) as two calls; dec == prefill where the format's prefill folds the splits (e8) or the split is 1 —
+     [300, 1024) as two calls; dec == prefill where the format's rule is one for both kinds (e8) or the split is 1 —
      all bitwise
   3. kEpiGluQ == gemm_act_quant(kEpiGlu's rows), bitwise: dec M 6 / 100 (the quantization in the kernel and after it),
-     prefill M 1024
+     prefill M 1024 (fp8b, a8; e8 runs gate_up without the glu epilogue)
   4. ms per call (--no-time: none) at decode M 1, mid M 64 (weights cold), prefill M 4096"""
 import argparse
 import os
@@ -118,6 +118,8 @@ for fname in a.fmt.split(","):
     for name, wparts, k, epi in SHAPES:
         if only and name not in only:
             continue
+        if fmt == E8 and epi in (GLU, GLUQ):  # (e8b: no SwiGLU epilogue — its gated ops are GemmPro / kEpiActQ)
+            epi = BF16
         glu = 1 if epi in (GLU, GLUQ) else 0
         Ws = [make_w(fmt, p, k, glu) for p in wparts]
         hs, hp = [w[0] for w in Ws], [w[1] for w in Ws]

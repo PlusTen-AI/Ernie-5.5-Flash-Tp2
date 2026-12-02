@@ -20,7 +20,7 @@ enum Mode { kUK = 0, kUV = 1 };
 __device__ __forceinline__ uint32_t f8x2_bf16x2(uint32_t two, float s) {  // P2000's dequantization of two codes
   __nv_fp8_e4m3 a, b;
   a.__x = two & 0xFF, b.__x = (two >> 8) & 0xFF;
-  return pack_bf16x2(float(a) * s, float(b) * s);
+  return gk::pack_bf16x2(float(a) * s, float(b) * s);
 }
 
 template <int KC, int MODE>
@@ -73,13 +73,13 @@ __global__ void __launch_bounds__(256) k_bmm(const bf16* __restrict__ x, long xm
       const uint32_t a1 = r1 ? *reinterpret_cast<const uint32_t*>(x1 + 16 * kk) : 0u;
       const uint32_t a2 = r0 ? *reinterpret_cast<const uint32_t*>(x0 + 16 * kk + 8) : 0u;
       const uint32_t a3 = r1 ? *reinterpret_cast<const uint32_t*>(x1 + 16 * kk + 8) : 0u;
-      mma_bf16(acc, a0, a1, a2, a3, b0, b1);
+      gk::mma_bf16(acc, a0, a1, a2, a3, b0, b1);
     }
     __syncwarp();
   }
   const int n = n0 + 2 * t;
-  if (r0) *reinterpret_cast<uint32_t*>(y + g * ym + h * yh + n) = pack_bf16x2(acc[0], acc[1]);
-  if (r1) *reinterpret_cast<uint32_t*>(y + (g + 8) * ym + h * yh + n) = pack_bf16x2(acc[2], acc[3]);
+  if (r0) *reinterpret_cast<uint32_t*>(y + g * ym + h * yh + n) = gk::pack_bf16x2(acc[0], acc[1]);
+  if (r1) *reinterpret_cast<uint32_t*>(y + (g + 8) * ym + h * yh + n) = gk::pack_bf16x2(acc[2], acc[3]);
 }
 
 // false: not covered (M > 16 or another shape) — the caller runs dsa_bmm on the bf16 copy

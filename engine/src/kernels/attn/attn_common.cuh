@@ -5,7 +5,7 @@
 #include <cuda_fp8.h>
 
 #include "core/common.h"
-#include "kernels/gemm/mma.cuh"
+#include "kernels/gemm/gemm_act.cuh"
 #include "kernels/latent/dev.cuh"
 
 namespace e55 {
@@ -14,11 +14,11 @@ __device__ __forceinline__ void load_bf16x8(const bf16* p, float v[8]) {
   const uint4 u = *reinterpret_cast<const uint4*>(p);
   const uint32_t w[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
-  for (int i = 0; i < 4; i++) v[2 * i] = bf16_lo(w[i]), v[2 * i + 1] = bf16_hi(w[i]);
+  for (int i = 0; i < 4; i++) v[2 * i] = gk::bf16_lo(w[i]), v[2 * i + 1] = gk::bf16_hi(w[i]);
 }
 __device__ __forceinline__ void store_bf16x8(bf16* p, const float v[8]) {
   *reinterpret_cast<uint4*>(p) =
-      make_uint4(pack_bf16x2(v[0], v[1]), pack_bf16x2(v[2], v[3]), pack_bf16x2(v[4], v[5]), pack_bf16x2(v[6], v[7]));
+      make_uint4(gk::pack_bf16x2(v[0], v[1]), gk::pack_bf16x2(v[2], v[3]), gk::pack_bf16x2(v[4], v[5]), gk::pack_bf16x2(v[6], v[7]));
 }
 
 // interleaved RoPE on 8 consecutive dims of the rope part (offset r0 = 0, 8, … 56 inside the 64 rope dims) at pos:
@@ -59,24 +59,24 @@ __device__ __forceinline__ void store_kv_row8(uint8_t* row, int d0, const float 
 #pragma unroll
   for (int off = 4; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
   if (d0 < kNope) {
-    const uint32_t e = act_scale_e8(amax, 1e-4f);
+    const uint32_t e = gk::act_scale_e8(amax, 1e-4f);
     uint32_t lo = 0, hi = 0;
 #pragma unroll
-    for (int j = 0; j < 4; j++) lo |= quant_e4m3(v[j], e) << (8 * j), hi |= quant_e4m3(v[4 + j], e) << (8 * j);
+    for (int j = 0; j < 4; j++) lo |= gk::quant_e4m3(v[j], e) << (8 * j), hi |= gk::quant_e4m3(v[4 + j], e) << (8 * j);
     *reinterpret_cast<uint2*>(row + d0) = make_uint2(lo, hi);
     if ((d0 & 63) == 0) row[576 + d0 / 64] = uint8_t(e);
     if (d0 == 0) row[583] = 0;
   } else {  // rows are 584 B apart: only 8-byte aligned
     uint2* dst = reinterpret_cast<uint2*>(row + kNope + 2 * (d0 - kNope));
-    dst[0] = make_uint2(pack_bf16x2(v[0], v[1]), pack_bf16x2(v[2], v[3]));
-    dst[1] = make_uint2(pack_bf16x2(v[4], v[5]), pack_bf16x2(v[6], v[7]));
+    dst[0] = make_uint2(gk::pack_bf16x2(v[0], v[1]), gk::pack_bf16x2(v[2], v[3]));
+    dst[1] = make_uint2(gk::pack_bf16x2(v[4], v[5]), gk::pack_bf16x2(v[6], v[7]));
   }
 }
 
 // part j < 7: nope dims 64j … +63 dequantized (exact in bf16); part 7: the 64 rope dims
 __device__ __forceinline__ void dequant_kv_part(const uint8_t* row, int part, bf16* dst) {
   if (part < 7) {
-    const float s = ue8m0_f32(row[576 + part]);
+    const float s = gk::ue8m0_f32(row[576 + part]);
     const uint8_t* src = row + part * 64;
 #pragma unroll
     for (int j = 0; j < 64; j += 8) {

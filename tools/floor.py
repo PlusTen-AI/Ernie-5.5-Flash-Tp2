@@ -73,16 +73,18 @@ def read_table(path):
 
 
 def rank_bytes(r, rk):
-    """bytes rank rk holds of this tensor, by the table's tp rule (the loader's grammar: rep · skip · own:k · d<k> ·
-    heads:G:<n><r|s>,… · rng:a,b,c)"""
+    """bytes rank rk holds of this tensor, by the table's tp rule (the loader's grammar: rep · skip · own:k · d<k> (col,
+    row) · heads:G:<n><r|s>,… · rng:a,b,c · seg:a,b,… · csf:<rule> — counted at the stored size)"""
     tp, d, n = r["tp"], r["dims"], r["nbytes"]
+    if tp.startswith("csf:"):
+        tp = tp[4:]
     if tp == "skip":
         return 0
     if tp == "rep":
         return n
     if tp.startswith("own:"):
         return n if int(tp[4:]) == rk else 0
-    if re.fullmatch(r"d\d", tp):
+    if re.fullmatch(r"d\d", tp) or tp in ("col", "row") or tp.startswith("seg:"):
         return n // WORLD
     if tp.startswith("heads:"):
         _, g, fl = tp.split(":")

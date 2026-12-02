@@ -1,9 +1,9 @@
-// moe_aq.cu — test-only: the engine's act_quant (kernels/gemm/fp8.cu k_act_quant, copied verbatim) so the MoE test
-// can quantize the latent exactly as model.cc does without building the GEMM family.
+// moe_aq.cu — test-only: the engine's act quant (common kernels/gemm gemm_e8.cuh k_act_quant, copied verbatim) so the
+// MoE test can quantize the latent exactly as model.cc does without building the GEMM family.
 #include <cuda_runtime.h>
 
 #include "core/common.h"
-#include "kernels/gemm/mma.cuh"
+#include "kernels/gemm/gemm_act.cuh"
 
 namespace e55 {
 namespace {
@@ -16,15 +16,15 @@ __global__ void k_act_quant(const bf16* x, int ldx, int M, int k, int G, uint8_t
   float v[4] = {0.f, 0.f, 0.f, 0.f};
   if (ok) {
     const uint2 u = *reinterpret_cast<const uint2*>(x + (size_t)row * ldx + c);
-    v[0] = bf16_lo(u.x), v[1] = bf16_hi(u.x), v[2] = bf16_lo(u.y), v[3] = bf16_hi(u.y);
+    v[0] = gk::bf16_lo(u.x), v[1] = gk::bf16_hi(u.x), v[2] = gk::bf16_lo(u.y), v[3] = gk::bf16_hi(u.y);
   }
   float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
   for (int o = (G >> 3); o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-  const uint32_t e = act_scale_e8(m, 1e-10f);
+  const uint32_t e = gk::act_scale_e8(m, 1e-10f);
   if (!ok) return;
   uint32_t out = 0;
 #pragma unroll
-  for (int j = 0; j < 4; j++) out |= quant_e4m3(v[j], e) << (8 * j);
+  for (int j = 0; j < 4; j++) out |= gk::quant_e4m3(v[j], e) << (8 * j);
   *reinterpret_cast<uint32_t*>(q + (size_t)row * ld + c) = out;
   if ((c % G) == 0) sc[(size_t)row * (ld / G) + c / G] = uint8_t(e);
 }

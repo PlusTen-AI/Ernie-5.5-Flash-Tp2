@@ -268,10 +268,11 @@ inline double cost(long tiles, int per, double wave, const double* part) {
 // Row or Small for (N, M). M ≤ 256 is weight-bandwidth bound: Small (more CTAs in flight). Above, bf16 weights take Row
 // (the bf16 Small tile is bandwidth bound: ~72 TF vs 88–90); MXFP8 compares wave costs measured on GB10 (K = 2560/3072,
 // relative to a full Row wave): Row partial wave with 1 CTA/SM 0.64; Small (half the rows per tile, 3 CTAs/SM) full
-// wave 0.76, partial 0.49 (1/SM) · 0.80 (2/SM). The model's misses measured ≤ 1.3 %.
+// wave 0.76, partial 0.49 (1/SM) · 0.80 (2/SM). The model's misses measured ≤ 1.3 %. P900 tune: the model's table first.
 template <int FMT, bool F32>
 int pick(const Lin& L, int M) {
   if (g_force >= 0) return g_force;
+  if (const int t = tune::pick(tune::kLinPf, FMT, L.n, L.k, 0, M, patch::on(patch::tune)); t >= 0) return t;
   if (M <= 256) return 1;
   if (FMT != WMat::MXFP8) return 0;
   static constexpr double row_part[] = {0.64, 1.0}, small_part[] = {0.49, 0.80, 1.0};

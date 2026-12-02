@@ -22,8 +22,11 @@ Caches::Caches(int slots, long max_pos, long slack, KvPool* pool, int rank, int 
 Caches::~Caches() {
   if (ready_) cudaDeviceSynchronize();
   for (auto& k : k_) {
-    if (!pool_ || k.state)
+    if (k.state) {
+      if (!k.mem.empty()) cudaFree(k.mem[0]);  // (one allocation: every layer)
+    } else if (!pool_) {
       for (auto* p : k.mem) cudaFree(p);
+    }
     for (auto* p : k.recm) cudaFree(p);
     for (auto* t : k.table) cudaFree(t);
     cudaFree(k.dlive), cudaFree(k.dkeep);
@@ -32,12 +35,14 @@ Caches::~Caches() {
   // (pool arrays: unmapped by the pool's destructor)
 }
 
-int Caches::pos_kind(const std::string& name, size_t row_bytes, int layers, int ratio, int page_rows, int split) {
+int Caches::pos_kind(const std::string& name, size_t row_bytes, int layers, int ratio, int page_rows, int split,
+                     long stride_rows) {
   if (ready_ || !row_bytes || layers < 1 || ratio < 1 || page_rows < 0 || (split != 1 && split != world_) ||
-      (split > 1 && !page_rows) || (page_rows && (size_t(page_rows) * row_bytes) % 16))
+      (split > 1 && !page_rows) || (page_rows && (size_t(page_rows) * row_bytes) % 16) || stride_rows < 0 ||
+      (stride_rows && ((size_t(stride_rows) * row_bytes) % KvPool::kChunk || (page_rows && stride_rows % page_rows))))
     qlog::fail("cache", "pos kind %s", name.c_str());
   Kind k{name, false, row_bytes, layers, ratio};
-  k.page_rows = page_rows, k.split = split;
+  k.page_rows = page_rows, k.split = split, k.stride_rows = stride_rows;
   k_.push_back(std::move(k));
   return int(k_.size()) - 1;
 }
@@ -81,6 +86,10 @@ void Caches::ready(cudaStream_t s) {
   for (auto& k : k_) {
     if (!k.state) {
       size_t most = bytes(k, max_pos_);
+      if (k.stride_rows) {  // whole rows a slot (with the pool: whole stride_rows rows, chunk multiples)
+        const size_t u = (pool_ ? size_t(k.stride_rows) : 1) * k.row;
+        most = (most + u - 1) / u * u;
+      }
       if (pool_ && k.page_rows) {  // the slot stride a whole number of pages (kernels index slot · pages · page bytes;
                                    // address range only — chunks are still mapped as the slot grows)
         const size_t pb = size_t(k.page_rows) * k.row;
@@ -92,7 +101,7 @@ void Caches::ready(cudaStream_t s) {
         for (int L = 0; L < k.layers; L++) k.arr.push_back(pool_->add(most, S_));
         k.stride = (long long)(KvPool::chunks_for(most) * KvPool::kChunk);
       } else {  // P125 off: whole, zeroed
-        k.stride = (long long)up(most, kAlign);
+        k.stride = (long long)(k.stride_rows ? most : up(most, kAlign));
         for (int L = 0; L < k.layers; L++) {
           uint8_t* p = nullptr;
           CUDA_CHECK(cudaMalloc(&p, size_t(k.stride) * S_));
@@ -103,11 +112,11 @@ void Caches::ready(cudaStream_t s) {
       continue;
     }
     k.stride = (long long)(k.row * k.pages);
+    uint8_t* all = nullptr;
+    CUDA_CHECK(cudaMalloc(&all, size_t(k.stride) * S_ * k.layers));
+    CUDA_CHECK(cudaMemsetAsync(all, 0, size_t(k.stride) * S_ * k.layers, s));
     for (int L = 0; L < k.layers; L++) {
-      uint8_t* p = nullptr;
-      CUDA_CHECK(cudaMalloc(&p, size_t(k.stride) * S_));
-      CUDA_CHECK(cudaMemsetAsync(p, 0, size_t(k.stride) * S_, s));
-      k.mem.push_back(p);
+      k.mem.push_back(all + size_t(k.stride) * S_ * L);
       if (k.rec_rows) {
         k.rstride = (long long)(k.rec_bytes * k.rec_rows);
         uint8_t* r = nullptr;
@@ -148,8 +157,7 @@ void Caches::ready(cudaStream_t s) {
 
 PosView Caches::pos(int kind, int layer) const {
   const Kind& k = k_.at(kind);
-  if (k.state || k.split > 1 || layer < 0 || layer >= k.layers)
-    qlog::fail("cache", "pos view %s layer %d", k.name.c_str(), layer);
+  if (k.state || layer < 0 || layer >= k.layers) qlog::fail("cache", "pos view %s layer %d", k.name.c_str(), layer);
   return PosView{base(k, layer), k.stride, int(k.row), k.ratio};
 }
 PageView Caches::pages(int kind, int layer) const {

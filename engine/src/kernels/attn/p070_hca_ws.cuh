@@ -110,7 +110,7 @@ __global__ void __launch_bounds__(kTh, 1)
           uint4 v = make_uint4(0, 0, 0, 0);
           if (ok) {
             const int grp = u >> 3;
-            const float s = ue8m0_f32(((grp < 4 ? rsc.x : rsc.y) >> (8 * (grp & 3))) & 0xFF);
+            const float s = gk::ue8m0_f32(((grp < 4 ? rsc.x : rsc.y) >> (8 * (grp & 3))) & 0xFF);
             v = make_uint4(p041::e4m3x2_bf16x2(rw[i].x & 0xFFFF, s), p041::e4m3x2_bf16x2(rw[i].x >> 16, s),
                            p041::e4m3x2_bf16x2(rw[i].y & 0xFFFF, s), p041::e4m3x2_bf16x2(rw[i].y >> 16, s));
           }
@@ -150,7 +150,7 @@ __global__ void __launch_bounds__(kTh, 1)
           float ss = 0.f;
 #pragma unroll
           for (int j = 0; j < 8; j++) ss += v[it][j] * v[it][j];
-          ss = warp_sum(ss);
+          ss = gk::warp_sum(ss);
           if (lane == 0 && hh < kLH) S.red[2 * hh + (warp & 1)] = ss;
         }
         __syncthreads();
@@ -354,9 +354,9 @@ __global__ void __launch_bounds__(kTh, 1)
             const int d = 64 * vw + 8 * (n0 + n) + 2 * t;
             const float* ac = acc[a][n0 + n];
             *reinterpret_cast<uint32_t*>(&ob[h * kKS + d]) =
-                pack_bf16x2(__fdiv_rn(x[n][0] + fa * ac[0], da), __fdiv_rn(x[n][1] + fa * ac[1], da));
+                gk::pack_bf16x2(__fdiv_rn(x[n][0] + fa * ac[0], da), __fdiv_rn(x[n][1] + fa * ac[1], da));
             *reinterpret_cast<uint32_t*>(&ob[(h + 8) * kKS + d]) =
-                pack_bf16x2(__fdiv_rn(x[n][2] + fb * ac[2], db), __fdiv_rn(x[n][3] + fb * ac[3], db));
+                gk::pack_bf16x2(__fdiv_rn(x[n][2] + fb * ac[2], db), __fdiv_rn(x[n][3] + fb * ac[3], db));
           }
         }
     }

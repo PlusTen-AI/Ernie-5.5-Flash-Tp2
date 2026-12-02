@@ -46,13 +46,13 @@ __global__ void __launch_bounds__(256) k_bmm(const bf16* __restrict__ x, long xm
       const uint32_t a1 = r1 ? *reinterpret_cast<const uint32_t*>(x1 + 16 * kk) : 0u;
       const uint32_t a2 = r0 ? *reinterpret_cast<const uint32_t*>(x0 + 16 * kk + 8) : 0u;
       const uint32_t a3 = r1 ? *reinterpret_cast<const uint32_t*>(x1 + 16 * kk + 8) : 0u;
-      mma_bf16(acc, a0, a1, a2, a3, b0, b1);
+      gk::mma_bf16(acc, a0, a1, a2, a3, b0, b1);
     }
     __syncwarp();
   }
   const int n = n0 + 2 * t;
-  if (r0) *reinterpret_cast<uint32_t*>(y + g * ym + h * yh + n) = pack_bf16x2(acc[0], acc[1]);
-  if (r1) *reinterpret_cast<uint32_t*>(y + (g + 8) * ym + h * yh + n) = pack_bf16x2(acc[2], acc[3]);
+  if (r0) *reinterpret_cast<uint32_t*>(y + g * ym + h * yh + n) = gk::pack_bf16x2(acc[0], acc[1]);
+  if (r1) *reinterpret_cast<uint32_t*>(y + (g + 8) * ym + h * yh + n) = gk::pack_bf16x2(acc[2], acc[3]);
 }
 
 // false: shape not covered (the base runs)

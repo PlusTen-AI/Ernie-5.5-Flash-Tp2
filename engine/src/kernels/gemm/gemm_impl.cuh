@@ -1,8 +1,10 @@
 // gemm_impl.cuh — the format GEMM library's host side (contract: gemm.h): packing at upload, the activation
 // quantization, and the dispatch of a call to the dec-kind skeleton kernel (gemm_dec.cuh) or the prefill-kind ones
-// (gemm_pf.cuh, gemm_pffb.cuh) with the weight's format policy (gemm_fmt.cuh). Included once by the model's
-// kernels/gemm/gemm.cu, which also defines gemm_model() (its SwiGLU clamp and schedule switches); define PLUS_GEMM_E8
-// before the include for kGemmFp8e8 (else that format fails at upload).
+// (gemm_pf.cuh, gemm_pffb.cuh) with the weight's format policy (gemm_fmt.cuh) — or, e8b, to its schedules (gemm_e8.cuh).
+// Included once by the model's kernels/gemm/gemm.cu, which also defines gemm_model() (its SwiGLU clamp and schedule
+// switches). The formats built: PLUS_GEMM_FB (fp8b + mxfp8_a8, default 1), PLUS_GEMM_E8 (e8b, default 0) — defined
+// before the include; a format not built fails at upload. e8b with the model's own fused ops: PLUS_GEMM_HOOKS 1 and its
+// struct GemmHooks (gemm_e8_ops.cuh) before the include.
 #include "kernels/gemm/gemm.h"
 
 #include <algorithm>
@@ -13,6 +15,7 @@
 #include <type_traits>
 
 #include "core/log.h"
+#include "core/tune.h"
 // clang-format off
 #include "kernels/gemm/gemm_fmt.cuh"
 #include "kernels/gemm/gemm_dec.cuh"
@@ -23,11 +26,19 @@
 #ifndef PLUS_GEMM_E8
 #define PLUS_GEMM_E8 0
 #endif
+#ifndef PLUS_GEMM_FB
+#define PLUS_GEMM_FB 1
+#endif
+#ifndef PLUS_GEMM_HOOKS
+#define PLUS_GEMM_HOOKS 0
+#endif
+#if PLUS_GEMM_E8
+#include "kernels/gemm/gemm_e8.cuh"
+#endif
 
 namespace PLUS_NS {
 namespace {
 
-using gk::fmt_e8b;
 using gk::fmt_fp8b;
 using gk::fmt_mxfp8_a8;
 
@@ -65,9 +76,10 @@ void opt_in(K* fn, int smem) {  // once per instantiation, at first use (an uplo
   CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
 }
 
-bool built(int fmt) { return fmt == kGemmFp8b || fmt == kGemmMxfp8A8 || (PLUS_GEMM_E8 && fmt == kGemmFp8e8); }
+bool built(int fmt) { return (PLUS_GEMM_FB && (fmt == kGemmFp8b || fmt == kGemmMxfp8A8)) || (PLUS_GEMM_E8 && fmt == kGemmFp8e8); }
 gk::SplitRule split_rule(int fmt) { return fmt == kGemmFp8e8 ? gk::kSplitE8 : gk::kSplitG; }
 
+#if PLUS_GEMM_FB
 // ---- activation quantization -----------------------------------------------------------------------------------------
 // one half-warp a (row, 128-group), 8 elements a lane (per_token_group_quant_fp8's 16 threads a group); rule A
 // (gemm_act.cuh) a G-group = G / 8 lanes, its scale stored by the group's first lane (A::store)
@@ -106,6 +118,14 @@ int mt_for(int M) {
   if (M <= 16) return 16;
   if (M <= 64) return 32;
   return 64;
+}
+// a launch's token tile: the model's table (P900; any MT keeps a row's chains), else mt_for
+int dec_tile(int fmt, const GemmOut* outs, const int* ids, int n, int Mc, const GemmModel& md) {
+  int rows = 0;
+  for (int i = 0; i < n; i++) rows += outs[ids[i]].L->n;
+  const GemmOut& o = outs[ids[0]];
+  const int t = tune::pick(tune::kGemmDec, fmt, rows, o.L->k, o.epi, Mc, md.tune);
+  return t > 0 ? t : mt_for(Mc);
 }
 template <class P, int MT, bool WHOLE, bool LATE>
 void dec_launch(const gdec::Args& a, cudaStream_t s) {
@@ -165,7 +185,7 @@ void dec_once(int fmt, const GemmOut* outs, const int* ids, int n, const Src& sr
   const bool gq = md.gluq_dec;  // GluQ's quantization in the kernel
   a.cnt = ws.cnt, a.cntld = ws.cntld;
   for (int i = 0; i < n; i++) a.smax = std::max(a.smax, outs[ids[i]].L->split);
-  const int MT = whole ? 8 : mt_for(Mc);
+  const int MT = whole ? 8 : dec_tile(fmt, outs, ids, n, Mc, md);
   a.H = cdiv(Mc, MT);
   int units = 0, ngmax = 0;
   for (int i = 0; i < n; i++) {
@@ -193,14 +213,9 @@ void dec_once(int fmt, const GemmOut* outs, const int* ids, int n, const Src& sr
   if (fmt == kGemmFp8b) {
     a.ringb = ring_bytes<fmt_fp8b>(MT, whole, ngmax);
     late ? dec_fmt<fmt_fp8b, true>(whole, MT, a, s) : dec_fmt<fmt_fp8b, false>(whole, MT, a, s);
-  } else if (fmt == kGemmMxfp8A8) {
+  } else {
     a.ringb = ring_bytes<fmt_mxfp8_a8>(MT, whole, ngmax);
     late ? dec_fmt<fmt_mxfp8_a8, true>(whole, MT, a, s) : dec_fmt<fmt_mxfp8_a8, false>(whole, MT, a, s);
-  } else {
-#if PLUS_GEMM_E8
-    a.ringb = ring_bytes<fmt_e8b>(MT, whole, ngmax);
-    late ? dec_fmt<fmt_e8b, true>(whole, MT, a, s) : dec_fmt<fmt_e8b, false>(whole, MT, a, s);
-#endif
   }
   for (int i = 0; i < n && !gq; i++) {  // kEpiGluQ: the SwiGLU rows quantized as the next GEMM's activation
     const GemmOut& o = outs[ids[i]];
@@ -212,10 +227,10 @@ void dec_once(int fmt, const GemmOut* outs, const int* ids, int n, const Src& sr
 }
 
 // ---- prefill kind ---------------------------------------------------------------------------------------------------
-template <class P, int BN, int BM, int ST, int KS, int NJ, int EPP, bool LATE, bool FOLD = false>
+template <class P, int BN, int BM, int ST, int KS, int NJ, int EPP, bool LATE>
 void pf_launch(const gpf::Args& a, cudaStream_t s) {
   using C = gpf::Cfg<P, BN, BM, ST, KS, NJ, EPP>;
-  auto* fn = gpf::k_pf<P, BN, BM, ST, KS, NJ, EPP, LATE, FOLD>;
+  auto* fn = gpf::k_pf<P, BN, BM, ST, KS, NJ, EPP, LATE>;
   static bool init = (opt_in(fn, C::SMEM), true);
   (void)init;
   gpf::Args aa = a;
@@ -258,15 +273,15 @@ void pf_fb2_launch(const gpf::Args& a, cudaStream_t s) {  // pf_fb2 (GLM P1016)
 // at its end; rows swizzled, fmt_fp8b_sw; 49 KB: 2 CTAs an SM), 8 = its kEpiGluQ form 256 × 64 of 8 warps in 2 stages
 // of 128 k (1 CTA an SM). 3 = tests: the 8-warp 128 × 128 tile of 64 × 32 warp tiles. pf_fb2 (GLM P1016; fp8b but
 // kEpiGluQ, gemm_pffb.cuh): 10 = 128 × 64 of 4 warps (64 × 32) in 4 stages of 64 k; 12 (n ≥ 8192, k ≤ 2048: q_b) = 128
-// × 128 of 4 warps (64 × 64, the group in quarters). Measured 11-30 (one GPU): GLM patches.def P1014 / P1101 / P1016. e8b
-// (the split fold: 64 × 32 warp tiles, acc + the running sum in registers): 1 = 128 × 64 of 4 warps, 3 stages of 32 k
-// (≤ 512 rows); 3 = 128 × 128 of 8 warps, 3 stages of 64 k; 2 = 256 × 64 of 8 warps (kEpiGluQ: 128 SwiGLU features a
-// CTA). (e8b's tiles: not measured against ERNIE's P1001 / P1007 / P1010 schedules.)
+// × 128 of 4 warps (64 × 64, the group in quarters). Measured 11-30 (one GPU): GLM patches.def P1014 / P1101 / P1016.
+// (e8b: its own schedules, gemm_e8.cuh.)
 int g_pf_force = -1;  // tests
 int pf_cfg(int fmt, const GemmOut& o, int M, const GemmModel& md) {
   if (g_pf_force >= 0) return g_pf_force;
+  // P900: the model's table, among the forms whose switches are on
+  const int t = tune::pick(tune::kGemmPf, fmt, o.L->n, o.L->k, o.epi, M, md.tune);
+  if (t >= 0 && (t == 5 ? md.pf_mx2 : t == 8 || t == 9 ? md.pf_fb : t == 10 || t == 12 ? md.pf_fb2 : true)) return t;
   const bool glq = o.epi == kEpiGluQ;
-  if (fmt == kGemmFp8e8) return glq ? 2 : M > 512 ? 3 : 1;
   if (M > 512 && fmt == kGemmMxfp8A8 && md.pf_mx2) return 5;
   if (M > 512 && fmt == kGemmFp8b && !glq && md.pf_fb2) return o.L->n >= 8192 && o.L->k <= 2048 ? 12 : 10;
   if (M > 512 && fmt == kGemmFp8b && md.pf_fb) return glq ? 8 : 9;
@@ -275,16 +290,11 @@ int pf_cfg(int fmt, const GemmOut& o, int M, const GemmModel& md) {
 }
 void pf_tile(int fmt, int cfg, int& BN, int& BM) {
   BN = cfg == 2 || cfg == 8 ? 256 : 128;
-  if (fmt == kGemmFp8e8) BM = cfg == 3 ? 128 : 64;
-  else BM = fmt != kGemmFp8b ? (cfg == 1 ? 64 : 128) : (cfg == 3 || cfg == 12 ? 128 : 64);
+  BM = fmt != kGemmFp8b ? (cfg == 1 ? 64 : 128) : (cfg == 3 || cfg == 12 ? 128 : 64);
 }
 template <class P, bool LATE>
 void pf_dispatch(int cfg, const gpf::Args& a, cudaStream_t s) {
-  if constexpr (std::is_same_v<P, fmt_e8b>) {
-    if (cfg == 1) return pf_launch<P, 128, 64, 3, 32, 4, 1, LATE, true>(a, s);
-    if (cfg == 2) return pf_launch<P, 256, 64, 3, 64, 4, 1, LATE, true>(a, s);
-    if (cfg == 3) return pf_launch<P, 128, 128, 3, 64, 4, 1, LATE, true>(a, s);
-  } else if constexpr (P::kStage) {
+  if constexpr (P::kStage) {
     if (cfg == 0 || cfg == 1) return pf_launch<P, 128, 64, 3, 64, 4, 1, LATE>(a, s);
     if (cfg == 2) return pf_launch<P, 256, 64, 3, 64, 4, 1, LATE>(a, s);
     if (cfg == 3) return pf_launch<P, 128, 128, 4, 64, 4, 1, LATE>(a, s);
@@ -314,37 +324,37 @@ void pf_once(int fmt, const GemmOut* outs, const int* ids, int n, const Src& src
     const GemmLin& L = *o.L;
     gpf::Part& p = a.p[i];
     p.w = L.w, p.ws = L.s, p.n = L.n, p.npad = L.npad, p.glu = L.glu, p.nt0 = nt, p.ntiles = cdiv(L.npad, BN);
-    p.fold = fmt == kGemmFp8e8 ? L.split : 1;
     p.epi = o.epi, p.y = o.y, p.ldy = o.ldy, p.e = o.e, p.lde = o.lde, p.q = o.q, p.qs = o.qs, p.ldq = o.ldq;
     nt += p.ntiles;
   }
   a.ntiles = nt;
   a.x = src.x, a.ldx = src.ldx, a.xs = src.xs, a.ldxs = src.ldxs;
   if (fmt == kGemmFp8b) late ? pf_dispatch<fmt_fp8b, true>(cfg, a, s) : pf_dispatch<fmt_fp8b, false>(cfg, a, s);
-  else if (fmt == kGemmMxfp8A8) late ? pf_dispatch<fmt_mxfp8_a8, true>(cfg, a, s) : pf_dispatch<fmt_mxfp8_a8, false>(cfg, a, s);
-#if PLUS_GEMM_E8
-  else late ? pf_dispatch<fmt_e8b, true>(cfg, a, s) : pf_dispatch<fmt_e8b, false>(cfg, a, s);
-#endif
+  else late ? pf_dispatch<fmt_mxfp8_a8, true>(cfg, a, s) : pf_dispatch<fmt_mxfp8_a8, false>(cfg, a, s);
 }
+#endif  // PLUS_GEMM_FB
 
 }  // namespace
 
 // ---- upload ---------------------------------------------------------------------------------------------------------
 GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<const void*>& s,
-                  const std::vector<int>& parts, int glu, int split) {
+                  const std::vector<int>& parts, int glu, int split, int groups) {
   if (!built(fmt)) qlog::fail("gemm", "format %d (not built here)", fmt);
   const bool mx = fmt == kGemmMxfp8A8;  // ue8m0 [n, k/32] scales; else fp32 per 128 × 128 block and part
+  const bool e8 = fmt == kGemmFp8e8;    // e8b: the block scales as UE8M0 bytes
   const gk::SplitRule rule = split_rule(fmt);
   if (n <= 0 || n % 16 || k <= 0 || k % rule.unit) qlog::fail("gemm", "shape %d×%d (n %% 16, k %% %d)", n, k, rule.unit);
-  if (glu && n % 64) qlog::fail("gemm", "glu weight of %d rows (multiple of 64)", n);
+  if (glu && (n % 64 || e8)) qlog::fail("gemm", "glu weight of %d rows (multiple of 64; fp8b / mxfp8_a8)", n);
+  if (groups < 1 || (groups > 1 && (!e8 || n % groups || (n / groups) % 64)))
+    qlog::fail("gemm", "groups %d of %d rows (e8b, groups of 64-row multiples)", groups, n);
   int psum = 0;
   for (int p : parts) psum += p;
   if (psum != n || (!mx && s.size() != parts.size()) || (mx && s.size() != 1))
     qlog::fail("gemm", "parts / scales do not match %d rows", n);
   GemmLin L;
-  L.fmt = fmt, L.n = n, L.k = k, L.npad = cdiv(n, 64) * 64, L.glu = glu;
+  L.fmt = fmt, L.n = n, L.k = k, L.npad = cdiv(n, 64) * 64, L.glu = glu, L.groups = groups;
   L.split = split > 0 ? split : gk::pick_split(L.npad, k, rule);
-  if ((k / rule.unit) % L.split || L.split > 8) qlog::fail("gemm", "split %d of k %d", L.split, k);
+  if ((k / rule.unit) % L.split || L.split > rule.smax) qlog::fail("gemm", "split %d of k %d", L.split, k);
   const int KB = k / 32, KG = k / 128, tiles = L.npad / 16, d = n / 2;
   const int pack = mx ? gk::kPackMx : gk::kPackNat;
   auto lrow = [&](int pr) {  // packed row → logical row (glu: per 64-row block gate 32 ‖ up 32)
@@ -353,7 +363,7 @@ GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<con
     return i < 32 ? 32 * b + i : d + 32 * b + (i - 32);
   };
   std::vector<uint8_t> pw((size_t)tiles * KB * 512, 0);
-  std::vector<uint8_t> ps(mx ? (size_t)tiles * KB * 16 : (size_t)tiles * KG * 4, 0);
+  std::vector<uint8_t> ps(mx ? (size_t)tiles * KB * 16 : (size_t)tiles * KG * (e8 ? 1 : 4), 0);
   std::vector<int> pstart(parts.size());
   for (size_t i = 1; i < parts.size(); i++) pstart[i] = pstart[i - 1] + parts[i - 1];
   std::atomic<int> bad{-1};
@@ -368,14 +378,8 @@ GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<con
         qlog::fail("gemm", "16-row tile %d straddles a part or a 128-row block", T);
       const float* sp = static_cast<const float*>(s[p]);
       for (int kg = 0; kg < KG; kg++) {
-        uint8_t* o = &ps[((size_t)T * KG + kg) * 4];
-        if (fmt == kGemmFp8b) {
-          std::memcpy(o, &sp[(size_t)(rp / 128) * KG + kg], 4);
-        } else {  // e8b: the ue8m0 of a power of two, four times
-          uint8_t e = 0;
-          if (!gk::pow2_e8(sp[(size_t)(rp / 128) * KG + kg], e)) bad = T;
-          std::memset(o, e, 4);
-        }
+        if (!e8) std::memcpy(&ps[((size_t)T * KG + kg) * 4], &sp[(size_t)(rp / 128) * KG + kg], 4);
+        else if (!gk::pow2_e8(sp[(size_t)(rp / 128) * KG + kg], ps[(size_t)T * KG + kg])) bad = T;  // its UE8M0 byte
       }
     }
     for (int kb = 0; kb < KB; kb++) {
@@ -401,7 +405,7 @@ GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<con
   return L;
 }
 
-GemmLin gemm_upload(const Weights& W, const std::vector<std::string>& names, int glu, int fp8) {
+GemmLin gemm_upload(const Weights& W, const std::vector<std::string>& names, int glu, int fp8, int groups) {
   if (names.empty()) qlog::fail("gemm", "tensor list is empty");
   if (fp8 != kGemmFp8b && fp8 != kGemmFp8e8) qlog::fail("gemm", "FP8 block format %d", fp8);
   std::vector<uint8_t> wb, sm;  // weights; mxfp8 scales (concatenated)
@@ -433,7 +437,7 @@ GemmLin gemm_upload(const Weights& W, const std::vector<std::string>& names, int
   if (fmt == kGemmMxfp8A8) s.push_back(sm.data());
   else
     for (auto& v : sp) s.push_back(v.data());
-  return gemm_make(fmt, n, k, wb.data(), s, parts, glu);
+  return gemm_make(fmt, n, k, wb.data(), s, parts, glu, 0, groups);
 }
 
 void gemm_free(GemmLin& L) {
@@ -442,7 +446,7 @@ void gemm_free(GemmLin& L) {
   L = GemmLin{};
 }
 
-GemmWs gemm_ws_alloc(int max_rows, int max_k, int max_d) {
+GemmWs gemm_ws_alloc(int max_rows, int max_k, int max_d, size_t part_bytes) {
   GemmWs ws;
   ws.max_rows = max_rows, ws.max_k = max_k, ws.max_d = max_d;
   if (max_rows > 0 && max_k > 0) {
@@ -456,6 +460,10 @@ GemmWs gemm_ws_alloc(int max_rows, int max_k, int max_d) {
     CUDA_CHECK(cudaMalloc(&ws.cnt, cb));
     CUDA_CHECK(cudaMemset(ws.cnt, 0, cb));
   }
+  if (part_bytes > 0) {
+    CUDA_CHECK(cudaMalloc(&ws.part, part_bytes));
+    ws.part_bytes = part_bytes;
+  }
   return ws;
 }
 void gemm_ws_free(GemmWs& ws) {
@@ -463,34 +471,60 @@ void gemm_ws_free(GemmWs& ws) {
   if (ws.qs) cudaFree(ws.qs);
   if (ws.h) cudaFree(ws.h);
   if (ws.cnt) cudaFree(ws.cnt);
+  if (ws.part) cudaFree(ws.part);
   ws = GemmWs{};
+}
+size_t gemm_ws_part(const GemmLin& L, int M) {
+  return L.fmt == kGemmFp8e8 && L.split > 1 ? (size_t)L.split * M * L.n * 4 : 0;
 }
 
 void gemm_act_quant(int fmt, const bf16* x, int ldx, int M, int k, uint8_t* q, int ldq, void* qs, cudaStream_t s) {
   if (M <= 0) return;
-  if (k % 128 || ldq % 128 || ldx % 8) qlog::fail("gemm", "act quant k %d ldq %d ldx %d", k, ldq, ldx);
   if (!built(fmt)) qlog::fail("gemm", "act quant of format %d", fmt);
+#if PLUS_GEMM_E8
+  if (fmt == kGemmFp8e8) return ge8::act_quant(x, ldx, M, k, 128, q, ldq, static_cast<uint8_t*>(qs), s);
+#endif
+#if PLUS_GEMM_FB
+  if (k % 128 || ldq % 128 || ldx % 8) qlog::fail("gemm", "act quant k %d ldq %d ldx %d", k, ldq, ldx);
   const long pairs = (long)M * (k / 128);
   int G = k / 128;
   void* args[] = {&x, &ldx, &M, &G, &q, &ldq, &qs};
   const void* fn = fmt == kGemmFp8b ? reinterpret_cast<const void*>(k_act_q8<gk::ActF32>)
                                     : reinterpret_cast<const void*>(k_act_q8<gk::ActMx>);
-#if PLUS_GEMM_E8
-  if (fmt == kGemmFp8e8) fn = reinterpret_cast<const void*>(k_act_q8<gk::ActE8>);
-#endif
   launch_cfg(fn, dim3(unsigned((pairs + 15) / 16)), dim3(256), 0, s, 1, args);
+#endif
+}
+void gemm_act_quant_e8(const bf16* x, int ldx, int M, int k, int G, uint8_t* q, int ldq, uint8_t* qs, cudaStream_t s) {
+#if PLUS_GEMM_E8
+  ge8::act_quant(x, ldx, M, k, G, q, ldq, qs, s);
+#else
+  (void)x, (void)ldx, (void)M, (void)k, (void)G, (void)q, (void)ldq, (void)qs, (void)s;
+  qlog::fail("gemm", "e8b act quant (not built here)");
+#endif
 }
 
 // ---- the call -------------------------------------------------------------------------------------------------------
-void gemm(int kind, const GemmOut* outs, int n, const GemmAct& act, int M, GemmWs& ws, cudaStream_t s, bool chain) {
+void gemm(int kind, const GemmOut* outs, int n, const GemmAct& act, int M, GemmWs& ws, cudaStream_t s, bool chain,
+          const GemmAux* aux) {
   if (M <= 0 || n <= 0) return;
   if (n > kGemmMaxParts) qlog::fail("gemm", "%d weights in one call", n);
   const int fmt = outs[0].L->fmt, k = outs[0].L->k;
   const GemmModel md = gemm_model();
+  for (int i = 1; i < n; i++)
+    if (outs[i].L->fmt != fmt || outs[i].L->k != k) qlog::fail("gemm", "one call: one format, one k");
+  if (fmt == kGemmFp8e8) {
+#if PLUS_GEMM_E8
+    for (int i = 0; i < n; i++)
+      if (outs[i].epi == kEpiGlu || outs[i].epi == kEpiGluQ) qlog::fail("gemm", "e8b: epilogue %d", outs[i].epi);
+    return ge8::call(outs, n, act, M, ws, s, aux, md);
+#endif
+  }
+#if PLUS_GEMM_FB
+  if (aux || act.pro || act.gx || act.gs) qlog::fail("gemm", "a side op, a prologue op, a grouped activation: e8b");
   int ngluq = 0;
   for (int i = 0; i < n; i++) {
     const GemmOut& o = outs[i];
-    if (o.L->fmt != fmt || o.L->k != k) qlog::fail("gemm", "one call: one format, one k");
+    if (o.epi > kEpiGluQ) qlog::fail("gemm", "epilogue %d: e8b", o.epi);
     const bool g = o.epi == kEpiGlu || o.epi == kEpiGluQ;
     if (g != (o.L->glu != 0)) qlog::fail("gemm", "epilogue %d on a %sglu weight", o.epi, o.L->glu ? "" : "non-");
     if (o.epi == kEpiGluQ) {
@@ -557,18 +591,60 @@ void gemm(int kind, const GemmOut* outs, int n, const GemmAct& act, int M, GemmW
     pf_once(fmt, outs, ids, nn, src, M, cfg, chain && first, md, s);
     first = false;
   }
+#else
+  (void)kind, (void)act, (void)ws, (void)s, (void)chain, (void)aux, (void)md;
+  qlog::fail("gemm", "format %d (not built here)", fmt);
+#endif
+}
+
+// ---- e8b questions and tests ----------------------------------------------------------------------------------------
+bool gemm_ops_ok(int M) { return M >= 1 && gemm_model().e8_ops; }
+bool gemm_act_in_cta(int M) {
+  const GemmModel md = gemm_model();
+  return M <= 8 && md.e8_fuse_act && md.e8_dec;
+}
+bool gemm_epi_in_store(const GemmLin& L, int M, int epi, const GemmWs& ws) {
+#if PLUS_GEMM_E8
+  if (L.fmt == kGemmFp8e8) {
+    GemmOut o;
+    o.L = &L, o.epi = epi;
+    return ge8::tile_epi(L, M, o, nullptr, 0, 0, ws.part, gemm_model());
+  }
+#endif
+  (void)L, (void)M, (void)epi, (void)ws;
+  return false;
+}
+int gemm_test_e8(int what, int v) {
+  int o = 0;
+#if PLUS_GEMM_E8
+  int& r = what == kTestE8Seq ? ge8::seq::g_cfg : what == kTestE8Mid ? ge8::mid::g_mt : ge8::dec::g_pfn;
+  o = r, r = v;
+#else
+  (void)what, (void)v;
+#endif
+  return o;
 }
 
 int gemm_test_pf_cfg(int c) {
+#if PLUS_GEMM_FB
   const int o = g_pf_force;
   g_pf_force = c;
   return o;
+#else
+  return c;
+#endif
 }
 
 const char* gemm_path(int kind, const GemmLin& L, int M, int epi) {
   static thread_local char buf[96];
+#if PLUS_GEMM_E8
+  if (L.fmt == kGemmFp8e8) return ge8::path(L, M, epi, gemm_model());
+#endif
+#if PLUS_GEMM_FB
   if (kind == kGemmDec) {
-    const int Mc = std::min(M, kGemmMaxDecRows), MT = mt_for(Mc);
+    GemmOut o;
+    o.L = &L, o.epi = epi;
+    const int id = 0, Mc = std::min(M, kGemmMaxDecRows), MT = dec_tile(L.fmt, &o, &id, 1, Mc, gemm_model());
     const bool whole = M <= 8 && ring_bytes<fmt_fp8b>(8, true, L.k / L.split / 128) <= kWholeMax;
     snprintf(buf, sizeof buf, "dec MT %d × H %d, split %d%s", whole ? 8 : MT, cdiv(Mc, whole ? 8 : MT), L.split,
              whole ? ", act quant in the CTA" : "");
@@ -580,6 +656,10 @@ const char* gemm_path(int kind, const GemmLin& L, int M, int epi) {
     pf_tile(L.fmt, c, BN, BM);
     snprintf(buf, sizeof buf, "prefill cfg %d %d×%d", c, BN, BM);
   }
+#else
+  (void)kind, (void)M, (void)epi;
+  buf[0] = 0;
+#endif
   return buf;
 }
 

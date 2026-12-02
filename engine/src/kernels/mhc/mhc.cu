@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "core/log.h"
-#include "kernels/gemm/mma.cuh"
+#include "kernels/gemm/gemm_act.cuh"
 #include "kernels/mhc/mhc_lib.cuh"
 #include "model/patches.h"
 
@@ -74,14 +74,14 @@ __device__ __forceinline__ float sigm(float x) { return __fdiv_rn(1.0f, 1.0f + e
 
 template <int NT>
 __device__ float block_sum(float v, float* red) {
-  v = warp_sum(v);
+  v = gk::warp_sum(v);
   const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
   __syncthreads();
   if (l == 0) red[w] = v;
   __syncthreads();
   if (w == 0) {
     v = l < NT / 32 ? red[l] : 0.f;
-    v = warp_sum(v);
+    v = gk::warp_sum(v);
     if (l == 0) red[0] = v;
   }
   __syncthreads();
@@ -109,7 +109,7 @@ __global__ void __launch_bounds__(256) k_post(const bf16* __restrict__ out, cons
       uint32_t wv[4];
 #pragma unroll
       for (int k = 0; k < 8; k += 2)
-        wv[k / 2] = pack_bf16x2(lib::post1(c, p, j, xi[0][k], xi[1][k], xi[2][k], xi[3][k], o[k]),
+        wv[k / 2] = gk::pack_bf16x2(lib::post1(c, p, j, xi[0][k], xi[1][k], xi[2][k], xi[3][k], o[k]),
                                 lib::post1(c, p, j, xi[0][k + 1], xi[1][k + 1], xi[2][k + 1], xi[3][k + 1], o[k + 1]));
       *reinterpret_cast<uint4*>(Ro + (size_t)row * kHcDim + j * kHidden + h0) = make_uint4(wv[0], wv[1], wv[2], wv[3]);
     }

@@ -18,7 +18,7 @@
 //   kHeads  this rank's heads / groups for every row, row-wise (any row range is the same call per row)
 //   kCols   this rank's column / K slice: a partial, summed by the collective after it (an all-reduce)
 //   kWhole  one call over all rows of the step (experts reading their weights once a chunk, the head over the logit
-//           rows): a barrier for the lanes
+//           rows): a barrier for the lanes — up to POp::whole_rows rows (a kernel's call limit); above, lane by lane
 // causal: the op reads earlier rows of the step too (attention, a shift) — a lane's call waits for every earlier lane.
 //
 // Passes (PMode; each is a patch of the caller, the eager plan the base):
@@ -27,17 +27,21 @@
 //          first later call that conflicts with it, at the latest at its graph part's end; a join (or a fork onto a
 //          stream whose last node is a kernel) before a programmatic launch takes a Sides::cut. Ops with a collective
 //          stay on main (collectives keep one issue order on both ranks).
-//   l2pf   (decode / verify) before each collective on main: L2Prefetch::issue of the weights read next — the main ops
-//          after it up to the second collective after it, inside its part (no window into the next part: its end
-//          would wait for it), at most kL2pfMax ranges, the window's budget (PColl::window) cutting the bytes.
+//   l2pf   (decode / verify) before each collective on main: L2Prefetch::issue of the weights read next — the ops
+//          after it up to the second collective after it (side ops that fork after it included), inside its part (no
+//          window into the next part: its end would wait for it), at most kL2pfMax ranges, the window's budget
+//          (PColl::window) cutting the bytes.
 //   cuts   graph parts cut before the given layers (GraphCache parts): each part ends with every side stream joined and
 //          the prefetches joined.
 //   lanes  (one prefill sequence) the table cut into segments at every collective (the op's, and the SP gathers below)
 //          and at every kWhole op; a segment runs lane by lane (each lane a sub-step: the model's launch sees
 //          PCtx::lane), every collective asynchronous (a ticket), joined only before the first call that touches its
 //          rows; kWhole ops once over all rows. `defer` = n: the last n lanes' calls of the op after the next kWhole
-//          op (where nothing up to it reads what they write).
-//   sp     (lanes, TP2, even lanes) kRep ops with `sp` run on this rank's half of each lane (Lanes::own); what a
+//          op (where nothing up to it reads what they write); `seg_end`: a segment also ends after the op (every
+//          lane's exchange-free work before the first lane joins an exchange). `hoist`: the op (its collective with it)
+//          runs lane by lane right before the run of kWhole ops before it, where nothing from there up to it conflicts
+//          with it — e.g. a later layer's lookup and its all-reduce under an FFN front (the decode / eager plans keep its place).
+//   sp     (lanes, TP2, even lanes — Lanes::odd_last: the last one may be odd) kRep ops with `sp` run on this rank's half of each lane (Lanes::own); what a
 //          non-SP call then reads is all-gathered in place (one gather per run of SP ops, ≤ kAgMaxPieces buffers,
 //          ending a segment); a bf16 all-reduce whose result only SP ops read becomes a reduce-scatter (rank r's half
 //          gets the all-reduce's bytes). `own_first`: a row-wise non-SP op reading a gathered buffer runs on this
@@ -45,8 +49,9 @@
 // Concurrent rows (P530): decode_path() (step.h) picks the decode plan for decode-kind steps up to its rows; an op's
 // side placement also needs M ≤ its side_rows (its side-stream workspace).
 //
-// Collectives go through PComm (CommP = Comm; tests use a one-GPU stand-in). In sync mode (stage.h) every plan is the
-// eager one and each call is a chk_stage named after its op (lines 4096 + the op's table index): step_prof by op name.
+// Collectives go through PComm (CommP = Comm; tests use a one-GPU stand-in). In sync mode (stage.h) a plan has no side
+// streams, prefetches or graph parts (its lanes stay: the rows each call takes) and each call is a chk_stage named
+// after its op (lines 4096 + the op's table index): step_prof by op name.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -129,6 +134,9 @@ struct POp {
   bool sp = true;          // kRep: sequence parallel allowed
   bool own_first = false;  // a row-wise non-SP op: this rank's rows before the gather's join
   int defer = 0;           // the last `defer` lanes after the next kWhole op
+  bool seg_end = false;    // its segment ends after it (every lane runs it before the next op's first lane)
+  int whole_rows = 0;      // kWhole: one call only up to this many rows (0: any); a larger step runs it lane by lane
+  bool hoist = false;      // before the run of kWhole ops before it (lanes only)
 };
 
 struct PMode {
@@ -165,7 +173,7 @@ class Program {
   cudaStream_t side(int sid) const { return sid ? side_[sid - 1] : main_; }
   L2Prefetch& l2() { return l2_; }
 
-  // the plan of a step of M rows (cached by M, mode, lanes, cuts, rank; sync mode: always the eager plan)
+  // the plan of a step of M rows (cached by M, mode, lanes, cuts, rank; sync mode: no side streams, prefetches or parts)
   const Plan& plan(int M, const PMode& m);
   int parts(const Plan& p) const;
   long key(const Plan& p) const;  // for a graph key

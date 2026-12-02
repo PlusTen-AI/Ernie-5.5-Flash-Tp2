@@ -1,5 +1,5 @@
 // p350_l2pf.cuh — P350 l2pf: a paced L2 prefetch of weight ranges (included by misc.cu; contract: misc.h l2_prefetch).
-// After Pico / TensorFold's measurement on GB10: bulk prefetches issued all at once are mostly dropped (~half read back
+// After Pico's measurement on GB10: bulk prefetches issued all at once are mostly dropped (~half read back
 // from L2), the same bytes paced as one block's waves of 128 × 8 KiB at ~230 GB/s come back 99–100% from L2. Issued
 // on a side stream while the step waits on a collective, so DRAM works in the window. It reads into L2 only and
 // writes nothing: every kernel's bits are unchanged.

@@ -8,13 +8,18 @@
 #include <string>
 #include <vector>
 
+#include "core/cache.h"
 #include "core/comm.h"
 #include "core/common.h"
 #include "core/kv_pool.h"
+#include "core/lanes.h"
+#include "core/program.h"
+#include "core/spec.h"
+#include "core/stage.h"
 #include "core/weights.h"
 #include "kernels/attn/dsa.h"
 #include "kernels/attn/hca.h"
-#include "kernels/gemm/fp8.h"
+#include "kernels/gemm/gemm.h"
 #include "kernels/linear/linear.h"
 #include "kernels/mhc/mhc.h"
 #include "kernels/moe/moe.h"
@@ -22,55 +27,6 @@
 
 namespace e55 {
 
-// Debugging (model.cc chk): 0 off · 1 synchronize after every stage and name a failing kernel · 2 also time each
-// stage (wall time since the previous one, synchronized) into a per-source-line table that prof_take returns and clears
-struct ProfLine {
-  std::string what;
-  int line;
-  double ms;
-  long n;
-};
-void set_sync_mode(int m);
-std::vector<ProfLine> prof_take();
-
-// One sequence in speculative generation (DSpark, model/dspark.cc). pos = position of `last` (emitted, not yet through
-// the target); drafts = the drafter's proposals for positions pos + 1 … (made by spec_draft / the previous spec_round),
-// conf = their confidence logits (the draft's confidence head: logit of P(draft j accepted | drafts before it were)).
-// depth (1 … 15): the drafter's block size; a round verifies min(verify(), drafts) of them (P803 conf_gate; off: all) —
-// all, or with gate > 0 the confidence-gated count: drafts j while Π_{i≤j} σ(conf_i) ≥ gate; gate < 0: the count n that
-// maximizes the expected tokens per ms, (1 + Σ_{j<n} Π_{i≤j} σ(conf_i)) / cost[n], cost = Engine::spec_cost's table
-// (ms of a round verifying n drafts) — with P805 verify_joint and a spec_round_cost table, the round's gate < 0
-// sequences' counts together instead (Engine::spec_round_cost). cap (> 0): emit at most cap tokens this round (the rest of an accepted block is
-// dropped; the server's budgets) — and, P804 cap_verify, verify at most cap − 1 drafts. Sampling as kernels/sample: temp 0 = greedy, top_k,
-// top_p, min_p (target rows only; drafts are drawn with temp / top_k / top_p), penalties (target rows only; state: pen,
-// owned by the caller, cnt == null = off), seed (Philox key; the round's draws are keyed by positions).
-struct SpecSeq {
-  int slot = 0, pos = 0, last = 0, depth = 4, cap = 0;
-  float gate = 0.f;
-  float temp = 0.f, top_p = 1.f, min_p = 0.f;
-  int top_k = 0;
-  float rep = 1.f, freq = 0.f, pres = 0.f;
-  PenSeen pen{nullptr, nullptr, nullptr};
-  uint64_t seed = 0;
-  std::vector<int> drafts;
-  std::vector<float> conf;
-  int verify(const std::vector<float>* cost = nullptr) const;  // drafts the next round verifies
-  bool penal() const { return pen.cnt && (rep != 1.f || freq != 0.f || pres != 0.f); }
-};
-// spec_round wall time per phase (cudaEvents, ms summed over rounds): verify = the target step (with the draft's
-// context rows), accept = penalties + spec_accept, commit = rollback + history, draft = the drafter for the next round
-struct SpecStats {
-  double ms_verify = 0, ms_ctx = 0, ms_accept = 0, ms_commit = 0, ms_draft = 0;
-  long rounds = 0, seqs = 0, rows = 0, verified = 0, accepted = 0, emitted = 0;
-};
-
-// P125 kv_pool: a step (or a spec round) needs pool chunks the pool does not have. Thrown before anything changed; both
-// ranks throw at the same call (their pools change in step). The server admits requests by the pool, so this comes only
-// when its accounting was wrong: it ends that slot's request and goes on.
-struct KvFull : std::runtime_error {
-  int slot;
-  KvFull(int s, const std::string& m) : std::runtime_error(m), slot(s) {}
-};
 
 struct EngineCfg {
   std::string model_dir, table;
@@ -122,88 +78,73 @@ class Engine {
   int rank() const { return c_.rank; }
   const EngineCfg& cfg() const { return c_; }
 
-  // ---- P125 kv_pool: the sequence caches from one shared pool (core/kv_pool.h) --------------------------------------
-  // What grows with a sequence — the DSA MLA rows (656 B a position) and indexer rows (68 B), the HCA compressed entries
-  // (584 B per 128 positions) — lives in one KvPool of 2 MiB chunks shared by all slots: each (layer, kind) is one
-  // address reservation for all slots (stride: ctx rounded up so a slot's range starts on a chunk; the kernels index
-  // slot · stride from one base, as in the cudaMalloc'd arrays), mapped as a slot's positions grow (a step, a spec
-  // round: positions < their last + 1, + kKvSlack, mapped zeroed before any kernel; KvFull if the pool has too few) and
-  // given back by reset(). The fixed per-slot state (HCA window ring, compressor state) stays as it was. The same
-  // kernels read the same bytes: the same bits.
+  // ---- the sequence caches (core/cache.h; P125 kv_pool, P146 prefix_ckpt) -------------------------------------------
+  // Kinds: what grows with a sequence — the DSA MLA rows (656 B a position) and indexer rows (68 B), split by position
+  // (256-token pages alternate between the ranks: dsa.h), the HCA compressed entries (584 B per 128 positions) — from
+  // one KvPool of 2 MiB chunks (P125: mapped as a slot's positions grow, given back at reset; KvFull if the pool has
+  // too few); fixed per slot: every HCA layer's window ring (128 × 584 B) and compressor state (128 × 4 KiB), the
+  // draft's context ring (3 stages × 256 × 584 B). The kernels index the same [slot][rows][row] layouts (dsa.h, hca.h):
+  // the same bytes, the same bits. A checkpoint (P146) holds the rings, states and the open compressed entry; the
+  // server's n buffers are shared by all slots (iface 1).
   // kv_pool_init (both ranks, before the first request, after dspark_init and a warm-up of the serving paths so their
   // lazy allocations are already taken): every slot reset, then the pool grows (or shrinks) to its chunks + the room
   // left = min over both nodes of MemFree − reserve_gib (GB10: CUDA allocates from free pages), at most max_gib in all
   // (> 0) — the same chunk count on both ranks. Returns the chunk count (0: P125 off).
   size_t kv_pool_init(double reserve_gib, double max_gib);
   bool kv_pool() const { return pool_ != nullptr; }
-  size_t kv_need(long tokens) const;  // chunks one sequence of `tokens` positions maps (slack included)
-  size_t kv_held(int slot) const;     // chunks the slot maps now
-  size_t kv_free() const { return pool_ ? pool_->free_chunks() : 0; }
-  size_t kv_total() const { return pool_ ? pool_->total_chunks() : 0; }
+  size_t kv_need(long tokens) const { return cache_->need(tokens); }  // chunks one sequence of `tokens` positions maps
+  size_t kv_held(int slot) const { return cache_->held(slot); }
+  size_t kv_sole(int slot) const { return cache_->sole(slot); }          // chunks only this slot maps
+  size_t kv_shared(long q) const { return cache_->share_maps(q); }       // chunks a share at q maps from the holder
+  size_t kv_copies(long q) const { return cache_->share_copies(q); }     // chunks it copies
+  size_t kv_free() const { return cache_->free_chunks(); }
+  size_t kv_total() const { return cache_->total_chunks(); }
   // both nodes' MemFree in GiB [rank0, rank1] (a collective: every rank calls it in the same order)
   std::vector<double> mem_free_gib();
-
-  // ---- P146 prefix_ckpt: prefix checkpoints (needs P125) ------------------------------------------------------------
-  // The positional caches (DSA MLA / indexer rows, HCA compressed entries) stay valid below any position; what else a
-  // slot's history at Q is made of only moves forward: every HCA layer's window ring (positions Q−128 … Q−1, by
-  // position % 128), the compressor's open group (its state rows 0 … Q % 128 − 1: positions 128·⌊Q/128⌋ … Q−1; none
-  // when Q % 128 = 0) and the draft's context rows (Q−128 … Q−1 of its 256-ring). A checkpoint copies those at the
-  // slot's history Q into one of the slot's entries — pool chunks, mapped at the save, given back at a drop / reset —
-  // [rings nh × 128 × 584 B][draft 3 × 128 × 584 B][state nh × (Q % 128) × 4096 B]. Restoring it copies them back, sets
-  // the history to Q, drops the slot's entries above Q (their rows get rewritten) and gives the pool back the caches'
-  // chunks above Q (+ slack): the slot is then exactly a slot whose first Q positions just ran — the same bytes wherever
-  // a later step, verify or draft reads (positional rows above the history are never read before rewritten), so the
-  // same bits. ckpt_copy: an empty slot takes another slot's first Q positions (the cache rows copied) and that slot's
-  // entry. Every call is the same on both ranks (the pools change in step).
-  bool ckpt_on() const;
-  void ckpt_init(int per_slot);  // entries per slot (address ranges only); a later call drops every entry
-  int ckpt_cap() const { return ck_.empty() ? 0 : int(ck_[0].size()); }
-  size_t ckpt_bytes(long pos) const;  // one checkpoint at history pos
-  size_t ckpt_need(long pos) const { return KvPool::chunks_for(ckpt_bytes(pos)); }  // pool chunks it maps
-  bool ckpt_save(int slot, int k);     // entry k ← the slot's state at its history (over the one it holds: its chunks
-                                       // kept); false: too few free chunks (the entry emptied)
-  void ckpt_restore(int slot, int k);  // the slot back to entry k's position
-  bool ckpt_copy(int dst, int src, int k);  // false (nothing changed): the pool cannot hold dst's rows
-  void ckpt_drop(int slot, int k);
-  long ckpt_pos(int slot, int k) const { return ck_.empty() ? -1 : ck_.at(slot).at(k).pos; }  // −1: empty
-  size_t ckpt_held(int slot) const;  // chunks the slot's entries map
-  size_t ckpt_chunks(int slot, int k) const;  // chunks entry k of the slot maps (iface 1 ckpt_chunks)
+  bool ckpt_on() const { return cache_->ckpt_on(); }
+  void ckpt_init(int n) { cache_->ckpt_init(n, s_); }
+  bool ckpt_save(int slot, int id) { return cache_->ckpt_save(slot, id, hist_.at(slot), s_); }
+  long ckpt_restore(int slot, int id);  // → the slot's history (−1: no chunks for the copies, nothing changed)
+  long ckpt_share(int dst, int id);     // an emptied slot takes another slot's checkpoint → its history (−1 as restore)
+  void ckpt_drop(int id) { cache_->ckpt_drop(id); }
+  long ckpt_pos(int id) const { return cache_->ckpt_pos(id); }
+  int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
+  size_t ckpt_need(long q) const { return cache_->ckpt_need(q); }
+  size_t ckpt_chunks(int id) const { return cache_->ckpt_chunks(id); }
+  size_t ckpt_held(int slot) const { return cache_->ckpt_held(slot); }
 
   // ---- DSpark speculative decoding (model/dspark.cc) ---------------------------------------------------------------
   // dspark_init: load the draft (model.mtp.*; the tensor table must place them) and its state. From then on every step
   // also writes the draft's context rows of its last ≤ 128 rows per sequence (the residual after layers 40–42 →
   // feature_projection → each stage's context KV), so plain steps (prefill chunks, decode) and spec rounds mix freely.
+  // The round loop is core/spec's (the binding's Spec, `spec`) on target(): reserve, the verify step (decode kind,
+  // all logits; the verify's rollback state saved), commit (spec_commit), the drafts (spec_draft) and the verify
+  // lengths (spec_lengths: P803 / P804 / P805).
   void dspark_init();
   bool dspark() const { return dsp_ != nullptr; }
-  // spec_first: sample the first token of a sequence whose prompt ran in the last step (its logits row lrow), as
-  // run() samples (ctr = q.pos = the token's position); sets q.last, q.pos. No drafts yet (spec_draft).
-  int spec_first(SpecSeq& q, int lrow);
-  // spec_draft: the drafter over the sequences' anchors (q.last at q.pos), q.depth rows each → q.drafts, q.conf
+  Spec* spec = nullptr;  // the round loop (the binding's): the drafter's q rows (Spec::qs, qd) for sampled drafts
+  SpecTarget target();
+  // per slot: the drafts an anchor makes (the block, 1 … 15) and its verify gate (P803: > 0 the confidence gate —
+  // drafts j while Π_{i≤j} σ(conf_i) ≥ gate; < 0 the count n that maximizes the expected tokens per ms, (1 + Σ_{j<n}
+  // Π_{i≤j} σ(conf_i)) / cost[n] (spec_cost's table), or with P805 the round's such sequences together
+  // (spec_round_cost); 0: every draft) — P804 cap_verify: at most cap − 1 drafts
+  void set_depth(int slot, int depth);
+  void set_gate(int slot, float gate);
+  // spec_draft: the drafter over the sequences' anchors (q.last at q.pos), the slot's depth rows each → q.drafts,
+  // q.conf (sampled sequences: drawn from q with temp / top_k / top_p, no min_p — their q rows into spec->qs)
   void spec_draft(const std::vector<SpecSeq*>& seqs);
-  // spec_round: verify [last, drafts…] of every sequence in one target step, accept (greedy: the target's argmax;
-  // temp > 0: spec_accept / P016 block_verify on the draft rows the drafts were drawn from), roll the caches back to
-  // the kept rows, then draft the next round. Returns per sequence the emitted tokens (1 … verify()+1, ≤ cap).
-  // Every cache and the history end bitwise as plain decoding of the emitted tokens would have left them.
-  std::vector<std::vector<int>> spec_round(const std::vector<SpecSeq*>& seqs, bool draft_next = true);
-  // spec_verify + spec_commit: spec_round's two halves for tests (verify returns n_acc / next per sequence; commit
-  // keeps keep[b] rows of each sequence of the last verify step)
+  // keep[b] of the rows of each sequence of the last verify step (≥ 1): the histories, the caches rolled back
   void spec_commit(const std::vector<int>& keep);
-  const float* spec_logits(int* rows) const;  // the last verify step's logits [rows, V] (until the next step)
-  SpecStats spec_stats(bool reset);
+  const float* spec_logits(int* rows) const;  // the last step's logits [rows, V] (until the next step)
+  double ms_ctx(bool reset);  // ms of the verify steps' draft context rows (part of Spec::stats.ms_verify)
   // gate < 0: ms of a round by verified drafts — the same numbers on both ranks (the verify count drives collectives)
   void spec_cost(const std::vector<float>& ms) { spec_cost_ = ms; }
   // P805 verify_joint: ms of a whole round (the verify step with the draft's context rows, accept, commit, the next
   // drafts) by its sequences B = 1 … and total verify rows R = 0 … rmax, ms[(B − 1) · (rmax + 1) + R]; a round's
   // gate < 0 sequences then get their verify lengths together: the counts that maximize the round's expected emitted
-  // tokens Σ_b (1 + Σ_{j ≤ k_b} Π_{i ≤ j} σ(conf_b,i)) / ms(B, Σ_b (1 + k_b)) (spec_round). Both ranks take rank 0's
-  // table (a collective: every rank calls it at the same point, with the same size). Empty: off.
+  // tokens Σ_b (1 + Σ_{j ≤ k_b} Π_{i ≤ j} σ(conf_b,i)) / ms(B, Σ_b (1 + k_b)). Both ranks take rank 0's table (a
+  // collective: every rank calls it at the same point, with the same size). Empty: off.
   void spec_round_cost(const std::vector<float>& ms, int rmax);
-  const std::vector<int>& spec_verified() const { return spec_k_; }  // drafts each sequence of the last round verified
-  // P168 copy_draft (dspark.cc): one sequence's round verifying the caller's tokens `copy` (1 … logit_rows − 1, ≤ q.cap
-  // − 1) in place of drafts — each verify row drawn as plain decoding draws it, a copied token kept while the draw equals
-  // it (plain decoding's tokens) — then the DSpark drafts (draft_next) unless every copied token and then `follow` (≥ 0)
-  // came out. Returns the emitted tokens; caches, history and q as after spec_round.
-  std::vector<int> spec_copy(SpecSeq& q, const std::vector<int>& copy, int follow, bool draft_next);
   // test hooks: the draft's context rows of slot from given aux features (device bf16 [K, 3·4096]) at positions pos;
   // distinct routed experts per layer, summed over the steps since the last call (on: count in every step)
   void dspark_ctx(int slot, const bf16* aux, const std::vector<int>& pos);
@@ -230,7 +171,6 @@ class Engine {
   float *inv_hca_ = nullptr, *inv_dsa_ = nullptr;
   std::vector<HcaCache> hc_;  // per HCA layer (all slots)
   std::vector<DsaCache> dc_;  // per DSA layer (split by position: dsa.h)
-  long dsa_cap_ = 0;          // local DSA rows a slot (both ranks alike)
   // the position split's scratch (attn_dsa_a): both ranks' selection records of a call's rows [cand_rows_][2][kIdxTop],
   // the selection counts by rank [MR][2]; decode: this rank's / the peer's head-group partials and the peer's partial
   // of this rank's heads [3][dec_rows_][kDsaSlab], the peer's q576 [dec_rows_][32·576]; prefill: lse of all 64 heads
@@ -244,29 +184,11 @@ class Engine {
   RowMeta* d_smeta_ = nullptr;
   std::vector<RowMeta> smeta_;  // (its host copy: kept until the upload ran — pinned-free async copy of a member)
   std::vector<int> hist_;
-  // P125 kv_pool: per slot its arrays (kind 0 MLA rows, 1 indexer rows, 2 HCA compressed entries) and the positions
-  // they all cover now; kv_cap_: positions an array's range holds (≥ ctx + kKvSlack)
-  struct KvArr {
-    int id, kind;
-  };
-  std::unique_ptr<KvPool> pool_;
-  std::vector<std::vector<KvArr>> kv_arr_;
-  std::vector<long> kv_cover_;
-  long kv_cap_ = 0;
-  int kv_nd_ = 0, kv_nh_ = 0;  // DSA / HCA layers
+  std::unique_ptr<KvPool> pool_;  // P125 (null: off)
+  std::unique_ptr<Caches> cache_;
+  int k_mla_ = -1, k_idx_ = -1, k_comp_ = -1, k_ring_ = -1, k_cst_ = -1, k_dring_ = -1;
   float* mem_d_ = nullptr;  // mem_free_gib's exchange [8]
-  size_t kv_bytes(int kind, long tokens) const;  // an array's bytes for positions < tokens (+ slack, ≤ kv_cap_)
-  // positions < end[b] of slot[b] mapped (each slot once); KvFull (nothing mapped) if the pool has too few chunks
-  void kv_ensure(const std::vector<int>& slot, const std::vector<long>& end);
-  // P146: per slot its checkpoint entries (pool array id, position or −1, with the draft's rows)
-  struct Ckpt {
-    int id = -1;
-    long pos = -1;
-    bool draft = false;
-  };
-  std::vector<std::vector<Ckpt>> ck_;
-  void ckpt_move(int slot, long pos, uint8_t* buf, bool save);  // the slot's per-slot state ⇄ an entry's bytes
-  void dsp_ckpt(int slot, long pos, uint8_t* buf, bool save);   // (dspark.cc) the draft's context rows pos−128 … pos−1
+  void dsp_declare();       // (dspark.cc) the draft's context ring as a cache kind
   MoeScratch* moe_ = nullptr;
   // activations [max_rows, …]
   bf16 *R_, *inp_, *t1_, *t2_, *t3_, *t4_, *q_, *o_, *aout_, *fout_;
@@ -274,32 +196,32 @@ class Engine {
   uint8_t *xq_, *xs_, *rows_, *oq_, *os_, *qf4_, *qs_;
   int *d_ids_, *d_list_, *d_cnt_, *d_moe_ids_, *d_rows_;
   RowMeta* d_meta_ = nullptr;
-  float *fws_ = nullptr, *aws_ = nullptr, *lg_half_ = nullptr, *lg2_ = nullptr, *lg_ = nullptr;
+  float *aws_ = nullptr, *lg_half_ = nullptr, *lg2_ = nullptr, *lg_ = nullptr;
+  GemmWs gws_;  // the GEMMs' split partials (part: the largest gemm_ws_part of any call)
   uint8_t* sp_ = nullptr;  // P700 tp_split: this rank's column halves before their all-gather
   // P261 sp_resid (in the upper half of part_): DSA q_a ‖ kv_a rows [MR, 1600] bf16, the FFN input's FP8 rows
-  // [MR, 4096] + scales [MR, 32], the routing [MR][ids 10 ‖ weights 10]; owners of the logit rows [logit_rows] and of
-  // the draft's context rows [max_rows]
+  // [MR, 4096] + scales [MR, 32], the routing [MR][ids 10 ‖ weights 10] (80 B a row: its SP gather's 16-byte rows);
+  // owners of the logit rows [logit_rows] and of the draft's context rows [max_rows]
   bf16* spq_ = nullptr;
   uint8_t *spxq_ = nullptr, *spxs_ = nullptr, *sprt_ = nullptr;
   int* d_own_ = nullptr;
-  bool sp_on_ = false;       // this step runs P261
+  bool sp_on_ = false;       // this step runs the SP table (prog_sp_)
   // P703 a2a_attn: the peer's halves of the attention's output side per HCA / DSA layer (its gate rows, wo_a groups,
   // o_proj K half — as the peer uploads them — and its VHA U / V rows), loaded when the patch is on at load
   struct A2aW {
-    F8Lin gate, woa, oproj;  // (woa: HCA only)
+    GemmLin gate, woa, oproj;  // (woa: HCA only)
     float *U = nullptr, *V = nullptr;
   };
   std::vector<A2aW> a2h_, a2d_;
-  bool a2a_w_ = false, a2a_on_ = false;  // P703 weights loaded · this step runs P703
-  bool shw_ = false, shs_on_ = false;    // P706 sp_shared: the peer's shared halves loaded · this step runs P706
+  bool a2a_w_ = false;  // P703 weights loaded (the SP table's output side on the row owner; fixed at load)
+  bool shw_ = false;    // P706 sp_shared: the peer's shared halves loaded (the SP table's shared expert; fixed at load)
   // P707 zc_a2a: the o exchange's receive rows, NIC-registered (Comm::zc_alloc; null: none) — each lane's own half
-  // compact at a2a_rx(ln) rows (≤ zr_rows_ × 32 KiB); zr_on_: this step's exchanges land there (puts)
+  // compact at a2a_rx(k) rows (≤ zr_rows_ × 32 KiB); zr_on_: this step's exchanges land there (puts)
   uint8_t* zr_ = nullptr;
   float* zr_lse_ = nullptr;  // (after zr_rows_ rows: the DSA prefill exchange's lse rows, 256 B each)
   size_t zr_rows_ = 0;
   bool zr_on_ = false;
-  std::vector<int> sp_lb_;   // its lane bounds
-  size_t fws_bytes_ = 0, aws_bytes_ = 0;
+  size_t aws_bytes_ = 0;
   bf16* hbuf_ = nullptr;  // head rows [logit_rows, 4096]
   SparseCand *cand_ = nullptr, *cand2_ = nullptr;  // P800: this rank's records [logit_rows][…], gathered [2][…][…]
   int last_rows_ = 0;
@@ -318,72 +240,81 @@ class Engine {
   std::vector<float> spec_cost_;
   std::vector<float> rcost_;  // P805: spec_round_cost's table [B][rmax + 1]
   int rcost_rmax_ = 0;
-  std::vector<int> spec_k_;   // the last spec_round's verify lengths
   std::vector<int> spec_lengths(const std::vector<SpecSeq*>& seqs) const;
   void dsp_step_begin(const std::vector<RowMeta>& meta, const std::vector<int>& slot, const std::vector<int>& seq_start);
-  void dsp_after_layer(int L, int M);
+  std::vector<int> ctx_rows_;  // this step's draft context rows (step rows, ascending)
+  void dsp_aux_rows(int L, int r0, int n, cudaStream_t s);  // layers 40–42: the aux rows of the context rows in [r0, r0 + n)
   void dsp_stash(int il, int o, int M);
-  void dsp_step_end(int M);
+  void dsp_step_end();
   void dsp_context(int K);
   void dsp_forward(const std::vector<SpecSeq*>& seqs, int M);
   void dsp_count(int L, int M);
 
-  // Rows [o, o + n) of the step (P075 ar_lanes: lanes at prefill, else one lane with every row) and their key
-  // bounds. Each attention is two halves, each ending in an all-reduce: _a up to the VHA z partial, _b from the
-  // reduced z to o_proj's partial; async: the all-reduce goes to the comm stream and its ticket is returned (else −1).
-  // Every kernel call inside works on the lane's rows (M = n), so each per-M switch (P1002 / P1005 f8_fuse_ok / P700
-  // split_rows / the kernels' own decode-prefill choices) decides per lane.
-  struct Lane {
+  // ---- the step on the frame (core/program; model/layer.cc builds the op tables) -------------------------------
+  // prog_: the base table — decode / verify / draft-source steps (the eager plan), prompt chunks in one call, and in
+  // lanes without sequence parallel (P075 with P261 off). prog_sp_: the prefill lanes' table with P261 sp_resid (built
+  // at load when P261 is on) — the replicated per-row work on this rank's half of each lane; P703 / P704 / P706 /
+  // P4101 / P705 pick its ops at load. A step runs one plan of one table (step()).
+  Program prog_, prog_sp_;
+  bool sp_tab_ = false;          // prog_sp_ built
+  bool sel_split_ = false;       // P4101 (prog_sp_): the DSA selection its own op, its records exchange the op's collective
+  std::unique_ptr<PComm> pc_;
+  Lanes lanes_;                  // this step's lanes (empty: one call)
+  std::vector<RowMeta> meta_;    // this step's rows (host; RowMeta::r0 absolute)
+  std::vector<int> ss_;          // this step's seq_start
+  int M_ = 0;
+  void build_program();          // layer.cc
+  // the rows [o, o + n) of a call and their key bounds (from meta_)
+  struct Span {
     int o = 0, n = 0, max_hca = 0, max_dsa = 0, max_pos = 0;
   };
-  int attn_hca_a(Layer& l, int il, const Lane& ln, bool async);
-  int attn_hca_b(Layer& l, int il, const Lane& ln, bool async);
-  // phase (prefill, P4101 dsa_sel_ahead): 0 all; 1 up to the selection records' exchange (its ticket → *sel_t); 2 the
-  // rest (joins *sel_t). par ≥ 0: the records in half par of dcand_ (lanes of ≤ cand_rows_ / 2 rows alternate)
-  int attn_dsa_a(Layer& l, int id, const Lane& ln, bool async, int phase = 0, int* sel_t = nullptr, int par = -1);
-  int attn_dsa_b(Layer& l, int id, const Lane& ln, bool async);
-  // FFN of the rows of part pt (≤ 8192) up to its all-reduce. One lane (!lanes): [latent ‖ shared] in one all-reduce
-  // on s_. Lanes (the nl lanes ln of this part): the shared expert's output all-reduced first (*tsh, under the
-  // experts), then the latent per lane (tl[k]); async: on the comm stream (tickets), else on s_ (−1).
-  void ffn_a(Layer& l, const Lane& pt, const Lane* ln, int nl, bool lanes, bool async, int* tsh, int* tl);
-  // after the all-reduce, rows of a lane: latent_norm → fc2, + shared → fout_ (dense FFN: nothing)
-  void ffn_b(Layer& l, const Lane& ln, bool lanes);
+  Span span(int o, int n) const;
+  int lane_of(int row) const;    // the lane of a step row (0: no lanes)
+  int owner(int row) const;      // SP: the rank whose half of its lane holds the row
+  // the attention halves. _a: x → q / kv / compressor → attention → VHA z partial (the op's collective: its fp32
+  // all-reduce); _b: z → wo_a → o_proj partial (the op's collective: its bf16 all-reduce). sp: q_down + kv / the
+  // compressor (HCA), q_a + kv_a / the indexer's k (DSA) are there already (the SP front). a2a (P703): no gate here
+  // (attn_own), the exchange is the op's collective. DSA phase (prefill, P4101): 0 all; 1 up to the selection records
+  // (their exchange: the op's collective); 2 the rest. lanes: the records' exchange inside phase 0 as a ticket.
+  void attn_hca_a(Layer& l, int il, const Span& ln, bool sp, bool a2a);
+  void attn_hca_b(Layer& l, int il, const Span& ln);
+  void attn_dsa_a(Layer& l, int id, const Span& ln, bool sp, bool a2a, int phase, bool lanes);
+  void attn_dsa_b(Layer& l, int id, const Span& ln);
+  // FFN, one call (decode, prompt chunks in one call, the drafter): ffn_a up to the partials ([latent ‖ shared] in part_,
+  // or the dense FFN's fout_ — the caller all-reduces), ffn_b after the all-reduce: latent_norm → fc2, + shared → fout_.
+  // lanes: part_ as two blocks (latent [MR, 2048], shared [MR, 4096]) — the SP table's reduce-scatters
+  void ffn_a(Layer& l, const Span& ln);
+  void ffn_b(Layer& l, const Span& ln, bool lanes);
   void ffn_bufs(bool lanes, bf16*& pl, int& ldl, bf16*& ps, int& lds) const;
-  // P261 sp_resid (model.cc): lane ln's rows of this rank (h = ⌈n/2⌉ rows from o + rank·h); the owner of a step row;
-  // a [rows, w bytes] buffer's lane rows as an in-place all-gather piece; the gather / reduce-scatter of a lane
-  Lane sp_own(const Lane& ln) const;
-  int sp_owner(int row) const;
-  AgPiece sp_piece(void* base, const Lane& ln, int w) const;
-  int sp_gather(const AgPiece* p, int np, const Lane& ln, bool async);
-  int sp_rs(bf16* lane, size_t half, bool async);
-  // the attention's replicated projections on this rank's rows of the lane, then their all-gather (ticket); _a then
-  // skips them
-  int attn_front(Layer& l, const Lane& ln, bool async);
-  // P703 a2a_attn: rows of this rank's half of lane ln of a [rows, w bytes] buffer arrive from the peer into recv (the
-  // same rows), the peer's half of send goes to it (ticket); then the attention's output side of this rank's rows with
-  // all 64 heads (VHA z, VHA out, wo_a, gate, o_proj as both K halves) → aout's rows (layer index il / id)
-  int a2a(const void* send, void* recv, int w, const Lane& ln, bool async);
-  // the position split's prefill exchange (a2a_on_): the peer's rows of lane ln — V (W_UV of all 64 heads over this
-  // rank's keys, rows of 32 KiB at V) and their lse (rows of 64 fp32 at lse) — to the peer; this rank's rows of the
-  // peer's arrive in zr_ / zr_lse_ (P707) or o_ / lse_rx_ (attn_own merges them)
-  int a2a_dsa(const bf16* V, const float* lse, const Lane& ln, bool async);
-  size_t a2a_rx(const Lane& ln) const;  // P707: lane ln's first row in zr_ (the own halves of the earlier lanes)
-  void attn_own(Layer& l, int i, const Lane& ln, bf16* g = nullptr);  // g: the gates (P704), else made here
-  void attn_gate(Layer& l, int i, const Lane& ln, bf16* g);
-  // the FFN's per-row work on this rank's rows (input FP8 copy; MoE: router, routing, fc1 + the latent's MXFP8 copy),
-  // then their all-gather (ticket)
-  int ffn_front(Layer& l, const Lane& ln, bool async);
-  // the FFN's tensor-parallel part over the part's rows (after each lane's gather tf[k]): MoE — per lane the shared
-  // expert and its reduce-scatter (tsh[k]; P706: on this rank's rows, no reduce-scatter), the experts over the part,
-  // per lane the latent's reduce-scatter (tl[k]); dense — gate/up, down, per lane the reduce-scatter (tl[k])
-  void ffn_tp(Layer& l, const Lane& pt, const Lane* ln, int nl, bool async, int* tf, int* tsh, int* tl);
-  // P706 sp_shared: the shared expert on this rank's rows of lane ln with both intermediate halves → its sum's rows
-  void ffn_shared(Layer& l, const Lane& ln);
+  // the SP table: the replicated per-row work on this rank's rows of a lane (the frame gathers what others read)
+  void attn_front(Layer& l, const Span& me);
+  void ffn_front(Layer& l, const Span& me);
+  void ffn_dense_tp(Layer& l, int o, int n);     // the dense FFN over rows [o, o + n) (kWhole: calls of ≤ 8192 rows)
+  void ffn_experts(Layer& l, int o, int n);      // the routed experts over rows [o, o + n) (kWhole)
+  void ffn_shared_tp(Layer& l, const Span& ln);  // the shared expert of a lane, this rank's intermediate half (P706 off)
+  void ffn_shared(Layer& l, const Span& me);     // P706: both halves on this rank's rows
+  void route_peer(int k);  // lane k: the peer's routing rows (gathered in sprt_) into d_moe_ids_ / mw_
+  // P703 a2a_attn: lane k's exchange — the peer's half of the lane's rows of send (w bytes a row) to the peer, this
+  // rank's half from the peer into recv (P707: into zr_ at a2a_rx(k)); the DSA prefill one (V and lse rows)
+  int a2a(const void* send, void* recv, int w, int k, bool async);
+  int a2a_dsa(int k, bool async);
+  size_t a2a_rx(int k) const;  // P707: lane k's first row in zr_ (the own halves of the earlier lanes)
+  bf16* gates(const Layer& l, int k) const;  // P704: lane k's gates among this rank's packed gate rows (t3_)
+  void attn_own(Layer& l, int i, int k, bf16* g = nullptr);  // g: the gates (P704), else made here
+  void attn_gate(Layer& l, int i, const Span& me, bf16* g);
+  void mhc_rows(const MhcW* next, const bf16* out, int o, int n);  // post (+ the next pre; next null: the last post)
+  void mhc_embed(int o, int n);  // layer 0's attention pre of the embedded rows
+  void head();                   // the head (post op): logit rows → lg_half_
   // rows [n] of buf (stride ld, w bytes each) right only on their owner (own: device [n]) → right on both ranks
   void sp_rows(void* buf, long ld, int w, const int* own, int n);
-  void embed(int M);  // ids d_ids_ [M] → R_ (P702: each rank embeds its half's tokens, the rows exchanged)
+  // the embedding of rows [r0, r0 + n): P702 embed_split — this rank's half's tokens into streams 2 / 3 (the op's
+  // collective exchanges them), then each row taken from the half that holds its token; else the whole table
+  void embed_rows(int r0, int n, cudaStream_t s);
+  void embed_pick(int r0, int n, cudaStream_t s);
+  void embed(int M);  // ids d_ids_ [M] → R_ in one call (the drafter)
   void logits_gather(int R);  // lg_half_ of both ranks → lg_ [R, kVocab] (P076: in place over RDMA)
-  F8Act act(const bf16* x, int ldx, int M, int k, int group);
+  GemmAct act(const bf16* x, int ldx, int M, int k, int group);
+  void mm(std::initializer_list<GemmOut> o, const GemmAct& a, int M, const GemmAux* aux = nullptr);
   void taps_copy(int layer, int M);
   void taps_mid(int layer, int M);
 };

@@ -365,7 +365,7 @@ __global__ void __launch_bounds__(kThreads, 1)
       const float den = S.den[h];
       bf16* dst = P.o ? P.o + (size_t)r * P.ldo + 4 * i : olat + (size_t)r * kLH * kKvLora + 4 * i;
       *reinterpret_cast<uint2*>(dst) =
-          make_uint2(pack_bf16x2(__fdiv_rn(a0, den), __fdiv_rn(a1, den)), pack_bf16x2(__fdiv_rn(a2, den), __fdiv_rn(a3, den)));
+          make_uint2(gk::pack_bf16x2(__fdiv_rn(a0, den), __fdiv_rn(a1, den)), gk::pack_bf16x2(__fdiv_rn(a2, den), __fdiv_rn(a3, den)));
     }
   }
   __syncthreads();

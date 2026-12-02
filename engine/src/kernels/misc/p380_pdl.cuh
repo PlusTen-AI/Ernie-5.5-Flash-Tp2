@@ -4,11 +4,12 @@
 // with p380::enter() — griddepcontrol.launch_dependents (a programmatic dependent behind it may become resident and
 // request its weights), then griddepcontrol.wait (nothing the predecessors write is read and nothing they read is
 // written before they completed) — and is launched by p380::launch with the programmatic stream serialization
-// attribute. The rest of the kernel is the base's code: the same bits.
+// attribute. The rest of the kernel is the base's code: the same bits. (Host code may include it for on() alone.)
 #pragma once
 #include <cuda_runtime.h>
 
 #include "core/common.h"
+#include "core/log.h"
 #include "model/patches.h"
 
 namespace PLUS_NS {
@@ -17,10 +18,12 @@ namespace p380 {
 constexpr int kMaxM = 64;
 inline bool on(int M) { return M <= kMaxM && patch::on(patch::dec_pdl); }
 
+#ifdef __CUDACC__
 __device__ __forceinline__ void enter() {
   asm volatile("griddepcontrol.launch_dependents;\n" :::);
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
 }
+#endif
 
 template <typename... P, typename... A>
 inline void launch(void (*k)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t s, A... args) {

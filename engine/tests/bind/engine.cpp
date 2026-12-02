@@ -15,9 +15,8 @@
 //     spec_draft near the end) — block, the verify gate and P805's cost tables come from draft_init's args
 //     (server/model.py draft_args); the tables go in after kv_pool_init's warm-up and pool (0.7.0's order).
 //   - spec_last: the new last token's drafts are drawn again at once (0.7.0's _redraft).
-//   - checkpoints: the server's n shared buffers (ids) on the engine's per-slot entries (ckpt_init(n) entries a slot,
-//     address ranges only); an id saved by another slot is dropped there first; ckpt_share = the engine's ckpt_copy
-//     (a slot's caches are its own: kv_sole = kv_held, kv_shared = kv_copies = 0).
+// The round loop is core/spec's Spec (g_spec) on the engine's target (reserve, verify, commit, drafts, verify lengths);
+// checkpoints and the pool's books are core/cache's (Engine::cache_), one to one.
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -37,6 +36,8 @@
 
 namespace {
 std::unique_ptr<e55::Engine> g_e;
+std::unique_ptr<e55::Spec> g_spec;  // the round loop (draft_init / dspark_init)
+e55::SpecTarget g_tg;
 
 // ---- sampling state --------------------------------------------------------------------------------------------
 struct Samp {
@@ -109,6 +110,8 @@ void init_(const std::string& model, const std::string& table, int rank, const s
 void engine_close() {
   if (g_e) cudaStreamSynchronize(g_e->stream());
   samp_free();
+  g_tg = e55::SpecTarget{};
+  g_spec.reset();
   g_e.reset();
 }
 
@@ -222,7 +225,7 @@ void pen_add(int slot, const std::vector<int>& toks) {
   cudaFree(dq), cudaFree(st);
 }
 
-// ---- DSpark speculative decoding (model/dspark.cc; model.h SpecSeq) ----------------------------------------------
+// ---- DSpark speculative decoding (model/dspark.cc; core/spec.h SpecSeq, Spec) -----------------------------------
 // The server's calls (iface 1): draft_init once after init; per request: (pen_begin if penalised), the prompt through
 // fill / step, spec_begin (first token from the last step's logits row, then drafts), then spec_round over the slots
 // decoding together (returns each slot's emitted tokens), spec_copy rounds, spec_last; reset as before. Tests also set
@@ -230,7 +233,16 @@ void pen_add(int slot, const std::vector<int>& toks) {
 // same bits on both).
 std::map<int, e55::SpecSeq> g_sq;  // per slot
 
-void dspark_init() { g_e->dspark_init(); }
+// the draft and the round loop on its target (the drafter's sampled q rows: g_spec->qs)
+void dspark_init() {
+  g_e->dspark_init();
+  if (g_spec) return;
+  g_spec = std::make_unique<e55::Spec>(g_e->cfg().slots, g_e->cfg().logit_rows, e55::kDspMaxN, e55::kVocab,
+                                       g_e->stream());
+  g_spec->qs_alloc();
+  g_e->spec = g_spec.get();
+  g_tg = g_e->target();
+}
 
 // iface 1 draft_init's args (server/model.py draft_args — 0.7.0's scheduler settings): block (drafts a round, 1 … 15),
 // gate (P803: > 0 the confidence gate, < 0 P805's cost choice, 0 off), cost / round_cost / rmax (P805's tables; empty:
@@ -257,20 +269,24 @@ std::vector<e55::SpecSeq*> seqs_of(const std::vector<int>& slots) {
   }
   return v;
 }
-// lrow: the row of this sequence in the last step's logits; gate > 0: confidence-gated verify length (SpecSeq)
+// lrow: the row of this sequence in the last step's logits; depth: its drafts; gate: P803's verify gate (model.h)
 int spec_begin_(int slot, int depth, double temp, int64_t seed, int lrow, int top_k, double top_p, double min_p,
                 double rep, double freq, double pres, double gate, bool draft) {
   e55::SpecSeq q;
-  q.slot = slot, q.depth = depth, q.temp = float(temp), q.seed = uint64_t(seed), q.top_k = top_k;
+  q.slot = slot, q.temp = float(temp), q.seed = uint64_t(seed), q.top_k = top_k;
   q.top_p = float(top_p), q.min_p = float(min_p), q.rep = float(rep), q.freq = float(freq), q.pres = float(pres);
-  q.gate = float(gate);
   if (rep != 1.0 || freq != 0.0 || pres != 0.0) {
     if (!g_pen.at(slot).cnt) qlog::fail("spec", "slot %d: penalties without pen_begin", slot);
     q.pen = g_pen[slot];
   }
+  g_e->set_depth(slot, depth), g_e->set_gate(slot, float(gate));
   g_sq[slot] = q;
   e55::SpecSeq& r = g_sq[slot];
-  const int tok = g_e->spec_first(r, lrow);
+  int R = 0;
+  float* row = const_cast<float*>(g_e->spec_logits(&R));  // the last step's rows (Spec::first may penalise in place)
+  if (lrow < 0 || lrow >= R) qlog::fail("spec", "spec_begin: logits row %d of %d", lrow, R);
+  r.pos = g_e->history(slot);  // (the first token's position: its Philox counter)
+  const int tok = g_spec->first(r, row + size_t(lrow) * e55::kVocab);
   if (draft) g_e->spec_draft({&r});
   return tok;
 }
@@ -282,16 +298,17 @@ std::vector<std::vector<int>> spec_round_(const std::vector<int>& slots, bool dr
     if (caps.size() != slots.size()) qlog::fail("spec", "spec_round: %zu caps for %zu slots", caps.size(), slots.size());
     for (size_t i = 0; i < v.size(); i++) v[i]->cap = caps[i];
   }
-  return g_e->spec_round(v, draft_next);
+  return g_spec->round(g_tg, v, draft_next, false, 0.f);  // (the verify lengths: the target's, P803 / P804 / P805)
 }
 // P168 copy rounds (server/copy.py): slot's round verifying `copy` in place of its drafts, at most cap tokens (0: no
 // cap; kept for later rounds as spec_round's caps) → the emitted tokens. follow ≥ 0: the token after `copy` in the
 // source — when every copied token and then it come out, no DSpark drafts are made (spec_drafts empty: the caller
 // copies again or calls spec_draft before a DSpark round)
 std::vector<int> spec_copy_(int slot, const std::vector<int>& copy, int cap, int follow, bool draft_next) {
+  if (!e55::patch::on(e55::patch::copy_draft)) qlog::fail("spec", "spec_copy with P168 copy_draft off");
   auto v = seqs_of({slot});
   v[0]->cap = cap;
-  return g_e->spec_copy(*v[0], copy, follow, draft_next);
+  return g_spec->copy(g_tg, *v[0], copy, follow, draft_next);
 }
 void spec_commit(const std::vector<int>& keep) { g_e->spec_commit(keep); }
 torch::Tensor spec_logits() {
@@ -302,9 +319,13 @@ torch::Tensor spec_logits() {
   cudaStreamSynchronize(g_e->stream());
   return out;
 }
+// (ms_verify without the draft's context rows, ms_ctx: those — the model's split of Spec's ms_verify)
 std::map<std::string, double> spec_stats(bool reset) {
-  const e55::SpecStats s = g_e->spec_stats(reset);
-  return {{"ms_verify", s.ms_verify}, {"ms_ctx", s.ms_ctx}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit},
+  if (!g_spec) return {};
+  const e55::SpecStats s = g_spec->stats;
+  if (reset) g_spec->stats = e55::SpecStats{};
+  const double ctx = g_e->ms_ctx(reset);
+  return {{"ms_verify", s.ms_verify - ctx}, {"ms_ctx", ctx}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit},
           {"ms_draft", s.ms_draft}, {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)}, {"rows", double(s.rows)},
           {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
 }
@@ -331,11 +352,9 @@ std::vector<std::tuple<std::string, int, double, long>> prof() {
   for (auto& p : e55::prof_take()) out.emplace_back(p.what, p.line, p.ms, p.n);
   return out;
 }
-void ck_sync(int slot);
-void reset(int slot) {  // (the engine drops the slot's checkpoint entries with its caches)
+void reset(int slot) {  // (the engine drops the slot's checkpoints with its caches)
   g_sq.erase(slot);
   g_e->reset(slot);
-  ck_sync(slot);
 }
 int history(int slot) { return g_e->history(slot); }
 // ---- P125 kv_pool -----------------------------------------------------------------------------------------------
@@ -465,7 +484,7 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
 void spec_draft(const std::vector<int>& slots) {
   auto v = seqs_of(slots);
   for (auto* q : v)
-    if (long(q->pos) + g_block > g_e->cfg().ctx) q->depth = depth_at(q->pos);
+    if (long(q->pos) + g_block > g_e->cfg().ctx) g_e->set_depth(q->slot, depth_at(q->pos));
   g_e->spec_draft(v);
 }
 // caps[i] (≥ 1): sequence i emits at most caps[i] tokens. When every sequence's next block stays inside the context
@@ -482,7 +501,7 @@ std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool dra
   }
   auto outs = spec_round_(slots, draft_next && room, caps);
   if (draft_next && !room) {
-    for (size_t i = 0; i < v.size(); i++) v[i]->depth = depth_at(p[i] + long(outs[i].size()));
+    for (size_t i = 0; i < v.size(); i++) g_e->set_depth(v[i]->slot, depth_at(p[i] + long(outs[i].size())));
     g_e->spec_draft(v);
   }
   return outs;
@@ -494,7 +513,7 @@ std::vector<int> spec_copy(int slot, const std::vector<int>& copy, int cap, int 
   auto toks = spec_copy_(slot, copy, cap, follow, draft_next && room);
   const bool go = follow >= 0 && long(toks.size()) == k + 1 && toks.back() == follow;
   if (draft_next && !room && !go) {
-    v[0]->depth = depth_at(p + long(toks.size()));
+    g_e->set_depth(slot, depth_at(p + long(toks.size())));
     g_e->spec_draft(v);
   }
   return toks;
@@ -506,69 +525,14 @@ void spec_last(int slot, int tok) {
   g_e->spec_draft(v);
 }
 
-// P146 checkpoints: the server's buffer ids on the engine's entries (slot, k)
-struct CkAt {
-  int slot = -1, k = -1;
-};
-std::vector<CkAt> g_ck;                 // id → its entry (slot −1: empty)
-std::vector<std::vector<int>> g_ck_id;  // slot → entry → id (−1: free)
-void ck_sync(int slot) {  // entries the engine emptied (a restore above its point, a reset, a copy into the slot)
-  if (slot >= int(g_ck_id.size())) return;
-  for (int k = 0; k < int(g_ck_id[slot].size()); k++) {
-    int& id = g_ck_id[slot][k];
-    if (id >= 0 && g_e->ckpt_pos(slot, k) < 0) g_ck[id] = CkAt{}, id = -1;
-  }
-}
-const CkAt& ck_at(int id) {
-  if (id < 0 || id >= int(g_ck.size())) qlog::fail("ckpt", "buffer %d of %zu", id, g_ck.size());
-  return g_ck[id];
-}
-void ckpt_init(int n) {
-  g_e->ckpt_init(n);  // n entries a slot (address ranges only): every buffer could be one slot's
-  g_ck.assign(std::max(n, 0), CkAt{});
-  g_ck_id.assign(g_e->cfg().slots, std::vector<int>(std::max(n, 0), -1));
-}
-bool ckpt_save(int slot, int id) {
-  CkAt c = ck_at(id);
-  int k = -1;
-  if (c.slot == slot) {
-    k = c.k;  // its own: saved over (the engine keeps its chunks)
-  } else {
-    if (c.slot >= 0) g_e->ckpt_drop(c.slot, c.k), g_ck_id[c.slot][c.k] = -1;  // another slot's: dropped there
-    g_ck[id] = CkAt{};
-    auto& e = g_ck_id.at(slot);
-    for (int j = 0; j < int(e.size()) && k < 0; j++)
-      if (e[j] < 0) k = j;
-    if (k < 0) qlog::fail("ckpt", "slot %d: no free entry", slot);
-  }
-  const bool ok = g_e->ckpt_save(slot, k);
-  g_ck[id] = ok ? CkAt{slot, k} : CkAt{};
-  g_ck_id[slot][k] = ok ? id : -1;
-  return ok;
-}
+// P146 checkpoints (core/cache.h): a restored or shared slot's speculative sequence starts again
 long ckpt_restore(int slot, int id) {
-  const CkAt c = ck_at(id);
-  if (c.slot != slot) qlog::fail("ckpt", "restore slot %d from buffer %d (slot %d's)", slot, id, c.slot);
-  const long q = g_e->ckpt_pos(slot, c.k);
   g_sq.erase(slot);
-  g_e->ckpt_restore(slot, c.k);
-  ck_sync(slot);
-  return q;
+  return g_e->ckpt_restore(slot, id);
 }
 long ckpt_share(int dst, int id) {
-  const CkAt c = ck_at(id);
-  if (c.slot < 0) qlog::fail("ckpt", "share buffer %d: empty", id);
   g_sq.erase(dst);
-  const bool ok = g_e->ckpt_copy(dst, c.slot, c.k);
-  ck_sync(dst);
-  return ok ? g_e->ckpt_pos(c.slot, c.k) : -1;
-}
-void ckpt_drop(int id) {
-  const CkAt c = ck_at(id);
-  if (c.slot < 0) return;
-  g_e->ckpt_drop(c.slot, c.k);
-  g_ck_id[c.slot][c.k] = -1;
-  g_ck[id] = CkAt{};
+  return g_e->ckpt_share(dst, id);
 }
 
 void set_taps(const std::vector<int>& rows) { g_e->set_taps(rows); }
@@ -631,25 +595,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("spec_last", &spec_last, py::arg("slot"), py::arg("token"), nogil());
   m.def("spec_drafts", [](int s) { return g_sq.at(s).drafts; });
   m.def("spec_conf", [](int s) { return g_sq.at(s).conf; });
-  m.def("spec_verified", []() { return g_e->spec_verified(); });
+  m.def("spec_verified", []() { return g_spec ? g_spec->verified : std::vector<int>{}; });
   m.def("spec_stats", &spec_stats, py::arg("reset") = true);
-  // P146 prefix_ckpt: n buffers all slots share (ids), on the engine's per-slot entries; save / restore / share / drop
-  // change state (every rank: the server mirrors them); a restored or shared slot's speculative sequence starts again
+  // P146 prefix_ckpt: n buffers all slots share (ids); save / restore / share / drop change state (every rank: the
+  // server mirrors them)
   m.def("ckpt_on", []() { return g_e->ckpt_on(); });
-  m.def("ckpt_init", &ckpt_init, nogil());
-  m.def("ckpt_save", &ckpt_save, nogil());
+  m.def("ckpt_init", [](int n) { g_e->ckpt_init(n); }, nogil());
+  m.def("ckpt_save", [](int slot, int id) { return g_e->ckpt_save(slot, id); }, nogil());
   m.def("ckpt_restore", &ckpt_restore, nogil());
   m.def("ckpt_share", &ckpt_share, nogil());
-  m.def("ckpt_drop", &ckpt_drop, nogil());
+  m.def("ckpt_drop", [](int id) { g_e->ckpt_drop(id); }, nogil());
   m.def("ckpt_need", [](long pos) { return g_e->ckpt_need(pos); });
-  m.def("ckpt_chunks", [](int id) {
-    const CkAt c = ck_at(id);
-    return c.slot < 0 ? size_t(0) : g_e->ckpt_chunks(c.slot, c.k);
-  });
-  m.def("ckpt_pos", [](int id) { const CkAt c = ck_at(id); return c.slot < 0 ? -1L : g_e->ckpt_pos(c.slot, c.k); });
-  m.def("ckpt_slot", [](int id) { return ck_at(id).slot; });
-  // P125 kv_pool: the pool (every rank, the server mirrors it) and its books (rank 0's reads, not mirrored); a slot's
-  // caches are its own (a share copies them): sole = held, nothing shared or copied
+  m.def("ckpt_chunks", [](int id) { return g_e->ckpt_chunks(id); });
+  m.def("ckpt_pos", [](int id) { return g_e->ckpt_pos(id); });
+  m.def("ckpt_slot", [](int id) { return g_e->ckpt_slot(id); });
+  // P125 kv_pool: the pool (every rank, the server mirrors it) and its books (rank 0's reads, not mirrored)
   m.def("kv_pool_init", &kv_pool_init, py::arg("reserve_gib"), py::arg("max_gib") = 0.0, py::arg("warm") = true,
         nogil());
   m.def("kv_on", []() { return g_e->kv_pool(); });
@@ -657,9 +617,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("kv_free", []() { return g_e->kv_free(); });
   m.def("kv_need", [](long tokens) { return g_e->kv_need(tokens); });
   m.def("kv_held", [](int slot) { return g_e->kv_held(slot); });
-  m.def("kv_sole", [](int slot) { return g_e->kv_held(slot); });
-  m.def("kv_shared", [](long q) { (void)q; return size_t(0); });
-  m.def("kv_copies", [](long q) { (void)q; return size_t(0); });
+  m.def("kv_sole", [](int slot) { return g_e->kv_sole(slot); });
+  m.def("kv_shared", [](long q) { return g_e->kv_shared(q); });
+  m.def("kv_copies", [](long q) { return g_e->kv_copies(q); });
   m.def("mem_free", []() { return g_e->mem_free_gib(); }, nogil());  // [rank0, rank1] MemFree GiB (collective)
   m.def("history", &history);
   m.def("set_history", [](int s, int n) { g_e->set_history(s, n); });
@@ -674,15 +634,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("spec_pos", [](int s) { return g_sq.at(s).pos; });
   // ---- the ERNIE tests' own calls ----
   m.def("dspark_init", &dspark_init, nogil());  // (draft_init without its args: tests)
-  // test: greedy drafts at anchor (last, pos) of slot (its context rows written), depth rows → (drafts, conf)
+  // test: greedy drafts at anchor (last, pos) of slot (its context rows written), depth rows (0: draft_init's block,
+  // fewer near the slot's end — step_prof's drafting line) → (drafts, conf)
   m.def("draft_at", [](int s, int last, int pos, int depth) {
     e55::SpecSeq q;
-    q.slot = s, q.last = last, q.pos = pos, q.depth = depth;
+    q.slot = s, q.last = last, q.pos = pos;
+    g_e->set_depth(s, depth > 0 ? depth : depth_at(pos));
     g_e->spec_draft({&q});
     return std::make_pair(q.drafts, q.conf);
-  }, nogil());
-  m.def("spec_depth", [](int s, int d) { g_sq.at(s).depth = d; }, py::arg("slot"), py::arg("depth"));
-  m.def("spec_gate", [](int s, double g) { g_sq.at(s).gate = float(g); }, py::arg("slot"), py::arg("gate"));
+  }, py::arg("slot"), py::arg("last"), py::arg("pos"), py::arg("depth") = 0, nogil());
+  m.def("spec_depth", [](int s, int d) { g_e->set_depth(s, d); }, py::arg("slot"), py::arg("depth"));
+  m.def("spec_gate", [](int s, double g) { g_e->set_gate(s, float(g)); }, py::arg("slot"), py::arg("gate"));
   m.def("spec_cap", [](int s, int c) { g_sq.at(s).cap = c; }, py::arg("slot"), py::arg("cap"));
   m.def("spec_cost", [](const std::vector<float>& ms) { g_e->spec_cost(ms); });
   // P805: the round cost table [B][rmax + 1] (ms; empty: off) — a collective
@@ -690,8 +652,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("ms"), py::arg("rmax"));
   m.def("spec_commit", &spec_commit, nogil());
   m.def("dspark_ctx", &dspark_ctx);
-  m.def("ckpt_cap", []() { return g_e->ckpt_cap(); });
-  m.def("ckpt_bytes", [](long pos) { return g_e->ckpt_bytes(pos); });
   m.def("ckpt_held", [](int s) { return g_e->ckpt_held(s); });
   m.def("expert_count", [](bool on) { g_e->expert_count(on); });
   m.def("expert_take", &expert_take);

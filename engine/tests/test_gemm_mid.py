@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_gemm_mid.py — P1012 f8_mid (kernels/gemm/p200_f8_mid.cuh): the FP8 block GEMM at 33 … 128 rows (verify / draft
+"""test_gemm_mid.py — P1012 f8_mid (common kernels/gemm gemm_e8_dec.cuh mid): the FP8 block GEMM at 33 … 128 rows (verify / draft
 steps of 4–16 sequences) on real checkpoint weights, both ranks' slices, against the decode path.
   python3 engine/tests/test_gemm_mid.py --model /models/ERNIE-5.5-Flash-Preview --table /work/cache/table.tsv [--quick]
   [--only hca.qkv,moe.fc1] [--no-time] [--sweep] [--runs 20]
@@ -37,7 +37,7 @@ ap.add_argument("--mid32", action="store_true", help="P1013 f8_mid32 on wherever
 ap.add_argument("--ms", default="", help="M values of the bit checks (default 33,48,64,96,128)")
 ap.add_argument("--tm", default="", help="M values timed (default 33,64,128)")
 a = ap.parse_args()
-m = ext.load("gemm", ["src/kernels/gemm/fp8.cu", "src/core/weights.cc", "src/model/patches.cc"])
+m = ext.load("gemm", ["src/kernels/gemm/gemm.cu", "src/core/weights.cc", "src/model/patches.cc"])
 m.open(a.model, a.table)
 # the FP8 patches the engine runs by default (all on); P1012 switched on its own
 PATCHES = ("f8_decode", "f8_prefill", "f8_fuse_act", "f8_pdl", "f8_multi", "f8_fuse_ops", "f8_pf_next", "f8_tile",

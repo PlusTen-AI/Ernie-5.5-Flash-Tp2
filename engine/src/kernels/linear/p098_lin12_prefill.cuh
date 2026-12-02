@@ -223,9 +223,11 @@ inline int ctas(const Lin& L, int M) { return cdiv(M, Small::BM) * cdiv(L.npad, 
 
 // Row or Small — scheduling only, the tile never changes a value. Router / compressor (1024 × 4096, 2 K splits), ms per
 // call at M = 1024 / 4096: Small 0.156 / 0.542 · Row 0.184 / 0.572 (bf16 copy, linear_prefill.cuh: 0.211 / 0.756).
+// P900 tune: the model's table first.
 inline int pick(const Lin& L, int M) {
-  (void)L, (void)M;
-  return g_force >= 0 ? g_force : 1;
+  if (g_force >= 0) return g_force;
+  const int t = tune::pick(tune::kLinPf, kPack12, L.n, L.k, 0, M, patch::on(patch::tune));
+  return t >= 0 ? t : 1;
 }
 
 template <class C, bool F32>

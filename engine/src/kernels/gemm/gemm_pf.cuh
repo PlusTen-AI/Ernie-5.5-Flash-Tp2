@@ -7,13 +7,11 @@
 // Arithmetic (gemm.h, prefill kind): every output element is one chain over all K, no K split — mxfp8_a8: the k32
 // blocks in ascending k straight into acc from 0; fp8b: 128-k groups in ascending k, a group's 4 k32 blocks from 0 into
 // the stage accumulator, P::promote into acc. The tile, the raster, the chunk and the other rows change nothing:
-// deterministic and chunk-size invariant (and equal to the dec kind where L.split == 1). FOLD (e8b: the prefill fold of
-// the dec kind's splits): the chain restarts from 0 at every split boundary (Part::fold splits of K / fold), the chains
-// summed in split order tot = p0, tot += p1 … in registers — the dec kind's bits.
+// deterministic and chunk-size invariant (and equal to the dec kind where L.split == 1).
 //
 // CTA = BN weight rows × BM tokens, warps (BN / 64) × (BM / (8·NJ)), warp tile 64 × 8·NJ (4 m16 × NJ n8 MMA tiles:
 // each A fragment used NJ times, each B fragment 4 times); stages of KS k (KS / 32 k32 blocks): weights [BN/16 tiles]
-// [KS/32 blocks][512 B] as packed (+ mxfp8_a8 scales [tile][KS/32][16 B], fp8b / e8b group scales [tile] 4 bytes),
+// [KS/32 blocks][512 B] as packed (+ mxfp8_a8 scales [tile][KS/32][16 B], fp8b group scales [tile] 4 bytes),
 // activation [BM][xrow] (+ its scales [BM] 4 bytes of the stage's group).
 #pragma once
 
@@ -32,7 +30,7 @@ struct Cfg {
   static constexpr int WB = BN / 16 * TS;                    // weights a stage
   static constexpr int SK = P::kSGroup && KK < 4 ? 4 : KK;   // k32 blocks of scales a tile a stage (kSGroup: groups)
   static constexpr int WSB = BN / 16 * SK * P::WSB;          // mxfp8_a8 scales a stage
-  static constexpr int WGB = P::kActQ && P::WSB == 0 ? BN / 16 * 4 : 0;  // fp8b / e8b weight group scales
+  static constexpr int WGB = P::kActQ && P::WSB == 0 ? BN / 16 * 4 : 0;  // fp8b weight group scales
   static constexpr int XB = BM * RB, XSB = P::kActQ ? BM * 4 : 0;
   static constexpr int STAGE = WB + WSB + WGB + XB + XSB;
   static constexpr int ES = BN + 4;  // epilogue tile row (fp32)
@@ -45,14 +43,13 @@ struct Part {
   const uint8_t* w;
   const uint8_t* ws;
   int n, npad, glu, nt0, ntiles;  // nt0: first tile of the launch's tile space
-  int fold;                       // FOLD kernels: K's split chains summed in split order (1: one chain)
   int epi;
   void* y;
   int ldy;
   const bf16* e;
   int lde;
   uint8_t* q;
-  void* qs;  // kEpiGluQ scales (P::Act::store): fp8b fp32 [M][ldq / 128], mxfp8_a8 ue8m0 [M][ldq / 32], e8b words
+  void* qs;  // kEpiGluQ scales (P::Act::store): fp8b fp32 [M][ldq / 128], mxfp8_a8 ue8m0 [M][ldq / 32]
   int ldq;
 };
 struct Args {
@@ -60,7 +57,7 @@ struct Args {
   int np, k, M, ntiles, mtiles;
   const uint8_t* x;  // e4m3 rows, row stride ldx bytes
   long ldx;
-  const float* xs;  // activation scales, 4 bytes a token a 128-k group (fp8b fp32, mxfp8_a8 4 × ue8m0, e8b): [M][ldxs]
+  const float* xs;  // activation scales, 4 bytes a token a 128-k group (fp8b fp32, mxfp8_a8 4 × ue8m0): [M][ldxs]
   int ldxs;
   float lim;
 };
@@ -94,7 +91,7 @@ __device__ __forceinline__ void pf_store(const Args& a, const Part& P_, const fl
       }
     __syncthreads();
     const int tb = tok0 + pass * EP;  // the pass's first token
-    // kEpiGluQ (where the tile holds whole quantization groups: fp8b / e8b 256-row tiles, mxfp8_a8 any): a warp a
+    // kEpiGluQ (where the tile holds whole quantization groups: fp8b 256-row tiles, mxfp8_a8 any): a warp a
     // token, lane i holds features F·i … F·i + F − 1 of the tile's BN / 2
     using A = typename P::Act;
     constexpr int F = BN / 2 / 32, G = A::G, LG = G / F;  // quantization group, lanes a group
@@ -165,10 +162,9 @@ __device__ __forceinline__ void pf_store(const Args& a, const Part& P_, const fl
   }
 }
 
-template <class P, int BN, int BM, int ST, int KS, int NJ, int EPP, bool LATE, bool FOLD = false>
+template <class P, int BN, int BM, int ST, int KS, int NJ, int EPP, bool LATE>
 __global__ void __launch_bounds__(Cfg<P, BN, BM, ST, KS, NJ, EPP>::NTH, 1) k_pf(Args a) {
   using C = Cfg<P, BN, BM, ST, KS, NJ, EPP>;
-  static_assert(!FOLD || !P::kStage, "FOLD: chains straight into acc");
   constexpr int KK = C::KK, TS = C::TS;
   extern __shared__ __align__(16) uint8_t sm[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -237,16 +233,13 @@ __global__ void __launch_bounds__(Cfg<P, BN, BM, ST, KS, NJ, EPP>::NTH, 1) k_pf(
     cp_commit();
   }
 
-
   float acc[4][NJ][4], sa[4][NJ][4];
-  [[maybe_unused]] float tot[4][NJ][4];  // FOLD: the split chains' sum
 #pragma unroll
   for (int i = 0; i < 4; i++)
 #pragma unroll
     for (int j = 0; j < NJ; j++)
 #pragma unroll
       for (int e = 0; e < 4; e++) acc[i][j][e] = sa[i][j][e] = 0.f;
-  [[maybe_unused]] const int spf = FOLD ? nst / P_.fold : nst;  // stages a split chain
 
   for (int s = 0; s < nst; s++) {
     cp_wait<ST - 2>();
@@ -270,7 +263,6 @@ __global__ void __launch_bounds__(Cfg<P, BN, BM, ST, KS, NJ, EPP>::NTH, 1) k_pf(
         const uint4 wv = *reinterpret_cast<const uint4*>(W + tl * TS + kb * 512 + lane * 16);
         uint32_t sc = 0;
         if constexpr (P::WSB > 0) sc = P::wsc(W + C::WB + tl * C::SK * 16, P::kSGroup ? (s * KK) % 4 + kb : kb);
-        else if constexpr (P::kWsc) sc = P::wsc(W + C::WB + tl * 4, 0);  // e8b: the stage's group word
         const typename P::AF A = P::a_frag(wv, sc);
 #pragma unroll
         for (int nj = 0; nj < NJ; nj++) P::mma(P::kStage ? sa[mi][nj] : acc[mi][nj], A, B[nj]);
@@ -296,28 +288,13 @@ __global__ void __launch_bounds__(Cfg<P, BN, BM, ST, KS, NJ, EPP>::NTH, 1) k_pf(
         }
       }
     }
-    if constexpr (FOLD) {
-      if ((s + 1) % spf == 0) {  // split chain (s + 1) / spf − 1 ends: tot = p0, then tot += p_z; the next from 0
-        const bool first = s + 1 == spf;
-#pragma unroll
-        for (int mi = 0; mi < 4; mi++)
-#pragma unroll
-          for (int nj = 0; nj < NJ; nj++)
-#pragma unroll
-            for (int e = 0; e < 4; e++) {
-              tot[mi][nj][e] = first ? acc[mi][nj][e] : __fadd_rn(tot[mi][nj][e], acc[mi][nj][e]);
-              acc[mi][nj][e] = 0.f;
-            }
-      }
-    }
   }
 
   // epilogue: E[token][row] fp32 (aliases the pipeline) in EPP passes of EP tokens, the store with the epilogue
   cp_wait<0>();
   __syncthreads();
   if constexpr (LATE) pdl_wait();
-  if constexpr (FOLD) pf_store<P, C>(a, P_, tot, sm, nl, row0, tok0);
-  else pf_store<P, C>(a, P_, acc, sm, nl, row0, tok0);
+  pf_store<P, C>(a, P_, acc, sm, nl, row0, tok0);
 }
 
 // ---- P1101 gemm_pf_mx2: MXFP8 W8A8 prefill in ERNIE P1007's inner-loop form ----------------------------------------

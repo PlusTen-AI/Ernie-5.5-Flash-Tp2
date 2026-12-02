@@ -1,13 +1,14 @@
 // gemm_act.cuh — activation quantization rules of the W8A8 formats (gemm.h): each format's official dynamic
 // quantization of a bf16 activation to e4m3 with one scale a group of G elements along K, bit for bit. A rule is a
-// policy (ActF32, ActMx, ActE8) the GEMM skeleton, its act-quant launch and its epilogues call; every rule keeps 4 scale
-// bytes a token a 128-k group (the skeleton stages them alike): ActF32 one fp32, ActMx four ue8m0 (one a 32-group),
-// ActE8 its ue8m0 in all four bytes.
+// policy (ActF32, ActMx) the GEMM skeleton, its act-quant launch and its epilogues call; every rule keeps 4 scale
+// bytes a token a 128-k group (the skeleton stages them alike): ActF32 one fp32, ActMx four ue8m0 (one a 32-group).
+// ActE8 (e8b) is its helpers act_scale_e8 / quant_e4m3, which the e8b schedules (gemm_e8*.cuh) call with byte scales.
 //   ActF32 (FP8 block, fp32 scales — GLM fp8b): per_token_group_quant_fp8 (vLLM csrc, use_ue8m0 = false), G = 128:
 //          amax from eps 1e-10; s = amax / 448 (IEEE division); q = e4m3(clamp(x / s, ±448)) round-to-nearest-even.
 //   ActMx  (MXFP8 — GLM mxfp8_a8): upstream vLLM _mxfp8_e4m3_quantize_torch, G = 32 (below).
-//   ActE8  (FP8 block, UE8M0 scales — ERNIE / DeepSeek's fp8 activation, G = 128): e = ceil(log2(max(amax, 1e-10) /
-//          448)) as a UE8M0 byte (IEEE division, exact ceil from the bits); q = e4m3(clamp(x / 2^(e−127), ±448)).
+//   ActE8  (FP8 block, UE8M0 scales — ERNIE / DeepSeek's fp8 activation, G = 128; the same rule at G = 32 for an MXFP8
+//          activation: gemm_act_quant_e8): e = ceil(log2(max(amax, 1e-10) / 448)) as a UE8M0 byte (IEEE division,
+//          exact ceil from the bits); q = e4m3(clamp(x / 2^(e−127), ±448)).
 // Namespace PLUS_NS::gk. Header only.
 #pragma once
 #include "kernels/gemm/gemm_prim.cuh"
@@ -103,17 +104,6 @@ struct ActMx {
   __device__ static void stage(uint8_t* p, int c, S s) { p[c >> 5] = uint8_t(s); }
   __device__ static void store(void* qs, size_t tok, int ldq, int c, S s) {
     static_cast<uint8_t*>(qs)[tok * (ldq >> 5) + (c >> 5)] = uint8_t(s);
-  }
-};
-struct ActE8 {
-  static constexpr int G = 128;
-  static constexpr float kM0 = 0.f;
-  using S = uint32_t;
-  __device__ static S scale(float amax) { return act_scale_e8(amax, kQEps); }
-  __device__ static uint32_t q(float x, S s) { return quant_e4m3(x, s); }
-  __device__ static void stage(uint8_t* p, int, S s) { *reinterpret_cast<uint32_t*>(p) = s * 0x01010101u; }
-  __device__ static void store(void* qs, size_t tok, int ldq, int c, S s) {
-    static_cast<uint32_t*>(qs)[tok * (ldq >> 7) + (c >> 7)] = s * 0x01010101u;
   }
 };
 

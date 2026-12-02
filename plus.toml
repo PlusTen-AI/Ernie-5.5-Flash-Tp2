@@ -15,26 +15,12 @@ stem = "ernie55"                    # 0.7.0's public stem: owned_by ernie55-engi
 common = ""
 # model files that replace a common file of the same path — each one a reason
 overrides = [
-  "engine/src/core/weights.cc",     # 0.7.0's placement rules (rep / col / row / seg / own) its tensor table is written in
-  "engine/src/core/weights.h",
-  # ERNIE's own profiler (decode wall through run(), kernel groups, --nsys / --prefill-at / --vseqs / --experts /
-  # --lanes / --ab-pf; --rows / --ab mean other things than the common one's, draft_at takes a depth)
-  "engine/tests/step_prof.py",
-]
-# common sources this engine's build leaves out (engine/tests/ext.py, engine/CMakeLists.txt): ERNIE's own step assembly
-# (model/model.cc) defines the frame's names in namespace e55 (Lanes, SpecSeq, SpecStats, KvFull, ProfLine,
-# set_sync_mode, prof_take) — the frame's sources would be a second definition in one module (its headers stay unused)
-build_skip = [
-  "engine/src/core/cache.cc",
-  "engine/src/core/lanes.cc",
-  "engine/src/core/program.cc",
-  "engine/src/core/spec.cc",
-  "engine/src/core/stage.cc",
-  "engine/src/core/step.cc",
 ]
 # common files this engine's repo does not have (tools/export.sh leaves them out): the tests of the kernel libraries
-# it does not build (idxsel, delta; their headers stay — common/engine/src/kernels)
+# it does not build (idxsel, delta; their headers stay — common/engine/src/kernels) and the expert library's EXL3
+# policy (no EXL3 weights here)
 omit = [
+  "engine/src/kernels/expert/fmt_exl3.cuh",
   "engine/tests/bind/idxsel.cpp",
   "engine/tests/bind/idxsel_k.cu",
   "engine/tests/test_delta.py",

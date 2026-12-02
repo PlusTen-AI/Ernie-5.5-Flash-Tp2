@@ -167,17 +167,17 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
         const uint4 u = src[q];
         const uint32_t uv[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
-        for (int i = 0; i < 4; i++) f[8 * q + 2 * i] = bf16_lo(uv[i]), f[8 * q + 2 * i + 1] = bf16_hi(uv[i]);
+        for (int i = 0; i < 4; i++) f[8 * q + 2 * i] = gk::bf16_lo(uv[i]), f[8 * q + 2 * i + 1] = gk::bf16_hi(uv[i]);
       }
       float mx = 0.f;
 #pragma unroll
       for (int i = 0; i < 32; i++) mx = fmaxf(mx, fabsf(f[i]));
-      const uint32_t ex = act_scale_e8(mx, 1e-10f);
+      const uint32_t ex = gk::act_scale_e8(mx, 1e-10f);
       uint32_t o[8];
 #pragma unroll
       for (int i = 0; i < 8; i++)
-        o[i] = quant_e4m3(f[4 * i], ex) | quant_e4m3(f[4 * i + 1], ex) << 8 | quant_e4m3(f[4 * i + 2], ex) << 16 |
-               quant_e4m3(f[4 * i + 3], ex) << 24;
+        o[i] = gk::quant_e4m3(f[4 * i], ex) | gk::quant_e4m3(f[4 * i + 1], ex) << 8 | gk::quant_e4m3(f[4 * i + 2], ex) << 16 |
+               gk::quant_e4m3(f[4 * i + 3], ex) << 24;
       *reinterpret_cast<uint4*>(&sx[m][gr * 32]) = make_uint4(o[0], o[1], o[2], o[3]);
       *reinterpret_cast<uint4*>(&sx[m][gr * 32 + 16]) = make_uint4(o[4], o[5], o[6], o[7]);
       ssx[m][gr] = uint8_t(ex);
@@ -259,10 +259,10 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
     uint8_t* rb = ring + buf * kRing;
     for (int i = gt; i < np * 17; i += 128) {
       const int j = i / 17, c = i % 17, r = rows[j];
-      if (c < 16) cp_async16(rb + j * kRS + c * 16, src + (size_t)r * rowb + st * (kS * 32) + c * 16, true);
-      else cp_async16(rb + kMaxM * kRS + j * 16, ssrc + (size_t)r * srowb + ((st * kS) & ~15), true);
+      if (c < 16) gk::cp16(rb + j * kRS + c * 16, src + (size_t)r * rowb + st * (kS * 32) + c * 16, true);
+      else gk::cp16(rb + kMaxM * kRS + j * 16, ssrc + (size_t)r * srowb + ((st * kS) & ~15), true);
     }
-    cp_async_commit();
+    gk::cp_commit();
   };
   auto mma_stage = [&](int buf, int st, float (&acc)[NT][4], int ntv) {
     const uint8_t* rb = ring + buf * kRing;
@@ -271,14 +271,14 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
     for (int i = 0; i < kS; i++) {
       const uint2 w = wf[st & 1][i];
       const uint32_t sa_ = sfa(sf[st & 1], i);
-      const uint32_t a0 = e2m1x4_expand(w.x & 0xFFFF), a1 = e2m1x4_expand(w.x >> 16);
-      const uint32_t a2 = e2m1x4_expand(w.y & 0xFFFF), a3 = e2m1x4_expand(w.y >> 16);
+      const uint32_t a0 = gk::e2m1x4_expand(w.x & 0xFFFF), a1 = gk::e2m1x4_expand(w.x >> 16);
+      const uint32_t a2 = gk::e2m1x4_expand(w.y & 0xFFFF), a3 = gk::e2m1x4_expand(w.y >> 16);
 #pragma unroll
       for (int nt = 0; nt < NT; nt++)
         if (nt < ntv) {
           const int j = 8 * nt + g;
           const uint8_t* p = rb + j * kRS + i * 32 + 4 * t;
-          mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(p),
+          gk::mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(p),
                         *reinterpret_cast<const uint32_t*>(p + 16), sa_, sb[j * 16 + i]);
         }
     }
@@ -324,17 +324,17 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
           const uint4 u = src[q];
           const uint32_t uv[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
-          for (int i = 0; i < 4; i++) f[8 * q + 2 * i] = bf16_lo(uv[i]), f[8 * q + 2 * i + 1] = bf16_hi(uv[i]);
+          for (int i = 0; i < 4; i++) f[8 * q + 2 * i] = gk::bf16_lo(uv[i]), f[8 * q + 2 * i + 1] = gk::bf16_hi(uv[i]);
         }
         float mx = 0.f;
 #pragma unroll
         for (int i = 0; i < 32; i++) mx = fmaxf(mx, fabsf(f[i]));
-        const uint32_t ex = act_scale_e8(mx, 1e-10f);
+        const uint32_t ex = gk::act_scale_e8(mx, 1e-10f);
         uint32_t o[8];
 #pragma unroll
         for (int i = 0; i < 8; i++)
-          o[i] = quant_e4m3(f[4 * i], ex) | quant_e4m3(f[4 * i + 1], ex) << 8 | quant_e4m3(f[4 * i + 2], ex) << 16 |
-                 quant_e4m3(f[4 * i + 3], ex) << 24;
+          o[i] = gk::quant_e4m3(f[4 * i], ex) | gk::quant_e4m3(f[4 * i + 1], ex) << 8 | gk::quant_e4m3(f[4 * i + 2], ex) << 16 |
+                 gk::quant_e4m3(f[4 * i + 3], ex) << 24;
         uint4* d = reinterpret_cast<uint4*>(xq + (size_t)tk * kLatent + gt * 32);
         d[0] = make_uint4(o[0], o[1], o[2], o[3]), d[1] = make_uint4(o[4], o[5], o[6], o[7]);
         xs[tk * (kLatent / 32) + gt] = uint8_t(ex);
@@ -367,8 +367,8 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
               b1 = *reinterpret_cast<const uint32_t*>(xr + kb * 32 + 16);
               sb = xsr[kb];
             }
-            mma_e2m1_e4m3(acc[0], e2m1x4_expand(w.x & 0xFFFF), e2m1x4_expand(w.x >> 16), e2m1x4_expand(w.y & 0xFFFF),
-                          e2m1x4_expand(w.y >> 16), b0, b1, sfa(sf[st & 1], i), sb);
+            gk::mma_e2m1_e4m3(acc[0], gk::e2m1x4_expand(w.x & 0xFFFF), gk::e2m1x4_expand(w.x >> 16), gk::e2m1x4_expand(w.y & 0xFFFF),
+                          gk::e2m1x4_expand(w.y >> 16), b0, b1, sfa(sf[st & 1], i), sb);
           }
         }
       } else {
@@ -378,7 +378,7 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
         fill(0, xqr, kLatent, xsr_, kLatent / 32, s_r[wg], np, 0);
 #pragma unroll
         for (int st = 0; st < NS; st++) {
-          cp_async_wait<0>();
+          gk::cp_wait<0>();
           gbar(wg);
           if (st + 1 < NS) {
             fill((st + 1) & 1, xqr, kLatent, xsr_, kLatent / 32, s_r[wg], np, st + 1);
@@ -404,9 +404,9 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
       gbar(wg);
       for (int j = w4; j < np; j += 4) {
         const float h = situ(gu[lane * GS + j], gu[32 * GS + lane * GS + j]);
-        const uint32_t ex = act_scale_e8(warp_max(fabsf(h)), 1e-10f);
+        const uint32_t ex = gk::act_scale_e8(gk::warp_max(fabsf(h)), 1e-10f);
         const size_t p = (size_t)pl[j];
-        hq[p * kInterR + 32 * c + lane] = uint8_t(quant_e4m3(h, ex));
+        hq[p * kInterR + 32 * c + lane] = uint8_t(gk::quant_e4m3(h, ex));
         if (lane == 0) hs[p * (kInterR / 32) + c] = uint8_t(ex);
       }
       __threadfence();
@@ -445,8 +445,8 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
 #pragma unroll
           for (int i = 0; i < kS; i++) {
             const uint2 w = wf[st & 1][i];
-            mma_e2m1_e4m3(acc[0], e2m1x4_expand(w.x & 0xFFFF), e2m1x4_expand(w.x >> 16), e2m1x4_expand(w.y & 0xFFFF),
-                          e2m1x4_expand(w.y >> 16), bx[st & 1][i][0], bx[st & 1][i][1], sfa(sf[st & 1], i),
+            gk::mma_e2m1_e4m3(acc[0], gk::e2m1x4_expand(w.x & 0xFFFF), gk::e2m1x4_expand(w.x >> 16), gk::e2m1x4_expand(w.y & 0xFFFF),
+                          gk::e2m1x4_expand(w.y >> 16), bx[st & 1][i][0], bx[st & 1][i][1], sfa(sf[st & 1], i),
                           bx[st & 1][i][2]);
           }
         }
@@ -454,7 +454,7 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
         fill(0, hq, kInterR, hs, kInterR / 32, pl, np, 0);
 #pragma unroll
         for (int st = 0; st < NS; st++) {
-          cp_async_wait<0>();
+          gk::cp_wait<0>();
           gbar(wg);
           if (st + 1 < NS) {
             fill((st + 1) & 1, hq, kInterR, hs, kInterR / 32, pl, np, st + 1);

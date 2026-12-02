@@ -1,5 +1,5 @@
-// Test binding for the decode-path fusions (tests/test_fuse.py): P1005 f8_fuse_ops (kernels/gemm p030: norms / gates /
-// SiTU / sum inside the FP8 GEMM launches) against the separate kernels (kernels/glue), on real checkpoint weights —
+// Test binding for the decode-path fusions (tests/test_fuse.py): P1005 f8_fuse_ops (the GEMM library's e8b ops: norms /
+// gates / SiTU / sum inside the FP8 GEMM launches) against the separate kernels (kernels/glue), on real checkpoint weights —
 // the decode step's sequences of model.cc (HCA / DSA attention projections, MoE shared expert + fc2, dense FFN) run
 // base or fused, outputs returned for bitwise comparison, and timed back to back over several layers (cold weights);
 // P061 lin_pdl / P770 lin12 (kernels/linear): the router / compressor linears; P800 sparse_wire (kernels/sample P019):
@@ -11,7 +11,7 @@
 #include <memory>
 
 #include "core/log.h"
-#include "kernels/gemm/fp8.h"
+#include "kernels/gemm/gemm.h"
 #include "kernels/linear/linear.h"
 #include "kernels/glue/glue.h"
 #include "kernels/sample/sample.h"
@@ -21,7 +21,7 @@ namespace {
 using e55::bf16;
 std::string g_dir, g_table;
 std::unique_ptr<e55::Weights> g_w[2];
-std::vector<e55::F8Lin> g_f8;
+std::vector<e55::GemmLin> g_f8;
 std::vector<e55::Lin> g_lin;
 
 e55::Weights& W(int rank) {
@@ -30,8 +30,10 @@ e55::Weights& W(int rank) {
   return *g_w[rank];
 }
 void open(const std::string& model_dir, const std::string& table) { g_dir = model_dir, g_table = table; }
-int f8(int rank, const std::vector<std::string>& names, int groups) {
-  g_f8.push_back(e55::f8_upload(W(rank), names, groups));
+int f8(int rank, std::vector<std::string> names, int groups) {
+  for (auto& n : names)  // (model.cc f8_upload)
+    if (n.size() < 19 || n.compare(n.size() - 19, 19, "linear_o_group_proj") != 0) n += ".weight";
+  g_f8.push_back(e55::gemm_upload(W(rank), names, 0, e55::kGemmFp8e8, groups));
   return int(g_f8.size()) - 1;
 }
 int lin(int rank, const std::vector<std::string>& names, bool pack12) {
@@ -50,15 +52,15 @@ torch::Tensor vec(int rank, const std::string& name) {
   return t.cuda();
 }
 void set_patch(const std::string& name, bool on) { e55::patch::set(name, on); }
-bool fuse_ok(int M) { return e55::f8_fuse_ok(M); }
+bool fuse_ok(int M) { return e55::gemm_ops_ok(M); }
 
 std::vector<torch::Tensor> quant(torch::Tensor x, int group) {
   x = x.contiguous();
   const int M = int(x.size(0)), k = int(x.size(1));
   auto q = torch::empty({M, k}, x.options().dtype(torch::kUInt8));
   auto s = torch::empty({M, k / group}, x.options().dtype(torch::kUInt8));
-  e55::act_quant(reinterpret_cast<const bf16*>(x.data_ptr()), k, M, k, group, {q.data_ptr<uint8_t>(),
-                 s.data_ptr<uint8_t>(), k}, c10::cuda::getCurrentCUDAStream().stream());
+  e55::gemm_act_quant_e8(reinterpret_cast<const bf16*>(x.data_ptr()), k, M, k, group, q.data_ptr<uint8_t>(), k,
+                         s.data_ptr<uint8_t>(), c10::cuda::getCurrentCUDAStream().stream());
   return {q, s};
 }
 
@@ -87,19 +89,26 @@ template <typename T = bf16>
 T* P(const torch::Tensor& t) { return reinterpret_cast<T*>(t.data_ptr()); }
 
 // P1005 activation op on x for a GEMM over k inputs (quantized into the act buffers when M > 8)
-e55::F8Act pro(int op, const bf16* x, int ldx, int k, const bf16* pw = nullptr, int pld = 0) {
+e55::GemmAct pro(int op, const bf16* x, int ldx, int k, const bf16* pw = nullptr, int pld = 0) {
   const Buf& b = bufs();
-  return e55::f8_pro(op, x, ldx, pw, pld, P<uint8_t>(b.xq), P<uint8_t>(b.xs), k);
+  return e55::gemm_ax(x, ldx, P<uint8_t>(b.xq), P<uint8_t>(b.xs), k, op, pw, pld);
 }
 // as model.cc's Engine::act
-e55::F8Act act(const bf16* x, int ldx, int M, int k, cudaStream_t s) {
+e55::GemmAct act(const bf16* x, int ldx, int M, int k, cudaStream_t s) {
   const Buf& b = bufs();
-  e55::F8Act a{P<uint8_t>(b.xq), P<uint8_t>(b.xs), k};
-  if (e55::f8_defer_act(M)) {
-    a.x = x, a.ldx = ldx;
-    return a;
-  }
-  e55::act_quant(x, ldx, M, k, 128, a, s);
+  if (e55::gemm_act_in_cta(M)) return e55::gemm_ax(x, ldx, P<uint8_t>(b.xq), P<uint8_t>(b.xs), k);
+  e55::gemm_act_quant_e8(x, ldx, M, k, 128, P<uint8_t>(b.xq), k, P<uint8_t>(b.xs), s);
+  return e55::gemm_aq(P<uint8_t>(b.xq), P<uint8_t>(b.xs), k);
+}
+// one call site's GEMMs on one activation (as model.cc's Engine::mm)
+void mm(std::initializer_list<e55::GemmOut> o, const e55::GemmAct& a, int M, cudaStream_t s,
+        const e55::GemmAux* aux = nullptr) {
+  e55::GemmWs w;
+  w.part = bufs().ws.data_ptr<float>(), w.part_bytes = size_t(bufs().ws.numel()) * 4;
+  e55::gemm(e55::kGemmDec, o.begin(), int(o.size()), a, M, w, s, false, aux);
+}
+e55::GemmAct grp(e55::GemmAct a, long gx, long gs) {  // wo_a's row groups
+  a.gx = gx, a.gs = gs;
   return a;
 }
 
@@ -107,45 +116,42 @@ e55::F8Act act(const bf16* x, int ldx, int M, int k, cudaStream_t s) {
 void seq_hca(const std::vector<int>& h, const torch::Tensor& qn, const torch::Tensor& kvn, const torch::Tensor& inp,
              const torch::Tensor& oq, const torch::Tensor& os, int M, bool fused, cudaStream_t s) {
   const Buf& b = bufs();
-  float* ws = b.ws.data_ptr<float>();
   const auto &qkv = g_f8.at(h[0]), &qup = g_f8.at(h[1]), &gate = g_f8.at(h[2]), &woa = g_f8.at(h[3]),
              &oproj = g_f8.at(h[4]);
-  e55::f8_forward(qkv, act(P(inp), 4096, M, 4096, s), M, P(b.t1), 1536, ws, s);
+  mm({{&qkv, P(b.t1), 1536}}, act(P(inp), 4096, M, 4096, s), M, s);
   if (fused) {
-    e55::F8Aux kv{P(b.t1) + 1024, 1536, P(kvn), 512, P(b.t4), 512};
-    e55::f8_forward_multi({{&qup, P(b.q), 16384}, {&gate, P(b.t3), 4096, e55::kEpiSigmoid}},
-                          pro(e55::kProRms, P(b.t1), 1536, 1024, P(qn)), M, ws, s, &kv);
+    e55::GemmAux kv{P(b.t1) + 1024, 1536, P(kvn), 512, P(b.t4), 512};
+    mm({{&qup, P(b.q), 16384}, {&gate, P(b.t3), 4096, e55::kEpiSigmoid}},
+       pro(e55::kProNorm, P(b.t1), 1536, 1024, P(qn)), M, s, &kv);
   } else {
     e55::rmsnorm(P(b.t1), 1536, P(qn), M, 1024, P(b.t2), 1024, s);
     e55::rmsnorm(P(b.t1) + 1024, 1536, P(kvn), M, 512, P(b.t4), 512, s);
-    e55::f8_forward_multi({{&qup, P(b.q), 16384}, {&gate, P(b.t3), 4096}}, act(P(b.t2), 1024, M, 1024, s), M, ws, s);
+    mm({{&qup, P(b.q), 16384}, {&gate, P(b.t3), 4096}}, act(P(b.t2), 1024, M, 1024, s), M, s);
     e55::sigmoid_inplace(P(b.t3), size_t(M) * 4096, s);
   }
-  e55::F8Act ga{P<uint8_t>(oq), P<uint8_t>(os), 4096};
-  e55::f8_forward(woa, ga, M, P(b.t4w), 4096, ws, s, long(M) * 4096, long(M) * 32);
+  const e55::GemmAct ga = e55::gemm_aq(P<uint8_t>(oq), P<uint8_t>(os), 4096);
+  mm({{&woa, P(b.t4w), 4096}}, grp(ga, long(M) * 4096, long(M) * 32), M, s);
   if (fused) {
-    e55::f8_forward_out({&oproj, P(b.aout), 4096}, pro(e55::kProMul, P(b.t4w), 4096, 4096, P(b.t3), 4096), M, ws, s);
+    mm({{&oproj, P(b.aout), 4096}}, pro(e55::kProMul, P(b.t4w), 4096, 4096, P(b.t3), 4096), M, s);
   } else {
     e55::mul_bf16(P(b.t4w), 4096, P(b.t3), 4096, M, 4096, P(b.t2), 4096, s);
-    e55::f8_forward(oproj, act(P(b.t2), 4096, M, 4096, s), M, P(b.aout), 4096, ws, s);
+    mm({{&oproj, P(b.aout), 4096}}, act(P(b.t2), 4096, M, 4096, s), M, s);
   }
 }
 // DSA: qkv → q_a / kv_a norms → q_b + gate (+ σ) + indexer q. h: qkv, qb, gate, iq
 void seq_dsa(const std::vector<int>& h, const torch::Tensor& qan, const torch::Tensor& kvan, const torch::Tensor& inp,
              int M, bool fused, cudaStream_t s) {
   const Buf& b = bufs();
-  float* ws = b.ws.data_ptr<float>();
   const auto &qkv = g_f8.at(h[0]), &qb = g_f8.at(h[1]), &gate = g_f8.at(h[2]), &iq = g_f8.at(h[3]);
-  e55::f8_forward(qkv, act(P(inp), 4096, M, 4096, s), M, P(b.t1), 1600, ws, s);
+  mm({{&qkv, P(b.t1), 1600}}, act(P(inp), 4096, M, 4096, s), M, s);
   if (fused) {
-    e55::F8Aux kv{P(b.t1) + 1024, 1600, P(kvan), 512, P(b.t4), 512};
-    e55::f8_forward_multi({{&qb, P(b.q), 8192}, {&gate, P(b.t3), 8192, e55::kEpiSigmoid}, {&iq, P(b.o), 8192}},
-                          pro(e55::kProRms, P(b.t1), 1600, 1024, P(qan)), M, ws, s, &kv);
+    e55::GemmAux kv{P(b.t1) + 1024, 1600, P(kvan), 512, P(b.t4), 512};
+    mm({{&qb, P(b.q), 8192}, {&gate, P(b.t3), 8192, e55::kEpiSigmoid}, {&iq, P(b.o), 8192}},
+       pro(e55::kProNorm, P(b.t1), 1600, 1024, P(qan)), M, s, &kv);
   } else {
     e55::rmsnorm(P(b.t1), 1600, P(qan), M, 1024, P(b.t2), 1024, s);
     e55::rmsnorm(P(b.t1) + 1024, 1600, P(kvan), M, 512, P(b.t4), 512, s);
-    e55::f8_forward_multi({{&qb, P(b.q), 8192}, {&gate, P(b.t3), 8192}, {&iq, P(b.o), 8192}},
-                          act(P(b.t2), 1024, M, 1024, s), M, ws, s);
+    mm({{&qb, P(b.q), 8192}, {&gate, P(b.t3), 8192}, {&iq, P(b.o), 8192}}, act(P(b.t2), 1024, M, 1024, s), M, s);
     e55::sigmoid_inplace(P(b.t3), size_t(M) * 8192, s);
   }
 }
@@ -154,40 +160,37 @@ void seq_dsa(const std::vector<int>& h, const torch::Tensor& qan, const torch::T
 void seq_moe(const std::vector<int>& h, const torch::Tensor& lnorm, const torch::Tensor& inp, int M, bool fused,
              cudaStream_t s) {
   const Buf& b = bufs();
-  float* ws = b.ws.data_ptr<float>();
   const auto &fc1 = g_f8.at(h[0]), &gu = g_f8.at(h[1]), &down = g_f8.at(h[2]), &fc2 = g_f8.at(h[3]);
-  e55::F8Act xa = act(P(inp), 4096, M, 4096, s);
+  e55::GemmAct xa = act(P(inp), 4096, M, 4096, s);
   bf16* pb = P(b.pb);
   if (fused) {
-    e55::f8_forward_multi({{&fc1, P(b.t2), 2048, e55::kEpiQ32, nullptr, 0, P<uint8_t>(b.qf4), P<uint8_t>(b.qs)},
-                           {&gu, P(b.t1), 2048}}, xa, M, ws, s);
-    e55::f8_forward_out({&down, pb + 2048, 6144}, pro(e55::kProSitu, P(b.t1), 2048, 1024), M, ws, s);
-    e55::f8_forward_out({&fc2, P(b.fout), 4096, e55::kEpiAdd, pb + 2048, 6144},
-                        pro(e55::kProRms, pb, 6144, 2048, P(lnorm)), M, ws, s);
+    mm({{&fc1, P(b.t2), 2048, e55::kEpiQ32, nullptr, 0, P<uint8_t>(b.qf4), P<uint8_t>(b.qs)},
+                           {&gu, P(b.t1), 2048}}, xa, M, s);
+    mm({{&down, pb + 2048, 6144}}, pro(e55::kProAct, P(b.t1), 2048, 1024), M, s);
+    mm({{&fc2, P(b.fout), 4096, e55::kEpiAdd, pb + 2048, 6144}}, pro(e55::kProNorm, pb, 6144, 2048, P(lnorm)), M, s);
   } else {
-    e55::f8_forward_multi({{&fc1, P(b.t2), 2048}, {&gu, P(b.t1), 2048}}, xa, M, ws, s);
-    e55::act_quant(P(b.t2), 2048, M, 2048, 32, e55::F8Act{P<uint8_t>(b.qf4), P<uint8_t>(b.qs), 2048}, s);
+    mm({{&fc1, P(b.t2), 2048}, {&gu, P(b.t1), 2048}}, xa, M, s);
+    e55::gemm_act_quant_e8(P(b.t2), 2048, M, 2048, 32, P<uint8_t>(b.qf4), 2048, P<uint8_t>(b.qs), s);
     e55::situ_bf16(P(b.t1), M, 1024, P(b.t3), s);
-    e55::f8_forward(down, act(P(b.t3), 1024, M, 1024, s), M, pb + 2048, 6144, ws, s);
+    mm({{&down, pb + 2048, 6144}}, act(P(b.t3), 1024, M, 1024, s), M, s);
     e55::rmsnorm(pb, 6144, P(lnorm), M, 2048, P(b.t2n), 2048, s);
-    e55::f8_forward(fc2, act(P(b.t2n), 2048, M, 2048, s), M, P(b.t4), 4096, ws, s);
+    mm({{&fc2, P(b.t4), 4096}}, act(P(b.t2n), 2048, M, 2048, s), M, s);
     e55::add_bf16(P(b.t4), pb + 2048, 6144, M, 4096, P(b.fout), s);
   }
 }
 // dense FFN (layer 0): gate/up → SiTU → down. h: gu, down
 void seq_dense(const std::vector<int>& h, const torch::Tensor& inp, int M, bool fused, cudaStream_t s) {
   const Buf& b = bufs();
-  float* ws = b.ws.data_ptr<float>();
   const auto &gu = g_f8.at(h[0]), &down = g_f8.at(h[1]);
   static torch::Tensor big;  // [8, 14336]
   if (!big.defined()) big = torch::zeros({8, 14336}, torch::dtype(torch::kBFloat16).device(torch::kCUDA));
   TORCH_CHECK(M <= 8, "dense: M ≤ 8");
-  e55::f8_forward(gu, act(P(inp), 4096, M, 4096, s), M, P(big), 14336, ws, s);
+  mm({{&gu, P(big), 14336}}, act(P(inp), 4096, M, 4096, s), M, s);
   if (fused) {
-    e55::f8_forward_out({&down, P(b.fout), 4096}, pro(e55::kProSitu, P(big), 14336, 7168), M, ws, s);
+    mm({{&down, P(b.fout), 4096}}, pro(e55::kProAct, P(big), 14336, 7168), M, s);
   } else {
     e55::situ_bf16(P(big), M, 7168, P(b.q), s);
-    e55::f8_forward(down, act(P(b.q), 7168, M, 7168, s), M, P(b.fout), 4096, ws, s);
+    mm({{&down, P(b.fout), 4096}}, act(P(b.q), 7168, M, 7168, s), M, s);
   }
 }
 
@@ -195,35 +198,34 @@ void seq_dense(const std::vector<int>& h, const torch::Tensor& inp, int M, bool 
 // misc kernel it replaces not counted. HCA h: qkv, qup, gate, woa, oproj; MoE h: fc1, gu, down, fc2
 void seq_op(const std::string& op, const std::vector<int>& h, const torch::Tensor& w, int M, bool on, cudaStream_t s) {
   const Buf& b = bufs();
-  float* ws = b.ws.data_ptr<float>();
   bf16* pb = P(b.pb);
   if (op == "rmsq") {  // q_up + gate: q norm prologue + kv norm aux + σ epilogue
     const auto &qup = g_f8.at(h[1]), &gate = g_f8.at(h[2]);
     if (on) {
-      e55::F8Aux kv{P(b.t1) + 1024, 1536, P(w), 512, P(b.t4), 512};
-      e55::f8_forward_multi({{&qup, P(b.q), 16384}, {&gate, P(b.t3), 4096, e55::kEpiSigmoid}},
-                            pro(e55::kProRms, P(b.t1), 1536, 1024, P(w)), M, ws, s, &kv);
+      e55::GemmAux kv{P(b.t1) + 1024, 1536, P(w), 512, P(b.t4), 512};
+      mm({{&qup, P(b.q), 16384}, {&gate, P(b.t3), 4096, e55::kEpiSigmoid}},
+         pro(e55::kProNorm, P(b.t1), 1536, 1024, P(w)), M, s, &kv);
     } else {
-      e55::f8_forward_multi({{&qup, P(b.q), 16384}, {&gate, P(b.t3), 4096}}, act(P(b.t2), 1024, M, 1024, s), M, ws, s);
+      mm({{&qup, P(b.q), 16384}, {&gate, P(b.t3), 4096}}, act(P(b.t2), 1024, M, 1024, s), M, s);
     }
   } else if (op == "mul") {
     const auto& oproj = g_f8.at(h[4]);
-    e55::f8_forward_out({&oproj, P(b.aout), 4096},
-                        on ? pro(e55::kProMul, P(b.t4w), 4096, 4096, P(b.t3), 4096) : act(P(b.t2), 4096, M, 4096, s), M, ws, s);
+    mm({{&oproj, P(b.aout), 4096}},
+       on ? pro(e55::kProMul, P(b.t4w), 4096, 4096, P(b.t3), 4096) : act(P(b.t2), 4096, M, 4096, s), M, s);
   } else if (op == "q32") {
     const auto &fc1 = g_f8.at(h[0]), &gu = g_f8.at(h[1]);
-    e55::F8Out o1{&fc1, P(b.t2), 2048};
+    e55::GemmOut o1{&fc1, P(b.t2), 2048};
     if (on) o1.epi = e55::kEpiQ32, o1.q = P<uint8_t>(b.qf4), o1.qs = P<uint8_t>(b.qs);
-    e55::f8_forward_multi({o1, {&gu, P(b.t1), 2048}}, act(P(b.t4w), 4096, M, 4096, s), M, ws, s);
+    mm({o1, {&gu, P(b.t1), 2048}}, act(P(b.t4w), 4096, M, 4096, s), M, s);
   } else if (op == "situ") {
-    e55::f8_forward_out({&g_f8.at(h[2]), pb + 2048, 6144},
-                        on ? pro(e55::kProSitu, P(b.t1), 2048, 1024) : act(P(b.t3), 1024, M, 1024, s), M, ws, s);
+    mm({{&g_f8.at(h[2]), pb + 2048, 6144}},
+       on ? pro(e55::kProAct, P(b.t1), 2048, 1024) : act(P(b.t3), 1024, M, 1024, s), M, s);
   } else if (op == "rms") {  // fc2: latent norm prologue + add epilogue
     if (on)
-      e55::f8_forward_out({&g_f8.at(h[3]), P(b.fout), 4096, e55::kEpiAdd, pb + 2048, 6144},
-                          pro(e55::kProRms, pb, 6144, 2048, P(w)), M, ws, s);
+      mm({{&g_f8.at(h[3]), P(b.fout), 4096, e55::kEpiAdd, pb + 2048, 6144}},
+         pro(e55::kProNorm, pb, 6144, 2048, P(w)), M, s);
     else
-      e55::f8_forward(g_f8.at(h[3]), act(P(b.t2n), 2048, M, 2048, s), M, P(b.t4), 4096, ws, s);
+      mm({{&g_f8.at(h[3]), P(b.t4), 4096}}, act(P(b.t2n), 2048, M, 2048, s), M, s);
   }
 }
 // one sequence (kind: hca / dsa / moe / dense) for each layer group, then the buffers that hold its results
@@ -301,8 +303,7 @@ std::vector<double> bench_lin(const std::vector<int>& hs, const std::vector<int>
   auto go = [&] {
     for (size_t i = 0; i < hs.size(); i++) {
       if (i < before.size() && before[i] >= 0)
-        e55::f8_forward(g_f8.at(before[i]), act(P(x), 4096, M, g_f8.at(before[i]).k, s), M, P(b.q), 16384,
-                        b.ws.data_ptr<float>(), s);
+        mm({{&g_f8.at(before[i]), P(b.q), 16384}}, act(P(x), 4096, M, g_f8.at(before[i]).k, s), M, s);
       e55::lin_forward_f32(g_lin.at(hs[i]), P(x), y.data_ptr<float>(), M, s);
     }
   };
@@ -413,5 +414,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("samp_cmp", &samp_cmp);
   m.def("samp_bench", &samp_bench);
   m.def("sparse_ok", &sparse_ok);
-  m.def("test_pfn", &e55::f8_test_pfn);
+  m.def("test_pfn", [](int n) { return e55::gemm_test_e8(e55::kTestE8Pfn, n); });
 }

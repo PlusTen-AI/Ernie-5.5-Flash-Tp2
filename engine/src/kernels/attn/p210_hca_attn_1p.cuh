@@ -253,7 +253,7 @@ __global__ void __launch_bounds__(kTh, 1)
       for (int kk = 0; kk < 8; kk++)
 #pragma unroll
         for (int i = 0; i < 2; i++) {
-          const float x0 = bf16_lo(qb[nt][kk][i]), x1 = bf16_hi(qb[nt][kk][i]);
+          const float x0 = gk::bf16_lo(qb[nt][kk][i]), x1 = gk::bf16_hi(qb[nt][kk][i]);
           ss = fmaf(x0, x0, ss), ss = fmaf(x1, x1, ss);
         }
       ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, 1));
@@ -276,7 +276,7 @@ __global__ void __launch_bounds__(kTh, 1)
       for (int kk = 0; kk < 8; kk++)
 #pragma unroll
         for (int i = 0; i < 2; i++) {
-          float e = bf16_lo(qb[nt][kk][i]) * rs, od = bf16_hi(qb[nt][kk][i]) * rs;
+          float e = gk::bf16_lo(qb[nt][kk][i]) * rs, od = gk::bf16_hi(qb[nt][kk][i]) * rs;
           if (wg == 3 && kk >= 4) {  // dims 448 + 2·pi, +1 (interleaved pairs)
             const int pi = 8 * (kk - 4) + 4 * i + t;
             const float cs = S.rcs[pi], sn = S.rsn[pi];
@@ -284,7 +284,7 @@ __global__ void __launch_bounds__(kTh, 1)
             od = __fadd_rn(__fmul_rn(od, cs), __fmul_rn(e, sn));
             e = e2;
           }
-          qb[nt][kk][i] = pack_bf16x2(e, od);
+          qb[nt][kk][i] = gk::pack_bf16x2(e, od);
         }
     }
 
@@ -316,8 +316,8 @@ __global__ void __launch_bounds__(kTh, 1)
             ldsm_x4(an[0], an[1], an[2], an[3], kr + 16 * (kk + 2));
           }
           const uint32_t* ac = a[kk % 3];
-          mma_bf16(acc[0], ac[0], ac[1], ac[2], ac[3], qb[0][kk][0], qb[0][kk][1]);
-          mma_bf16(acc[1], ac[0], ac[1], ac[2], ac[3], qb[1][kk][0], qb[1][kk][1]);
+          gk::mma_bf16(acc[0], ac[0], ac[1], ac[2], ac[3], qb[0][kk][0], qb[0][kk][1]);
+          gk::mma_bf16(acc[1], ac[0], ac[1], ac[2], ac[3], qb[1][kk][0], qb[1][kk][1]);
         }
 #pragma unroll
         for (int nt = 0; nt < 2; nt++) {  // acc[nt]: keys g / g + 8, heads 8nt + 2t (+1)
@@ -351,7 +351,7 @@ __global__ void __launch_bounds__(kTh, 1)
         sum = __fadd_rn(sum, __shfl_xor_sync(0x0000ffffu, sum, 2));
         l = fmaf(l, fac, sum);
         m = mn;
-        *reinterpret_cast<uint2*>(&S.p[grp][sh][4 * kg]) = make_uint2(pack_bf16x2(p[0], p[1]), pack_bf16x2(p[2], p[3]));
+        *reinterpret_cast<uint2*>(&S.p[grp][sh][4 * kg]) = make_uint2(gk::pack_bf16x2(p[0], p[1]), gk::pack_bf16x2(p[2], p[3]));
         if (kg == 0) S.f[grp][sh] = fac;
       }
       bar_sync(bg, 128);  // the group's P complete (P·V)
@@ -371,8 +371,8 @@ __global__ void __launch_bounds__(kTh, 1)
         for (int jj = 0; jj < 8; jj++) {
           if (jj + 2 < 8) ldsm4t(v[(jj + 2) % 3], vr + 16 * (jj + 2));
           const uint32_t* vc = v[jj % 3];
-          mma_bf16(oa[2 * jj], pa[0], pa[1], pa[2], pa[3], vc[0], vc[1]);
-          mma_bf16(oa[2 * jj + 1], pa[0], pa[1], pa[2], pa[3], vc[2], vc[3]);
+          gk::mma_bf16(oa[2 * jj], pa[0], pa[1], pa[2], pa[3], vc[0], vc[1]);
+          gk::mma_bf16(oa[2 * jj + 1], pa[0], pa[1], pa[2], pa[3], vc[2], vc[3]);
         }
       }
       __syncwarp();
@@ -404,13 +404,13 @@ __global__ void __launch_bounds__(kTh, 1)
           const float q0 = __fmul_rn(an, y);
           x[i] = __fmaf_rn(__fmaf_rn(-q0, d, an), y, q0);
         }
-        ob[j][0] = pack_bf16x2(x[0], x[1]), ob[j][1] = pack_bf16x2(x[2], x[3]);
+        ob[j][0] = gk::pack_bf16x2(x[0], x[1]), ob[j][1] = gk::pack_bf16x2(x[2], x[3]);
       }
       if (__any_sync(0xffffffffu, slow)) {
 #pragma unroll
         for (int j = 0; j < 16; j++) {
-          ob[j][0] = pack_bf16x2(__fdiv_rn(__fmul_rn(fa0, oa[j][0]), d0), __fdiv_rn(__fmul_rn(fa0, oa[j][1]), d0));
-          ob[j][1] = pack_bf16x2(__fdiv_rn(__fmul_rn(fa1, oa[j][2]), d1), __fdiv_rn(__fmul_rn(fa1, oa[j][3]), d1));
+          ob[j][0] = gk::pack_bf16x2(__fdiv_rn(__fmul_rn(fa0, oa[j][0]), d0), __fdiv_rn(__fmul_rn(fa0, oa[j][1]), d0));
+          ob[j][1] = gk::pack_bf16x2(__fdiv_rn(__fmul_rn(fa1, oa[j][2]), d1), __fdiv_rn(__fmul_rn(fa1, oa[j][3]), d1));
         }
       }
     }
@@ -435,7 +435,7 @@ __global__ void __launch_bounds__(kTh, 1)
 #pragma unroll 8
         for (int h = 0; h < kLH; h++) {
           const uint32_t w = S.u.st[h][dp];
-          const float x0 = bf16_lo(w), x1 = bf16_hi(w);
+          const float x0 = gk::bf16_lo(w), x1 = gk::bf16_hi(w);
           const float4 u = *reinterpret_cast<const float4*>(&S.U[h * kVhaRank + 4 * rq]);
           z[0][0] = fmaf(u.x, x0, z[0][0]), z[0][1] = fmaf(u.x, x1, z[0][1]);
           z[1][0] = fmaf(u.y, x0, z[1][0]), z[1][1] = fmaf(u.y, x1, z[1][1]);

@@ -6,7 +6,7 @@ The model's math is [model.md](model.md). This page is how the engine computes i
 
 | tensors | stored | how they run |
 |---|---|---|
-| attention / dense / shared / latent projections | FP8 e4m3, 128×128 power-of-two scales | `kernels/gemm/fp8.cu`: activation → e4m3 with 1×128 UE8M0 scales (the reference's rule), `mma.sync kind::mxf8f6f4.block_scale` e4m3 × e4m3, the 128-block scale as UE8M0 per 32 (exact) |
+| attention / dense / shared / latent projections | FP8 e4m3, 128×128 power-of-two scales | `kernels/gemm` (the GEMM library's e8b): activation → e4m3 with 1×128 UE8M0 scales (the reference's rule), `mma.sync kind::mxf8f6f4.block_scale` e4m3 × e4m3, the 128-block scale as UE8M0 per 32 (exact) |
 | routed experts | MXFP4 (e2m1 + UE8M0 per 32) | `kernels/moe/moe.cu`: W4A8 — activations MXFP8 (e4m3, UE8M0 per 32), `kind::mxf8f6f4` e2m1 × e4m3 |
 | DSA indexer | MXFP4 query and keys | `kernels/attn/dsa.cu`: `kind::mxf8f6f4` e2m1 × e2m1 |
 | KV caches | HCA: e4m3 (UE8M0 per 64) + bf16 rope · DSA: e4m3 (pow2 per 128) + bf16 rope | attention dequantizes rows to bf16 (exact) and runs bf16 tensor cores, fp32 softmax |
@@ -32,7 +32,9 @@ rows keep their bits (patch_check), so speculative rounds stay plain decoding.
 The server calls the engine through the common layer's fixed interface ([iface.md](iface.md): `init(cfg)` → the
 engine's facts; every step names its kind, and the binding's table picks the kernels — prompt chunks, a prompt's last
 rows and injected tokens prefill, decode and verify steps decode). The common layer also runs more than two nodes as a
-ring (`cluster.world` > 2); this engine is built for two (`server/model.py` WORLDS).
+ring (`cluster.world` > 2); this engine is built for two (`server/model.py` WORLDS). `engine/src/model/layer.cc` holds
+the step as two op tables on the common frame (core/program): decode, verify and drafts in one, prefill lanes with the
+sequence-parallel residual in the other.
 
 Heads, output groups and FFN intermediates are split; whatever feeds both halves is replicated
 ([tools/tensor_table.py](../tools/tensor_table.py) is the placement):

@@ -178,11 +178,11 @@ __global__ void __launch_bounds__(kTh, 1)
         float v[8];
         const uint32_t w4[4] = {qr[i].x, qr[i].y, qr[i].z, qr[i].w};
 #pragma unroll
-        for (int jq = 0; jq < 4; jq++) v[2 * jq] = bf16_lo(w4[jq]), v[2 * jq + 1] = bf16_hi(w4[jq]);
+        for (int jq = 0; jq < 4; jq++) v[2 * jq] = gk::bf16_lo(w4[jq]), v[2 * jq + 1] = gk::bf16_hi(w4[jq]);
         float ss = 0.f;
 #pragma unroll
         for (int jq = 0; jq < 8; jq++) ss += v[jq] * v[jq];
-        ss = warp_sum(ss);
+        ss = gk::warp_sum(ss);
         if (lane == 0) S.red[2 * (4 * i + (warp >> 1)) + (warp & 1)] = ss;
         *reinterpret_cast<uint4*>(&S.k[1][4 * i + (warp >> 1)][qd]) = qr[i];  // raw, prepped in place below
       }
@@ -422,7 +422,7 @@ __global__ void __launch_bounds__(kTh, 1)
         for (int i = 0; i < 16; i++) {
           const int h = 16 * hp + i;
           const float dh = S.den2[h];
-          W[h & 7][h >> 3] = pack_bf16x2(__fdiv_rn(x[i][0], dh), __fdiv_rn(x[i][1], dh));
+          W[h & 7][h >> 3] = gk::pack_bf16x2(__fdiv_rn(x[i][0], dh), __fdiv_rn(x[i][1], dh));
         }
       }
       // piece pc: o of heads 8pc … 8pc+7, and zp ranks 4pc … 4pc+3 — the VHA chains of k_vha_partial (per rank and dim
@@ -438,7 +438,7 @@ __global__ void __launch_bounds__(kTh, 1)
 #pragma unroll
         for (int h = 0; h < kLH; h++) {
           const uint32_t wv = W[h & 7][h >> 3];
-          const float x0 = bf16_lo(wv), x1 = bf16_hi(wv);
+          const float x0 = gk::bf16_lo(wv), x1 = gk::bf16_hi(wv);
           const float4 u = *reinterpret_cast<const float4*>(&S.U[h * kVhaRank + 4 * pc]);
           z[0][0] += u.x * x0, z[0][1] += u.x * x1;
           z[1][0] += u.y * x0, z[1][1] += u.y * x1;

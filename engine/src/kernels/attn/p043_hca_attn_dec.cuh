@@ -78,7 +78,7 @@ __device__ __forceinline__ void softmax4(Smem& S, int k0, int ntl, int warp, int
   }
   if (tok) {
     *reinterpret_cast<uint4*>(&S.p[h][k0 + 32 * tt + 8 * q4]) =
-        make_uint4(pack_bf16x2(e[0], e[1]), pack_bf16x2(e[2], e[3]), pack_bf16x2(e[4], e[5]), pack_bf16x2(e[6], e[7]));
+        make_uint4(gk::pack_bf16x2(e[0], e[1]), gk::pack_bf16x2(e[2], e[3]), gk::pack_bf16x2(e[4], e[5]), gk::pack_bf16x2(e[6], e[7]));
     if (q4 == 0) S.fac[h][k0 / kKT + tt] = f;
   }
   if ((lane & 15) == 0) S.m[h] = mlast, S.l[h] = l;
@@ -127,7 +127,7 @@ __global__ void __launch_bounds__(kTh, 1)
           float ss = 0.f;
 #pragma unroll
           for (int j = 0; j < 8; j++) ss += v[it][j] * v[it][j];
-          ss = warp_sum(ss);
+          ss = gk::warp_sum(ss);
           if (lane == 0) S.red[it * 16 + warp] = ss;
         }
       }
@@ -156,7 +156,7 @@ __global__ void __launch_bounds__(kTh, 1)
         if (d < kNope) {
           const uint2* src = reinterpret_cast<const uint2*>(row + d);
           vu[j][0] = src[0], vu[j][1] = src[1];
-          vsc[j] = ue8m0_f32(row[576 + d / 64]);
+          vsc[j] = gk::ue8m0_f32(row[576 + d / 64]);
         } else {
           const uint2* src = reinterpret_cast<const uint2*>(row + kNope + 2 * (d - kNope));
           vu[j][0] = src[0], vu[j][1] = src[1], vu[j][2] = src[2], vu[j][3] = src[3];
@@ -228,10 +228,10 @@ __global__ void __launch_bounds__(kTh, 1)
             x.__x = (vu[j][hh].x >> (8 * i)) & 0xFF, y.__x = (vu[j][hh].y >> (8 * i)) & 0xFF;
             v[8 * hh + i] = float(x) * s, v[8 * hh + 4 + i] = float(y) * s;
           }
-        dst[0] = make_uint4(pack_bf16x2(v[0], v[1]), pack_bf16x2(v[2], v[3]), pack_bf16x2(v[4], v[5]),
-                            pack_bf16x2(v[6], v[7]));
-        dst[1] = make_uint4(pack_bf16x2(v[8], v[9]), pack_bf16x2(v[10], v[11]), pack_bf16x2(v[12], v[13]),
-                            pack_bf16x2(v[14], v[15]));
+        dst[0] = make_uint4(gk::pack_bf16x2(v[0], v[1]), gk::pack_bf16x2(v[2], v[3]), gk::pack_bf16x2(v[4], v[5]),
+                            gk::pack_bf16x2(v[6], v[7]));
+        dst[1] = make_uint4(gk::pack_bf16x2(v[8], v[9]), gk::pack_bf16x2(v[10], v[11]), gk::pack_bf16x2(v[12], v[13]),
+                            gk::pack_bf16x2(v[14], v[15]));
       } else {
         dst[0] = make_uint4(vu[j][0].x, vu[j][0].y, vu[j][1].x, vu[j][1].y);
         dst[1] = make_uint4(vu[j][2].x, vu[j][2].y, vu[j][3].x, vu[j][3].y);
@@ -256,7 +256,7 @@ __global__ void __launch_bounds__(kTh, 1)
           uint32_t a0, a1, a2, a3, b0, b1;
           ldsm4(a0, a1, a2, a3, &S.p[16 * a + (lane & 15)][32 * tt + 16 * ks + (lane >> 4) * 8]);
           ldsm2t(b0, b1, &S.qv.v[32 * tt + 16 * ks + (lane & 15)][8 * b]);
-          mma_bf16(acc, a0, a1, a2, a3, b0, b1);
+          gk::mma_bf16(acc, a0, a1, a2, a3, b0, b1);
         }
       }
     }
@@ -302,7 +302,7 @@ __global__ void __launch_bounds__(kTh, 1)
       const int h = 16 * a + g + 8 * hh;
       const float f = S.flast[h];
       const float xx = x[2 * hh] + f * acc[2 * hh], yy = x[2 * hh + 1] + f * acc[2 * hh + 1];
-      *reinterpret_cast<uint32_t*>(&ob[h * kQS + d]) = pack_bf16x2(__fdiv_rn(xx, S.den[h]), __fdiv_rn(yy, S.den[h]));
+      *reinterpret_cast<uint32_t*>(&ob[h * kQS + d]) = gk::pack_bf16x2(__fdiv_rn(xx, S.den[h]), __fdiv_rn(yy, S.den[h]));
     }
   }
   __syncthreads();

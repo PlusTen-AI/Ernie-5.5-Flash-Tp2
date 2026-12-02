@@ -56,11 +56,11 @@ __device__ __forceinline__ void ld_bf16x8(const bf16* p, float v[8]) {
   const uint4 u = *reinterpret_cast<const uint4*>(p);
   const uint32_t w[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
-  for (int i = 0; i < 4; i++) v[2 * i] = bf16_lo(w[i]), v[2 * i + 1] = bf16_hi(w[i]);
+  for (int i = 0; i < 4; i++) v[2 * i] = gk::bf16_lo(w[i]), v[2 * i + 1] = gk::bf16_hi(w[i]);
 }
 __device__ __forceinline__ void st_bf16x8(bf16* p, const float v[8]) {
   *reinterpret_cast<uint4*>(p) =
-      make_uint4(pack_bf16x2(v[0], v[1]), pack_bf16x2(v[2], v[3]), pack_bf16x2(v[4], v[5]), pack_bf16x2(v[6], v[7]));
+      make_uint4(gk::pack_bf16x2(v[0], v[1]), gk::pack_bf16x2(v[2], v[3]), gk::pack_bf16x2(v[4], v[5]), gk::pack_bf16x2(v[6], v[7]));
 }
 // attn_common.cuh rope_pairs8 with the angles' cos / sin from a table (pairs i0 … i0+3): the same products
 __device__ __forceinline__ void rope8t(float v[8], int i0, const float* cs, const float* sn) {
@@ -86,7 +86,7 @@ __device__ __forceinline__ void ldsm2t(uint32_t& r0, uint32_t& r1, const void* p
 __device__ __forceinline__ uint32_t e4m3x2_bf16x2(uint32_t two, float s) {
   __nv_fp8_e4m3 a, b;
   a.__x = two & 0xFF, b.__x = (two >> 8) & 0xFF;
-  return pack_bf16x2(float(a) * s, float(b) * s);
+  return gk::pack_bf16x2(float(a) * s, float(b) * s);
 }
 
 // the lane's bytes of one K row for the Q·Kᵀ B fragments (lane (g, t4) of an n-tile: key g, k-step dims 2t4, 2t4+1,
@@ -120,7 +120,7 @@ struct KRaw {
   __device__ __forceinline__ void frag(int kk, uint32_t& b0, uint32_t& b1) const {
     if (kk < kNope / 16) {
       const int part = kk >> 2;
-      const float s = ue8m0_f32(((part < 4 ? sc.x : sc.y) >> (8 * (part & 3))) & 0xFF);
+      const float s = gk::ue8m0_f32(((part < 4 ? sc.x : sc.y) >> (8 * (part & 3))) & 0xFF);
       b0 = e4m3x2_bf16x2(nope[kk] & 0xFFFF, s);
       b1 = e4m3x2_bf16x2(nope[kk] >> 16, s);
     } else {
@@ -149,7 +149,7 @@ __device__ __forceinline__ void qk_chain(const bf16 (*qs)[kQS], int m0, const KR
     }
 #pragma unroll
     for (int m = 0; m < NM; m++)
-      mma_bf16(sacc[m], aa[cu][m][0], aa[cu][m][1], aa[cu][m][2], aa[cu][m][3], bb[cu][0], bb[cu][1]);
+      gk::mma_bf16(sacc[m], aa[cu][m][0], aa[cu][m][1], aa[cu][m][2], aa[cu][m][3], bb[cu][0], bb[cu][1]);
   }
 }
 
@@ -178,7 +178,7 @@ struct VFill {
         if (d < kNope) {
           const uint2* src = reinterpret_cast<const uint2*>(row + d);
           u[j][0] = src[0], u[j][1] = src[1];
-          sc[j] = ue8m0_f32(row[576 + d / 64]);
+          sc[j] = gk::ue8m0_f32(row[576 + d / 64]);
         } else {
           const uint2* src = reinterpret_cast<const uint2*>(row + kNope + 2 * (d - kNope));
           u[j][0] = src[0], u[j][1] = src[1], u[j][2] = src[2], u[j][3] = src[3];
@@ -204,10 +204,10 @@ struct VFill {
             a.__x = (u[j][h].x >> (8 * i)) & 0xFF, b.__x = (u[j][h].y >> (8 * i)) & 0xFF;
             v[8 * h + i] = float(a) * s, v[8 * h + 4 + i] = float(b) * s;
           }
-        dst[0] = make_uint4(pack_bf16x2(v[0], v[1]), pack_bf16x2(v[2], v[3]), pack_bf16x2(v[4], v[5]),
-                            pack_bf16x2(v[6], v[7]));
-        dst[1] = make_uint4(pack_bf16x2(v[8], v[9]), pack_bf16x2(v[10], v[11]), pack_bf16x2(v[12], v[13]),
-                            pack_bf16x2(v[14], v[15]));
+        dst[0] = make_uint4(gk::pack_bf16x2(v[0], v[1]), gk::pack_bf16x2(v[2], v[3]), gk::pack_bf16x2(v[4], v[5]),
+                            gk::pack_bf16x2(v[6], v[7]));
+        dst[1] = make_uint4(gk::pack_bf16x2(v[8], v[9]), gk::pack_bf16x2(v[10], v[11]), gk::pack_bf16x2(v[12], v[13]),
+                            gk::pack_bf16x2(v[14], v[15]));
       } else {
         dst[0] = make_uint4(u[j][0].x, u[j][0].y, u[j][1].x, u[j][1].y);
         dst[1] = make_uint4(u[j][2].x, u[j][2].y, u[j][3].x, u[j][3].y);
@@ -257,7 +257,7 @@ __global__ void __launch_bounds__(kTh, 1)
           float ss = 0.f;
 #pragma unroll
           for (int j = 0; j < 8; j++) ss += v[it][j] * v[it][j];
-          ss = warp_sum(ss);
+          ss = gk::warp_sum(ss);
           if (lane == 0) S.red[it * 16 + warp] = ss;
         }
         __syncthreads();
@@ -340,8 +340,8 @@ __global__ void __launch_bounds__(kTh, 1)
           for (int i = 0; i < 8; i++) e[i] = expf(sv[i] - mx);
           if (tok)
             *reinterpret_cast<uint4*>(&S.p[h][32 * tt + 8 * q4]) =
-                make_uint4(pack_bf16x2(e[0], e[1]), pack_bf16x2(e[2], e[3]), pack_bf16x2(e[4], e[5]),
-                           pack_bf16x2(e[6], e[7]));
+                make_uint4(gk::pack_bf16x2(e[0], e[1]), gk::pack_bf16x2(e[2], e[3]), gk::pack_bf16x2(e[4], e[5]),
+                           gk::pack_bf16x2(e[6], e[7]));
           // the tile's sum, 0 + e_0 + … + e_31 in key order: each lane adds its 8, then hands on
           float sum = 0.f;
 #pragma unroll
@@ -393,7 +393,7 @@ __global__ void __launch_bounds__(kTh, 1)
               const int id = warp * C::ACC + i, a = id & 1, b = id >> 1;
               uint32_t b0, b1;
               ldsm2t(b0, b1, &S.v[vr + 16 * ks + (lane & 15)][8 * b]);
-              mma_bf16(acc[i], pa[a][0], pa[a][1], pa[a][2], pa[a][3], b0, b1);
+              gk::mma_bf16(acc[i], pa[a][0], pa[a][1], pa[a][2], pa[a][3], b0, b1);
             }
           }
         }
@@ -464,7 +464,7 @@ __global__ void __launch_bounds__(kTh, 1)
           const int h = 16 * a + g + 8 * hh;
           const float f = S.flast[h];
           const float xx = x[i][2 * hh] + f * acc[i][2 * hh], yy = x[i][2 * hh + 1] + f * acc[i][2 * hh + 1];
-          *reinterpret_cast<uint32_t*>(&ob[h * kQS + d]) = pack_bf16x2(__fdiv_rn(xx, S.den[h]), __fdiv_rn(yy, S.den[h]));
+          *reinterpret_cast<uint32_t*>(&ob[h * kQS + d]) = gk::pack_bf16x2(__fdiv_rn(xx, S.den[h]), __fdiv_rn(yy, S.den[h]));
         }
       }
     }

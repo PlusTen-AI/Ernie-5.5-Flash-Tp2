@@ -403,13 +403,13 @@ __global__ void __launch_bounds__(256, 1)
 #pragma unroll
     for (int st = 0; st < kStages - 1; st++) {
       if (st < nst) issue(st);
-      cp_async_commit();
+      gk::cp_commit();
     }
     for (int st = 0; st < nst; st++) {
-      cp_async_wait<kStages - 2>();
+      gk::cp_wait<kStages - 2>();
       __syncthreads();
       if (st + kStages - 1 < nst) issue(st + kStages - 1);
-      cp_async_commit();
+      gk::cp_commit();
       const uint8_t* ring = S.ring[st % kStages] + sub * 64 * kIR;
       const int kb0 = kc0 + st * SK + sub * 64;  // this warp's 64 keys
       if (mine && kb0 < ncand) {
@@ -445,17 +445,17 @@ __global__ void __launch_bounds__(256, 1)
             for (int kk = 0; kk < 4; kk++) {
 #pragma unroll
               for (int q = 0; q < 2; q++) {
-                const uint32_t b0 = e2m1x4_expand(*reinterpret_cast<const uint16_t*>(kr8[q] + 16 * kk + 2 * t));
-                const uint32_t b1 = e2m1x4_expand(*reinterpret_cast<const uint16_t*>(kr8[q] + 16 * kk + 8 + 2 * t));
+                const uint32_t b0 = gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(kr8[q] + 16 * kk + 2 * t));
+                const uint32_t b1 = gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(kr8[q] + 16 * kk + 8 + 2 * t));
                 const uint32_t sfb = (sb[q] >> (8 * kk)) & 0xFF;
 #pragma unroll
                 for (int m = 0; m < 4; m++) {
                   const int h0 = 16 * m + g;
-                  mma_e2m1_e2m1(acc[q][m],
-                                e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + h0 * 64 + 16 * kk + 2 * t)),
-                                e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + (h0 + 8) * 64 + 16 * kk + 2 * t)),
-                                e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + h0 * 64 + 16 * kk + 8 + 2 * t)),
-                                e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + (h0 + 8) * 64 + 16 * kk + 8 + 2 * t)),
+                  gk::mma_e2m1_e2m1(acc[q][m],
+                                gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + h0 * 64 + 16 * kk + 2 * t)),
+                                gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + (h0 + 8) * 64 + 16 * kk + 2 * t)),
+                                gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + h0 * 64 + 16 * kk + 8 + 2 * t)),
+                                gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + (h0 + 8) * 64 + 16 * kk + 8 + 2 * t)),
                                 b0, b1, qs[((size_t)r * 64 + h0 + 8 * (lane & 1)) * 4 + kk], sfb);
                 }
               }
@@ -502,7 +502,7 @@ __global__ void __launch_bounds__(256, 1)
         }
       }
     }
-    cp_async_wait<0>();
+    gk::cp_wait<0>();
     __syncthreads();
   }
   // ---- counts → the rows' global histograms; the group's last CTA selects

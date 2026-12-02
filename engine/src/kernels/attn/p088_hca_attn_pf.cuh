@@ -74,7 +74,7 @@ __device__ __forceinline__ uint32_t dq2(uint32_t two, float s) {
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(static_cast<unsigned short>(two & 0xFFFF)));
   const float lo = __half2float(__ushort_as_half(static_cast<unsigned short>(h2 & 0xFFFF)));
   const float hi = __half2float(__ushort_as_half(static_cast<unsigned short>(h2 >> 16)));
-  return pack_bf16x2(lo * s, hi * s);
+  return gk::pack_bf16x2(lo * s, hi * s);
 }
 
 // one K tile's gather by NT threads: thread (key vk = i / NPC, piece vp = i % NPC) moves W = 72 / NPC words (8 B) of the
@@ -100,7 +100,7 @@ struct Gather {
         uint4 v = make_uint4(0, 0, 0, 0);
         if (ok) {
           const int grp = u >> 3;
-          const float s = ue8m0_f32(((grp < 4 ? rsc.x : rsc.y) >> (8 * (grp & 3))) & 0xFF);
+          const float s = gk::ue8m0_f32(((grp < 4 ? rsc.x : rsc.y) >> (8 * (grp & 3))) & 0xFF);
           v = make_uint4(dq2(rw[i].x, s), dq2(rw[i].x >> 16, s), dq2(rw[i].y, s), dq2(rw[i].y >> 16, s));
         }
         *reinterpret_cast<uint4*>(dst + 8 * u) = v;
@@ -179,11 +179,11 @@ __global__ void __launch_bounds__(kTh, 1)
         float v[8];
         const uint32_t w4[4] = {qr[it].x, qr[it].y, qr[it].z, qr[it].w};
 #pragma unroll
-        for (int i = 0; i < 4; i++) v[2 * i] = bf16_lo(w4[i]), v[2 * i + 1] = bf16_hi(w4[i]);
+        for (int i = 0; i < 4; i++) v[2 * i] = gk::bf16_lo(w4[i]), v[2 * i + 1] = gk::bf16_hi(w4[i]);
         float ss = 0.f;
 #pragma unroll
         for (int j = 0; j < 8; j++) ss += v[j] * v[j];
-        ss = warp_sum(ss);
+        ss = gk::warp_sum(ss);
         if (lane == 0) S.red[2 * (2 * it + (st >> 6)) + (warp & 1)] = ss;
         *reinterpret_cast<uint4*>(&S.k[1][2 * it + (st >> 6)][8 * (st & 63)]) = qr[it];  // raw, prepped in place below
       }
@@ -305,7 +305,7 @@ __global__ void __launch_bounds__(kTh, 1)
 #pragma unroll
       for (int h = 0; h < kLH; h++) {
         const uint32_t wv = W[h & 7][h >> 3];
-        const float x0 = bf16_lo(wv), x1 = bf16_hi(wv);
+        const float x0 = gk::bf16_lo(wv), x1 = gk::bf16_hi(wv);
         const float4 u = *reinterpret_cast<const float4*>(&S.U[h * kVhaRank + 4 * pc]);
         z[0][0] += u.x * x0, z[0][1] += u.x * x1;
         z[1][0] += u.y * x0, z[1][1] += u.y * x1;
@@ -398,8 +398,8 @@ __global__ void __launch_bounds__(kTh, 1)
 #pragma unroll
           for (int n = 0; n < 4; n++) {
             const float* ac = acc[a][n0 + n];
-            W[n0 + n][2 * a] = pack_bf16x2(__fdiv_rn(x[n][0] + fa * ac[0], da), __fdiv_rn(x[n][1] + fa * ac[1], da));
-            W[n0 + n][2 * a + 1] = pack_bf16x2(__fdiv_rn(x[n][2] + fb * ac[2], db), __fdiv_rn(x[n][3] + fb * ac[3], db));
+            W[n0 + n][2 * a] = gk::pack_bf16x2(__fdiv_rn(x[n][0] + fa * ac[0], da), __fdiv_rn(x[n][1] + fa * ac[1], da));
+            W[n0 + n][2 * a + 1] = gk::pack_bf16x2(__fdiv_rn(x[n][2] + fb * ac[2], db), __fdiv_rn(x[n][3] + fb * ac[3], db));
           }
         }
       // ---- 8 × 8 transpose over the lanes of equal t (g ↔ n): then W[n][i] = head n + 8i, dims d0, d0 + 1

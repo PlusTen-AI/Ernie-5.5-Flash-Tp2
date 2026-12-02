@@ -2,6 +2,17 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.0 — 2026-12-02
+- the step on the common frame (core/program, stage, spec, cache, lanes): `engine/src/model/layer.cc` holds two op tables — decode, verify, drafts and one-call prompt chunks; prefill lanes with the sequence-parallel residual (P261) — and the frame runs the lanes and their collectives, the DSpark rounds and the prefix checkpoints; ERNIE's own lane loops, SP gathers and reduce-scatters, round loop and checkpoint code are gone (the op bodies are 1.1.0's calls). No common file is replaced by an ERNIE copy any more (`plus.toml` overrides 3 → 0, build_skip empty)
+- the common weights loader (ERNIE's copy gone): each rank's bytes of every tensor are 1.1.0's
+- FP8-block GEMMs from the common GEMM library: its e8b runs ERNIE's schedules (P1000–P1013), fused prologues / epilogues and the wo_a groups, the model keeps only its hooks (tree RMSNorm, SiTU, kv norm) — every shape and fused call bitwise 1.1.0's kernel (222 of 222), the same instruction sequences
+- P900 `tune` (new, on): kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`, written by `tools/tune.py`: only candidates bitwise equal to the rule's choice, a row only where one measured > 3 % faster twice; other shapes and P900 off keep the rule) — 9 rows here, e.g. hca.q_down+kv at 129–256 rows 55.2 → 38.9 µs, dense.gate_up 308.9 → 289.8 µs
+- patches: P672 `side_chain` and P673 `whole_lanes` are the frame's switches (P673: a whole op's all-reduce lane by lane, P261's reduce-scatter), P773 `lin_pdl_async` (new, off: another decode-linear PDL order of the common layer); 105 patches, 101 on. The development variables `E55_SPS`, `E55_SP_LATE`, `E55_A2A_AHEAD` are gone (the op table holds 1.1.0's defaults)
+- fix (common communication): an all-gather over NCCL or the ring (P076 `rdma_gather` off, or more than two nodes) grew its scratch by free + malloc while a captured CUDA graph still held the old buffer, so replaying that graph wrote freed memory; a grown scratch is now a new buffer and the old one stays until close. The default path (P076 on, two nodes) uses no scratch: unchanged
+- the same output: patch_check's golden stages are bitwise 1.1.0's (16 of 16); the same speed (decode @9.4K 31.9 → 32.0 ms, verify 1 × 8 / 4 × 8 @9.5K 58.6 / 125.0 → 58.8 / 125.4 ms, prefill 8192 rows 2195 → 2202 ms); a server session passed (smoke, tools, thinking, DSpark drafts, prefix reuse)
+- tools: step_prof is the common one; its group profile runs 1.1.0's ERNIE profiles (`--ctx 64,9400 --verify 8 --vseqs 1,4 --chunk 4096`; `--pf-rows` was `--rows`, `--ab-verify` was `--ab`); patch_screen also measures verify steps at 128K (W4), 8192-row chunks at 128K (W5) and drafting rounds of 1 / 4 sequences (W6); `tools/tp2.sh` removes a stopped build's or run's containers on both nodes
+- image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.0 — 2026-12-02
 - kernels moved into the common layer's library (`engine/src/kernels/`: gemm, moe_common, latent, mhc): one skeleton per family with this engine's policies (accumulation order, rounding, split rules) as constants — the same kernels and the same bits; each family was compared bit for bit with the old kernel on random inputs and timed (no slowdown)
 - the same output: patch_check's golden stages are bitwise 1.0.0's (16 of 16)

@@ -6,7 +6,7 @@
 // weights read from DRAM once) and HY4 P1309's mid idea (adjacent CTAs on one weight block), generalized by the policy.
 //
 // Arithmetic (gemm.h, dec kind): warp = one 16-row weight tile, CTA = 4 tiles = a 64-row block × K split z × MT tokens.
-// The split's 128-k groups in ascending k, each 4 k32 blocks in ascending k: mxfp8_a8 / e8b chain them straight into acc
+// The split's 128-k groups in ascending k, each 4 k32 blocks in ascending k: mxfp8_a8 chains them straight into acc
 // (from 0), fp8b into a stage accumulator from 0 a group, then P::promote into acc; the S splits of a block are a thread-block cluster (with the other weights' units of the launch: smax ranks)
 // and their partial tiles are summed in shared memory v = p0, v += p1 … (rank order = split order); the epilogue on v.
 // Nothing depends on MT, H, the launch's other weights or rows: a row's bits are fixed by (format, n, k).
@@ -94,7 +94,7 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
   const int klen = a.k / S, kbeg = zl * klen, nkb = klen >> 5, ng = klen >> 7;
   const int KB = a.k >> 5, KG = a.k >> 7;
   uint8_t* ring = sm;
-  uint8_t* wsm = sm + a.ringb;  // weight scales: mxfp8_a8 [4][nkb][16 B], fp8b / e8b [4][ng] 4-byte words
+  uint8_t* wsm = sm + a.ringb;  // weight scales: mxfp8_a8 [4][nkb][16 B], fp8b [4][ng] 4-byte words
   const int wst = P::WSB ? nkb * P::WSB : ng * 4;
 
   // 1. the weight stream and the weight scales, before the wait
@@ -139,7 +139,7 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
   if constexpr (WHOLE) {
     static_assert(P::kActQ, "WHOLE: a quantized activation");
     // (row, 128-k group) pairs a half-warp each, 8 elements a lane, 4 pairs in flight a half-warp — P::Act's rule
-    // (gemm_act.cuh) a G-group (G / 8 lanes: fp8b / e8b 16, mxfp8_a8 4)
+    // (gemm_act.cuh) a G-group (G / 8 lanes: fp8b 16, mxfp8_a8 4)
     using A = typename P::Act;
     const int hw = tid >> 4, hl = tid & 15, npair = Mv * ng;
     const unsigned hmask = (lane < 16) ? 0x0000ffffu : 0xffff0000u;

@@ -51,8 +51,11 @@ namespace PLUS_NS {
 
 class Comm {
  public:
-  explicit Comm(const Topo& t);
-  Comm(int rank, const std::string& head_ip, int port);  // world 2 (Topo{2, rank, head_ip, port})
+  // staging: P079 ar_staging's size — bf16 elements of one transport call with the patch on (its pinned staging; larger
+  // calls are split in calls of this size), e.g. the model's largest all-reduce; 0: 32 MiB. Off: 8 MiB.
+  // XX_RDMA_STAGING_MB overrides either
+  explicit Comm(const Topo& t, size_t staging = 0);
+  Comm(int rank, const std::string& head_ip, int port, size_t staging = 0);  // world 2 (Topo{2, rank, head_ip, port})
   ~Comm();
   int rank() const { return rank_; }
   int world() const { return world_; }
@@ -104,6 +107,8 @@ class Comm {
   int next_ = 0, n_open_ = 0;
   void* scratch_ = nullptr;  // NCCL all_gather_rows: [world][M·W] packed rows (world > 2: ring_gather's)
   size_t scratch_bytes_ = 0;
+  std::vector<void*> scratch_old_;  // outgrown scratch buffers, freed at close: a captured graph keeps its address
+  void* scratch(size_t need);       // scratch_ of at least need bytes (grown, never freed while open)
   // XX_COMM_TRACE (above): records {kind (A all-reduce, F fp32 all-reduce, R reduce-scatter, G gather, Z put; J join;
   // M mark),
   // label, bytes / ticket / mark number, events}

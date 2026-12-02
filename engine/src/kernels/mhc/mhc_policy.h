@@ -1,6 +1,9 @@
 // mhc_policy.h — the mHC library's policy contract (host-safe: no device code). A model's kernels/mhc/mhc.h includes
 // it and defines `PLUS_NS::MhcPolicy`; its kernels/mhc/mhc.cu includes the kernels (mhc_lib.cuh) and dispatches.
 //
+// The hyper-connection library (kernels/mhc) has three skeletons, each with its policy: mHC (mhc_lib.cuh, this file),
+// iHC (ihc_lib.h / ihc_lib.cuh: identity HC, pre + post mixers, no comb) and gated HC (hc_lib.h / hc_lib.cuh: a rank-r
+// LoRA gate with injection logits).
 // One skeleton (mhc_lib.cuh) serves every mixer of the DeepSeek-V4 / vLLM mHC form (ERNIE 5.5, GLM-5.3): the same
 // layouts, chains and fold orders; what differs between the models' official code is a policy below. The shape is the
 // library's: 4 streams × hidden 4096, 24 mixer rows (pre 4, post 4, comb 16) — static_asserts in mhc_lib.cuh; another

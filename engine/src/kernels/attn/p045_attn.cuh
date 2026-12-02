@@ -50,7 +50,7 @@ struct Smem {
 __device__ __forceinline__ uint32_t e4m3x2_bf16x2(uint32_t v16, float sc) {
   const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(v16), __NV_E4M3);
   const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
-  return pack_bf16x2(f.x * sc, f.y * sc);
+  return gk::pack_bf16x2(f.x * sc, f.y * sc);
 }
 
 // a thread's share of one 32-key tile: latent bytes 16·lane … (16 dims) of keys warp + 8j, j < 4, with their scales;
@@ -132,7 +132,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   auto score_step = [&](float* acc, int buf, int kk) {
     uint32_t a0, a1, a2, a3;
     ldsm_x4(a0, a1, a2, a3, &S.k[buf][16 * kh + (lane & 15)][16 * kk + (lane >> 4) * 8]);
-    mma_bf16(acc, a0, a1, a2, a3, qb[kk][0], qb[kk][1]);
+    gk::mma_bf16(acc, a0, a1, a2, a3, qb[kk][0], qb[kk][1]);
   };
 
   // ---- prologue: q staged through k[1] into the score warps' registers; tile 0 → k[0]; tile 1 → k[1]
@@ -240,7 +240,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         for (int b = 0; b < 8; b++) {
           uint32_t b0, b1;
           ldsm_x2_t(b0, b1, &S.k[cur][16 * ks + (lane & 15)][64 * warp + 8 * b]);
-          mma_bf16(o[a][b], a0, a1, a2, a3, b0, b1);
+          gk::mma_bf16(o[a][b], a0, a1, a2, a3, b0, b1);
           const int kk = (ks * NQ + a) * 8 + b;  // 0 … 8·2·NQ − 1: one score step per P·V MMA
           if (nxt && kk < kQK / 16) score_step(nacc, cur ^ 1, kk);
         }
@@ -313,7 +313,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     const float den = S.den[h];
     bf16* dst = P.o ? P.o + (size_t)r * P.ldo + (size_t)hb * kKvLora + 4 * i : olat + ((size_t)r * kLH + hb) * kKvLora + 4 * i;
     *reinterpret_cast<uint2*>(dst) =
-        make_uint2(pack_bf16x2(__fdiv_rn(a0, den), __fdiv_rn(a1, den)), pack_bf16x2(__fdiv_rn(a2, den), __fdiv_rn(a3, den)));
+        make_uint2(gk::pack_bf16x2(__fdiv_rn(a0, den), __fdiv_rn(a1, den)), gk::pack_bf16x2(__fdiv_rn(a2, den), __fdiv_rn(a3, den)));
   }
   __syncthreads();
   for (int cc = 0; cc < nchr; cc++) {

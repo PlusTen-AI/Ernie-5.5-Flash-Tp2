@@ -5,7 +5,7 @@
 
 #include "core/log.h"
 #include "kernels/attn/attn_common.cuh"
-#include "kernels/gemm/mma.cuh"
+#include "kernels/gemm/gemm_act.cuh"
 #include "kernels/latent/flat.cuh"  // the base attention (dsa_attn)
 #include "core/step_kind.h"
 #include "model/patches.h"
@@ -139,7 +139,7 @@ __global__ void __launch_bounds__(128) k_bmm(const bf16* __restrict__ x, long xm
         uint32_t a0, a1, a2, a3;
         ldsm_x4(a0, a1, a2, a3, &sa[16 * a + (lane & 15)][16 * kk + (lane >> 4) * 8]);
 #pragma unroll
-        for (int nb = 0; nb < 2; nb++) mma_bf16(acc[a][nb], a0, a1, a2, a3, b[nb][0], b[nb][1]);
+        for (int nb = 0; nb < 2; nb++) gk::mma_bf16(acc[a][nb], a0, a1, a2, a3, b[nb][0], b[nb][1]);
       }
     }
   }
@@ -150,8 +150,8 @@ __global__ void __launch_bounds__(128) k_bmm(const bf16* __restrict__ x, long xm
     for (int nb = 0; nb < 2; nb++) {
       const int n = n0 + 16 * warp + 8 * nb + 2 * t;
       const int ma = m0 + 16 * a + g, mb = ma + 8;
-      if (ma < M) *reinterpret_cast<uint32_t*>(y + ma * ym + h * yh + n) = pack_bf16x2(acc[a][nb][0], acc[a][nb][1]);
-      if (mb < M) *reinterpret_cast<uint32_t*>(y + mb * ym + h * yh + n) = pack_bf16x2(acc[a][nb][2], acc[a][nb][3]);
+      if (ma < M) *reinterpret_cast<uint32_t*>(y + ma * ym + h * yh + n) = gk::pack_bf16x2(acc[a][nb][0], acc[a][nb][1]);
+      if (mb < M) *reinterpret_cast<uint32_t*>(y + mb * ym + h * yh + n) = gk::pack_bf16x2(acc[a][nb][2], acc[a][nb][3]);
     }
 }
 
@@ -188,7 +188,7 @@ __device__ __forceinline__ float hadamard128(float x, float* sh) {
 // MXFP4 of a 128-vector held one element per thread: codes packed two per byte, 4 scales
 __device__ __forceinline__ void mxfp4_store(float x, uint8_t* codes, uint8_t* scales) {
   const int i = threadIdx.x & 127, lane = threadIdx.x & 31;
-  const float amax = warp_max(fabsf(x));
+  const float amax = gk::warp_max(fabsf(x));
   const uint32_t sb = mxfp4_scale_byte(amax);
   const float inv = __uint_as_float((254u - sb) << 23);  // 1 / 2^(sb−127)
   const uint32_t code = e2m1_code(x * inv);
@@ -208,12 +208,12 @@ __global__ void __launch_bounds__(128) k_idx_prep(const bf16* __restrict__ kw, c
   float x;
   if (j == 0) {
     x = __bfloat162float(kw[(size_t)r * 192 + i]);
-    float s = warp_sum(x);
+    float s = gk::warp_sum(x);
     if ((i & 31) == 0) red[i >> 5] = s;
     __syncthreads();
     const float mean = __fdiv_rn(((red[0] + red[1]) + red[2]) + red[3], 128.f);
     const float d = x - mean;
-    s = warp_sum(d * d);
+    s = gk::warp_sum(d * d);
     __syncthreads();
     if ((i & 31) == 0) red[4 + (i >> 5)] = s;
     __syncthreads();
@@ -262,10 +262,10 @@ __global__ void __launch_bounds__(128) k_idx_logits(const uint8_t* __restrict__ 
   for (int i = tid; i < 64 * 32; i += 128) {  // 64 rows × 32 words of 4 codes
     const int h = i >> 5, wd = i & 31;
     const uint16_t qv = *reinterpret_cast<const uint16_t*>(qf4 + ((size_t)r * 64 + h) * 64 + 2 * wd);
-    *reinterpret_cast<uint32_t*>(&sq[h][4 * wd]) = e2m1x4_expand(qv);
+    *reinterpret_cast<uint32_t*>(&sq[h][4 * wd]) = gk::e2m1x4_expand(qv);
     const int tk = t0 + h;
     uint32_t kv = 0;
-    if (tk < ncand) kv = e2m1x4_expand(*reinterpret_cast<const uint16_t*>(c.idx + ((size_t)mt.slot * c.ctx + tk) * kIR + 2 * wd));
+    if (tk < ncand) kv = gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(c.idx + ((size_t)mt.slot * c.ctx + tk) * kIR + 2 * wd));
     *reinterpret_cast<uint32_t*>(&sk[h][4 * wd]) = kv;
   }
   for (int i = tid; i < 64 * 4; i += 128) {
@@ -289,7 +289,7 @@ __global__ void __launch_bounds__(128) k_idx_logits(const uint8_t* __restrict__ 
     for (int nt = 0; nt < 8; nt++) {
       const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sk[8 * nt + g][32 * kk + 4 * t]);
       const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sk[8 * nt + g][32 * kk + 16 + 4 * t]);
-      mma_e2m1_e2m1(acc[nt], a0, a1, a2, a3, b0, b1, sfa, sks[8 * nt + g][kk]);
+      gk::mma_e2m1_e2m1(acc[nt], a0, a1, a2, a3, b0, b1, sfa, sks[8 * nt + g][kk]);
     }
   }
   const float w0 = wts[(size_t)r * 64 + h0 + g], w1 = wts[(size_t)r * 64 + h0 + g + 8];
@@ -411,7 +411,7 @@ __global__ void __launch_bounds__(128) k_dsa_cand(const uint8_t* __restrict__ qf
   for (int i = tid; i < 64 * 32; i += 128) {  // the query: 64 heads × 32 words of 4 codes
     const int h = i >> 5, wd = i & 31;
     *reinterpret_cast<uint32_t*>(&sq[h][4 * wd]) =
-        e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qf4 + ((size_t)r * 64 + h) * 64 + 2 * wd));
+        gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qf4 + ((size_t)r * 64 + h) * 64 + 2 * wd));
   }
   for (int i = tid; i < 64 * 4; i += 128) sqs[i >> 2][i & 3] = qs[((size_t)r * 64 + (i >> 2)) * 4 + (i & 3)];
   const uint8_t* kb = c.idx + (size_t)mt.slot * c.ctx * kIR;
@@ -425,7 +425,7 @@ __global__ void __launch_bounds__(128) k_dsa_cand(const uint8_t* __restrict__ qf
     for (int i = tid; i < 64 * 32; i += 128) {  // 64 keys × 32 words
       const int h = i >> 5, wd = i & 31;
       uint32_t kv = 0;
-      if (key[h] >= 0) kv = e2m1x4_expand(*reinterpret_cast<const uint16_t*>(kb + (size_t)key[h] * kIR + 2 * wd));
+      if (key[h] >= 0) kv = gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(kb + (size_t)key[h] * kIR + 2 * wd));
       *reinterpret_cast<uint32_t*>(&sk[h][4 * wd]) = kv;
     }
     for (int i = tid; i < 64 * 4; i += 128) {
@@ -447,7 +447,7 @@ __global__ void __launch_bounds__(128) k_dsa_cand(const uint8_t* __restrict__ qf
       for (int nt = 0; nt < 8; nt++) {
         const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sk[8 * nt + g][32 * kk + 4 * t]);
         const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sk[8 * nt + g][32 * kk + 16 + 4 * t]);
-        mma_e2m1_e2m1(acc[nt], a0, a1, a2, a3, b0, b1, sfa, sks[8 * nt + g][kk]);
+        gk::mma_e2m1_e2m1(acc[nt], a0, a1, a2, a3, b0, b1, sfa, sks[8 * nt + g][kk]);
       }
     }
 #pragma unroll
@@ -617,7 +617,7 @@ __global__ void __launch_bounds__(256) k_merge_lat(const float* __restrict__ p0,
       y[0] += f1 * v.x, y[1] += f1 * v.y, y[2] += f1 * v.z, y[3] += f1 * v.w;
     }
     *reinterpret_cast<uint2*>(o + ((size_t)r * kLH + h) * kKvLora + d) =
-        make_uint2(pack_bf16x2(__fdiv_rn(y[0], den), __fdiv_rn(y[1], den)), pack_bf16x2(__fdiv_rn(y[2], den), __fdiv_rn(y[3], den)));
+        make_uint2(gk::pack_bf16x2(__fdiv_rn(y[0], den), __fdiv_rn(y[1], den)), gk::pack_bf16x2(__fdiv_rn(y[2], den), __fdiv_rn(y[3], den)));
   }
 }
 
@@ -641,16 +641,16 @@ __global__ void __launch_bounds__(64) k_merge_v(const bf16* v0, long ldv0, const
   float y[4] = {0.f, 0.f, 0.f, 0.f};
   if (u0) {
     const uint2 w = *reinterpret_cast<const uint2*>(v0 + (size_t)r * ldv0 + h * kMlaV + d);
-    const float x[4] = {bf16_lo(w.x), bf16_hi(w.x), bf16_lo(w.y), bf16_hi(w.y)};
+    const float x[4] = {gk::bf16_lo(w.x), gk::bf16_hi(w.x), gk::bf16_lo(w.y), gk::bf16_hi(w.y)};
     for (int k = 0; k < 4; k++) y[k] += w0 * x[k];
   }
   if (u1) {
     const uint2 w = *reinterpret_cast<const uint2*>(v1 + (size_t)r * ldv1 + h * kMlaV + d);
-    const float x[4] = {bf16_lo(w.x), bf16_hi(w.x), bf16_lo(w.y), bf16_hi(w.y)};
+    const float x[4] = {gk::bf16_lo(w.x), gk::bf16_hi(w.x), gk::bf16_lo(w.y), gk::bf16_hi(w.y)};
     for (int k = 0; k < 4; k++) y[k] += w1 * x[k];
   }
   *reinterpret_cast<uint2*>(o + (size_t)r * ldo + h * kMlaV + d) =
-      make_uint2(pack_bf16x2(__fdiv_rn(y[0], den), __fdiv_rn(y[1], den)), pack_bf16x2(__fdiv_rn(y[2], den), __fdiv_rn(y[3], den)));
+      make_uint2(gk::pack_bf16x2(__fdiv_rn(y[0], den), __fdiv_rn(y[1], den)), gk::pack_bf16x2(__fdiv_rn(y[2], den), __fdiv_rn(y[3], den)));
 }
 
 // ---- sparse MLA attention: the latent library's flat skeleton (kernels/latent/flat.cuh) with the DSA keys --------

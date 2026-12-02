@@ -132,14 +132,14 @@ __global__ void __launch_bounds__(128) k_up35(const uint2* __restrict__ W, const
   __syncthreads();
   for (int i = tid; i < np * (kLatent / 16); i += 128) {
     const int j = i / (kLatent / 16), ch = i % (kLatent / 16), row = s_pair[j] / kTopK;
-    cp_async16(sx + j * RB + ch * 16, xq + (size_t)row * kLatent + ch * 16, true);
+    gk::cp16(sx + j * RB + ch * 16, xq + (size_t)row * kLatent + ch * 16, true);
   }
   for (int i = tid; i < np * 4; i += 128) {
     const int j = i / 4, ch = i % 4, row = s_pair[j] / kTopK;
-    cp_async16(ssx + j * 64 + ch * 16, xs + (size_t)row * (kLatent / 32) + ch * 16, true);
+    gk::cp16(ssx + j * 64 + ch * 16, xs + (size_t)row * (kLatent / 32) + ch * 16, true);
   }
-  cp_async_commit();
-  cp_async_wait<0>();
+  gk::cp_commit();
+  gk::cp_wait<0>();
   __syncthreads();
 
   float acc[NT][4];
@@ -156,8 +156,8 @@ __global__ void __launch_bounds__(128) k_up35(const uint2* __restrict__ W, const
     for (int i = 0; i < kS; i++) {
       const int kb = st * kS + i;
       const uint2 w = wf[st & 1][i];
-      const uint32_t a0 = e2m1x4_expand(w.x & 0xFFFF), a1 = e2m1x4_expand(w.x >> 16);
-      const uint32_t a2 = e2m1x4_expand(w.y & 0xFFFF), a3 = e2m1x4_expand(w.y >> 16);
+      const uint32_t a0 = gk::e2m1x4_expand(w.x & 0xFFFF), a1 = gk::e2m1x4_expand(w.x >> 16);
+      const uint32_t a2 = gk::e2m1x4_expand(w.y & 0xFFFF), a3 = gk::e2m1x4_expand(w.y >> 16);
 #pragma unroll
       for (int nt = 0; nt < NT; nt++) {
         uint32_t b0 = 0, b1 = 0, sb = 0;
@@ -166,7 +166,7 @@ __global__ void __launch_bounds__(128) k_up35(const uint2* __restrict__ W, const
           b0 = *reinterpret_cast<const uint32_t*>(p), b1 = *reinterpret_cast<const uint32_t*>(p + 16);
           sb = ssx[(nt * 8 + g) * 64 + kb];
         }
-        mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, b0, b1, sf[st & 1][i], sb);
+        gk::mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, b0, b1, sf[st & 1][i], sb);
       }
     }
   }
@@ -182,9 +182,9 @@ __global__ void __launch_bounds__(128) k_up35(const uint2* __restrict__ W, const
   __syncthreads();
   for (int r = warp; r < np; r += 4) {
     const float h = situ(gu[lane * MT + r], gu[32 * MT + lane * MT + r]);
-    const uint32_t ex = act_scale_e8(warp_max(fabsf(h)), 1e-10f);
+    const uint32_t ex = gk::act_scale_e8(gk::warp_max(fabsf(h)), 1e-10f);
     const size_t p = (size_t)s_pair[r];
-    hq[p * kInterR + 32 * c + lane] = uint8_t(quant_e4m3(h, ex));
+    hq[p * kInterR + 32 * c + lane] = uint8_t(gk::quant_e4m3(h, ex));
     if (lane == 0) hs[p * (kInterR / 32) + c] = uint8_t(ex);
   }
 }
@@ -284,11 +284,11 @@ __global__ void __launch_bounds__(32 * WN) k_dn35(const uint2* __restrict__ W, c
 #pragma unroll
       for (int i = 0; i < kS; i++) {
         const uint2 w = wf[st & 1][i];
-        const uint32_t a0 = e2m1x4_expand(w.x & 0xFFFF), a1 = e2m1x4_expand(w.x >> 16);
-        const uint32_t a2 = e2m1x4_expand(w.y & 0xFFFF), a3 = e2m1x4_expand(w.y >> 16);
+        const uint32_t a0 = gk::e2m1x4_expand(w.x & 0xFFFF), a1 = gk::e2m1x4_expand(w.x >> 16);
+        const uint32_t a2 = gk::e2m1x4_expand(w.y & 0xFFFF), a3 = gk::e2m1x4_expand(w.y >> 16);
 #pragma unroll
         for (int nt = 0; nt < NT; nt++)
-          mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, bx[st & 1][i][nt][0], bx[st & 1][i][nt][1], sf[st & 1][i],
+          gk::mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, bx[st & 1][i][nt][0], bx[st & 1][i][nt][1], sf[st & 1][i],
                         bx[st & 1][i][nt][2]);
       }
     }

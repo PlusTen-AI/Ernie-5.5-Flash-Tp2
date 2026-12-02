@@ -13,10 +13,11 @@
 //                     stream that runs the kernel (e.g. a 1M-key prefill score workspace, a residual mixer's rows) —
 //                     before the pool takes the room left
 //   state blobs       fixed bytes per sequence per layer (a linear-attention state S, a short-conv tail), cudaMalloc'd at
-//                     ready(); for speculative rows either `spec_rows` pages more a slot — a verify writes the state
-//                     after its row j into page after(s, j), commit(keep) makes the page after the kept rows live (no
-//                     copy; rollback = keep 0) — or a record area (rec_rows × rec_bytes a slot: the verify's per-row
-//                     records, commit stores how many to replay; the model's kernel replays them at the state's next use)
+//                     ready() (a kind's layers in one allocation: layer L right after layer L − 1's slots); for
+//                     speculative rows either `spec_rows` pages more a slot — a verify writes the state after its row j
+//                     into page after(s, j), commit(keep) makes the page after the kept rows live (no copy; rollback =
+//                     keep 0) — or a record area (rec_rows × rec_bytes a slot: the verify's per-row records, commit
+//                     stores how many to replay; the model's kernel replays them at the state's next use)
 // Prefix checkpoints (P146, server ckpt_*): a checkpoint at history position q holds what is not one row per position —
 // every state blob's live page and every pooled kind's open row (q % ratio ≠ 0: the row holding positions ⌊q/ratio⌋·ratio
 // … q − 1, rewritten later by the continuation; a paged kind: that row's whole page, whatever its layout; a split kind
@@ -104,14 +105,17 @@ class Caches {
   Caches(const Caches&) = delete;
   Caches& operator=(const Caches&) = delete;
   // kinds (before ready): → kind id; `layers` = how many layers have it (views by the kind's own layer index)
-  // page_rows: rows a page (0: no page table); split = world: pages go round the ranks (1: every rank holds all)
-  int pos_kind(const std::string& name, size_t row_bytes, int layers, int ratio = 1, int page_rows = 0, int split = 1);
+  // page_rows: rows a page (0: no page table); split = world: pages go round the ranks (1: every rank holds all);
+  // stride_rows (> 0): the slot stride a whole number of rows — with the pool a whole number of stride_rows rows (a
+  // chunk multiple) — for kernels that index slot · rows a slot · row bytes (two kinds by one row count)
+  int pos_kind(const std::string& name, size_t row_bytes, int layers, int ratio = 1, int page_rows = 0, int split = 1,
+               long stride_rows = 0);
   int workspace(const std::string& name, size_t bytes_per_row, long rows, int streams = 1);
   int state_kind(const std::string& name, size_t bytes, int layers, int spec_rows = 0, size_t rec_bytes = 0,
                  int rec_rows = 0);
   void ready(cudaStream_t s);                        // address ranges / allocations, states zeroed
   void streams(std::vector<cudaStream_t> s) { st_ = std::move(s); }
-  PosView pos(int kind, int layer) const;    // (not a split kind)
+  PosView pos(int kind, int layer) const;    // (a split kind: this rank's local rows — at(s, local entry))
   PageView pages(int kind, int layer) const;  // (a paged kind)
   uint8_t* row_at(int kind, int layer, int slot, long pos) const;  // host: the row of a position (null: the peer's)
   uint8_t* ws(int id, int sid = 0) const;
@@ -173,6 +177,7 @@ class Caches {
     int layers, ratio = 1, pages = 1, rec_rows = 0;
     size_t rec_bytes = 0;
     int page_rows = 0, split = 1, npages = 0;  // paged kinds: rows a page, split, pages a slot (the table's width)
+    long stride_rows = 0;
     std::vector<const uint8_t**> table;       // paged kinds: device [slots][npages] per layer
     std::vector<int> arr;          // pos (pool): per layer the first array of its slot group
     std::vector<uint8_t*> mem;     // pos (no pool) / state: per layer

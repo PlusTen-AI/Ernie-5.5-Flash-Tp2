@@ -28,6 +28,8 @@
 
 #include "kernels/linear/linear.h"
 #include "core/log.h"
+#include "core/tune.h"
+#include "kernels/expert/fmt_nvfp4.cuh"
 #include "model/patches.h"
 
 namespace PLUS_NS {
@@ -100,25 +102,12 @@ __device__ __forceinline__ void mma(float (&d)[4], const uint32_t (&a)[4], uint3
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// NVFP4 (as moe.cu): e4m3 scales of rows r / r+8 (low 16 bits) → bf16x2 broadcasts of s·2^118; 8 e2m1 codes in nibble
-// order [k6,k4,k2,k0,k7,k5,k3,k1] → bf16x2 (k0,k1) (k2,k3) (k4,k5) (k6,k7) = fp4·s·2^-8 exactly.
-__device__ __forceinline__ uint32_t hmul2(uint32_t a, uint32_t b) {
-  uint32_t d;
-  asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
-  return d;
-}
-__device__ __forceinline__ void sc_fp4(uint32_t two, uint32_t& lo, uint32_t& hi) {
-  const uint32_t bits = (__byte_perm(two, 0, 0x4140) << 4) + 0x77007700u;
-  lo = __byte_perm(bits, 0, 0x1010);
-  hi = __byte_perm(bits, 0, 0x3232);
-}
-__device__ __forceinline__ void dq_fp4x8(uint32_t q, uint32_t sc, uint32_t (&a)[4]) {
-#pragma unroll
-  for (int j = 0; j < 4; j++) {
-    const uint32_t w = q << (4 * j);
-    a[j] = hmul2((w & 0x80008000u) | ((w & 0x70007000u) >> 6), sc);  // fp4·2^-126 × s·2^118
-  }
-}
+// NVFP4: the W4A16 dequant of the expert GEMM library (kernels/expert/fmt_nvfp4.cuh): e4m3 scales of rows r / r+8
+// → bf16x2 broadcasts of s·2^118 (sc_fp4); 8 e2m1 codes in nibble order [k6,k4,k2,k0,k7,k5,k3,k1] → bf16x2 (k0,k1)
+// (k2,k3) (k4,k5) (k6,k7) = fp4·s·2^-8 exactly (dq_fp4, one scale for the 8).
+using expert::nvfp4::dq_fp4;
+using expert::nvfp4::hmul2;
+using expert::nvfp4::sc_fp4;
 
 // 4 e4m3 bytes (byte 0 = lowest k) · 2^(s−127) → bf16x2 (k0,k1) and (k2,k3); exact.
 __device__ __forceinline__ void dq4(uint32_t u, float sc, uint32_t& lo, uint32_t& hi) {
@@ -130,11 +119,15 @@ __device__ __forceinline__ void dq4(uint32_t u, float sc, uint32_t& lo, uint32_t
   hi = *reinterpret_cast<const uint32_t*>(&b1);
 }
 
-// PDL (P061 lin_pdl, M ≤ 32): launched as a programmatic dependent — the first ST − 1 stages' weights (and scales) are
-// requested before griddepcontrol.wait, the activation after it (plain loads into the same stage slots, so the cp.async
-// groups stay one per stage); right after the wait each warp also prefetches its tile's next ST − 1 chunks into L2, so
-// DRAM keeps streaming while the first stages are consumed. Same shared-memory contents, same MMAs: same bits.
-template <int FMT, int NT, bool F32, class C, int CK, bool PDL = false>
+// PDL = 1 (P061 lin_pdl, M ≤ 32): launched as a programmatic dependent — the first ST − 1 stages' weights (and scales)
+// are requested before griddepcontrol.wait, the activation after it (plain loads into the same stage slots, so the
+// cp.async groups stay one per stage); right after the wait each warp also prefetches its tile's next ST − 1 chunks into
+// L2, so DRAM keeps streaming while the first stages are consumed.
+// PDL = 2 (P773 lin_pdl_async, M ≤ 64): the first ST − 1 stages' weights before griddepcontrol.launch_dependents and
+// the wait, the activation after them by cp.async, every stage's activation its own commit group (the first one also
+// holds all those weights), so each stage's data still lands before its iteration's cp_wait.
+// Either: the same shared-memory contents, the same MMAs — same bits.
+template <int FMT, int NT, bool F32, class C, int CK, int PDL = 0>
 __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
   constexpr int TB = Fmt<FMT>::TB;
   extern __shared__ __align__(16) uint8_t sm[];
@@ -186,7 +179,18 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
     ex.init(a.xo, a.xe, T, kb0, lane);
   }
 
-  if constexpr (PDL) {
+  if constexpr (PDL == 2) {  // P773
+#pragma unroll
+    for (int i = 0; i < C::ST - 1; i++)
+      if (i < nch) load_w(i, i);
+    asm volatile("griddepcontrol.launch_dependents;\n" :::);
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#pragma unroll
+    for (int i = 0; i < C::ST - 1; i++) {
+      if (i < nch) load_x(i, i, std::false_type{});
+      cp_commit();
+    }
+  } else if constexpr (PDL == 1) {  // P061
 #pragma unroll
     for (int i = 0; i < C::ST - 1; i++) {
       if (i < nch) load_w(i, i);
@@ -233,8 +237,8 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
         const uint32_t sv = *reinterpret_cast<const uint16_t*>(st + C::WST + (warp * CK + kbl) * 32 + (t >> 1) * 16 + 2 * g);
         uint32_t lo, hi, ag[4], ah[4];
         sc_fp4(sv, lo, hi);
-        dq_fp4x8(w.x, lo, ag);
-        dq_fp4x8(w.y, hi, ah);
+        dq_fp4(w.x, lo, lo, ag);
+        dq_fp4(w.y, hi, hi, ah);
         A0[0] = ag[0], A0[1] = ah[0], A0[2] = ag[1], A0[3] = ah[1];
         A1[0] = ag[2], A1[1] = ah[2], A1[2] = ag[3], A1[3] = ah[3];
       } else if constexpr (FMT == kPack12) {  // the bf16 branch's u (row g) = w[0..3], v (row g+8) = w[4..7], exactly
@@ -317,8 +321,9 @@ void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
     at[na].val.clusterDim.x = 1, at[na].val.clusterDim.y = L.split, at[na].val.clusterDim.z = 1;
     na++;
   }
-  // P061 lin_pdl (M ≤ 32): a programmatic dependent — the weight stream starts under the previous kernel
-  const bool pdl = NT <= 4 && patch::on(patch::lin_pdl);
+  // a programmatic dependent — the weight stream starts under the previous kernel: P773 lin_pdl_async (M ≤ 64, its
+  // order), else P061 lin_pdl (M ≤ 32)
+  const int pdl = patch::on(patch::lin_pdl_async) ? 2 : NT <= 4 && patch::on(patch::lin_pdl) ? 1 : 0;
   if (pdl) {
     at[na].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[na].val.programmaticStreamSerializationAllowed = 1;
@@ -326,9 +331,13 @@ void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   }
   cfg.attrs = at;
   cfg.numAttrs = na;
+  if (pdl == 2) {
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, lin_kernel<FMT, NT, F32, C, CK, 2>, a));
+    return;
+  }
   if constexpr (NT <= 4)
-    if (pdl) {
-      CUDA_CHECK(cudaLaunchKernelEx(&cfg, lin_kernel<FMT, NT, F32, C, CK, true>, a));
+    if (pdl == 1) {
+      CUDA_CHECK(cudaLaunchKernelEx(&cfg, lin_kernel<FMT, NT, F32, C, CK, 1>, a));
       return;
     }
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, lin_kernel<FMT, NT, F32, C, CK>, a));
@@ -363,8 +372,10 @@ void set_smem() {
   using C = Cfg<FMT, NT, CK, BUDGET>;
   CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, F32, C, CK>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
   if constexpr (NT <= 4)  // P061
-    CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, F32, C, CK, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, F32, C, CK, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     C::SMEM));
+  CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, F32, C, CK, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  C::SMEM));  // P773
 }
 template <int FMT, bool F32, int... I>
 void set_smem_fmt(std::integer_sequence<int, I...>) {
@@ -418,7 +429,7 @@ void forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   if (M <= p114::max_rows() && patch::on(patch::lin_small)) {  // P115 (P772: ≤ 64 rows): one-warp CTAs (same bits)
     const Lin* Ls[1] = {&L};
     void* ys[1] = {y};
-    if (p114::takes(Ls, 1, M) && p114::warps_of(Ls, 1) < 4) return p114::forward_parts<F32>(Ls, ys, 1, x, M, s);
+    if (p114::takes(Ls, 1, M) && p114::warps_of(Ls, 1, M) < 4) return p114::forward_parts<F32>(Ls, ys, 1, x, M, s);
   }
   const bool only12 = L.pk && !L.w;  // P771 / P098: no bf16 copy — every M reads the 12-bit one
   if (M <= kDecodeRows && L.pk && (only12 || patch::on(patch::lin_pack12)))

@@ -13,7 +13,7 @@ void Lanes::plan(int M, int want, int align) {
 
 bool Lanes::even(int world) const {
   for (int k = 0; k < n(); k++)
-    if (rows(k) % world) return false;
+    if (rows(k) % world && !(odd_last && k == n() - 1)) return false;
   return true;
 }
 

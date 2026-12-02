@@ -43,6 +43,9 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   recommended replacement in the plan, not a question each.
 - New per model: tensor table (TP2 placement), loader, model forward + drafter, format kernels (GEMM, experts),
   model-block kernels (attention kinds, indexer, mixers), reference forward + gate.
+- The model forward is an op table per layer kind (`core/program.h`, `docs/frame.md`): graphs, lanes / SP, side streams,
+  prefetch windows, the draft round loop and checkpoints come from the common frame. No override, `omit` or `build_skip`
+  takes the frame out; what the frame lacks is added to it as a hook (a placement hint, a cache kind, a drafter hook).
 
 ## 3. Plan — one gate per stage
 | stage | gate |
@@ -89,20 +92,30 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
 - `engine/tests/step_prof.py`: verify widths, prefill points (`--pf 0,131072`: lanes vs eager, parts by op), patch
   groups off / on with a bitwise check (`--ab 'a,b;c;+d'`, `--pf-ab`), the serving shape (`--slots --ctx-max --pool`);
   `--seqs 1,4` → `conc_prof.py` (B sequences' draft rounds, verify by width, the `decode.verify_ms` table).
+  The group profile (`--steps / --verify / --prefill-at / --nsys` → `group_prof.py`): at each `--ctx 64,9400` plain decode
+  steps through `run()` and B-sequence verify steps (`--verify 8 --vseqs 1,4`, `--ab-verify` patch sets), prefill chunks
+  (`--prefill-at`, `--pf-rows`, `--lanes`, `--ab-pf`), wall and staged by stage group (`server/model.py` PROF_GROUPS).
+- `tools/tune.py`: after the patch screen, the same-bit tile table of the model's shapes (synthetic data, no weights,
+  one GPU): `models/<m>/engine/src/model/tune_table.h`, read by the build (P900); a shape without a row keeps the rule.
 - `patch_check.py --base` keeps the `+name` entries of `XX_PATCHES` (a base with a by-design change switched on).
 - `engine/tests/patch_screen.py`: a new model's (or a changed library's) runtime patches in one TP2 process, one load,
-  ~15 min: `XX_TREE=<t> XX_GPU_LOCK=1 tools/tp2.sh screen python3 engine/tests/patch_screen.py`. Each patch not in
+  ~20 min: `XX_TREE=<t> XX_GPU_LOCK=1 tools/tp2.sh screen python3 engine/tests/patch_screen.py`. Each patch not in
   `server/model.py` `PATCH_FIXED` (init / load / server: listed with its state, not measured) is flipped from its
-  current state and timed A / B / A (median of ~1 s of graph replays, 10–50) on a c 1 and a c 4 verify step at 8K, plus one
-  `server.chunk` prefill chunk when its name or description says prefill; its logits are compared bitwise with the
-  current state's in the same run. Noise = 2 × the spread of the run's A2 − A1; a Δ beyond it is measured once more
-  and counts only when both agree in sign beyond it. Classes:
+  current state and timed A / B / A on the workloads it rides only (by its name and description head): W1 / W2 a
+  c 1 / c 4 verify step at 8K (decode, median of ~1 s of graph replays, 10–50), W3 one `server.chunk` prefill chunk at
+  0 (prefill), W4.1 / W4.4 the verify steps at 128K (a description with a context bound, e.g. ≥ 12288 local pools),
+  W5 a chunk at 128K (prefill selection), W6.1 / W6.4 a draft round of 1 / 4 sequences (drafter and accept patches;
+  ms a token emitted, serving sampling). One prefill to 128K, the other slots take it over with P146 checkpoints
+  (share, restore before each W5 / W6 call). Outputs are compared bitwise with the current state's in the same run
+  (W6: tokens, next drafts, verify logits; a "same distribution" patch's W6 is neither compared nor classed). Noise = 2 × the spread of the run's A2 − A1 (A / A pairs up to 8 for a workload few
+  patches ride); a Δ beyond it is measured once more and counts only when both agree in sign beyond it. Classes:
   bug (bits differ), fix candidate (on slower: look at its shape-bound constants for this model — not a drop), gain,
-  neutral (within noise; the branch is not instrumented), not exercised (drafter / accept / server path). The plan's
-  minutes are printed first and a plan over `--budget` (30) stops. It writes no default: the table
-  (`<work>/results/patch-screen/<label>.tsv`) is for a person to decide. GLM 12-02: 56 patches in 13.2 min; noise
-  0.88 % of a 68 / 112 ms verify step, 0.41 % of an 8K chunk — decode patches worth a few 0.1 ms read neutral; two lone
-  ~2 % decode outliers (switches only prefill reads) are why a Δ beyond the noise is measured twice.
+  neutral (within noise; the branch is not instrumented), not exercised (server / checkpoint path, or its workloads
+  off). The plan's minutes are printed first and a plan over `--budget` (30) stops. It writes no default: the table
+  (`<work>/results/patch-screen/<label>.tsv`) is for a person to decide. GLM 12-02: 58 patches in 16.2 min (load and
+  fills 1.5); noise 0.5–0.7 % of a 75 / 109 ms verify step and of an 8K chunk, 0.25 % of a 128K chunk, 0.2–0.4 % of a
+  draft round — decode patches worth a few 0.1 ms read neutral; two lone ~2 % decode outliers (switches only prefill
+  reads, then measured on decode too) are why a Δ beyond the noise is measured twice.
 
 ## Lessons from finished engines
 - Prefix checkpoints: a save at the cap re-maps chunks (VMM unmap / map / access a chunk) — save over the dropped

@@ -6,7 +6,7 @@
 
 #include "core/log.h"
 #include "kernels/attn/attn_common.cuh"
-#include "kernels/gemm/mma.cuh"
+#include "kernels/gemm/gemm_act.cuh"
 
 namespace e55 {
 namespace {
@@ -105,7 +105,7 @@ __global__ void __launch_bounds__(256) k_attn(const bf16* __restrict__ q, const 
         uint32_t a0, a1, a2, a3, b0, b1;
         ldsm_x4(a0, a1, a2, a3, &S.q[16 * mt16 + (lane & 15)][16 * kk + (lane >> 4) * 8]);
         ldsm_x2(b0, b1, &S.k[8 * nt8 + (lane & 7)][16 * kk + ((lane >> 3) & 1) * 8]);
-        mma_bf16(sacc, a0, a1, a2, a3, b0, b1);
+        gk::mma_bf16(sacc, a0, a1, a2, a3, b0, b1);
       }
       const int g = lane >> 2, t = lane & 3;
 #pragma unroll
@@ -149,7 +149,7 @@ __global__ void __launch_bounds__(256) k_attn(const bf16* __restrict__ q, const 
           for (int b = 0; b < 8; b++) {
             uint32_t b0, b1;
             ldsm_x2_t(b0, b1, &S.k[16 * ks + (lane & 15)][64 * warp + 8 * b]);
-            mma_bf16(o[a][b], a0, a1, a2, a3, b0, b1);
+            gk::mma_bf16(o[a][b], a0, a1, a2, a3, b0, b1);
           }
         }
       }
@@ -169,9 +169,9 @@ __global__ void __launch_bounds__(256) k_attn(const bf16* __restrict__ q, const 
       const int h0 = 16 * a + g, d = 64 * warp + 8 * b + 2 * t;
       bf16* o0 = out + ((size_t)r * kLH + h0) * kHeadDim + d;
       bf16* o1 = out + ((size_t)r * kLH + h0 + 8) * kHeadDim + d;
-      *reinterpret_cast<uint32_t*>(o0) = pack_bf16x2(__fdiv_rn(S.fac[h0] * o[a][b][0], S.l[h0]),
+      *reinterpret_cast<uint32_t*>(o0) = gk::pack_bf16x2(__fdiv_rn(S.fac[h0] * o[a][b][0], S.l[h0]),
                                                      __fdiv_rn(S.fac[h0] * o[a][b][1], S.l[h0]));
-      *reinterpret_cast<uint32_t*>(o1) = pack_bf16x2(__fdiv_rn(S.fac[h0 + 8] * o[a][b][2], S.l[h0 + 8]),
+      *reinterpret_cast<uint32_t*>(o1) = gk::pack_bf16x2(__fdiv_rn(S.fac[h0 + 8] * o[a][b][2], S.l[h0 + 8]),
                                                      __fdiv_rn(S.fac[h0 + 8] * o[a][b][3], S.l[h0 + 8]));
     }
 }
@@ -223,7 +223,7 @@ __global__ void __launch_bounds__(256) k_markov(const float* __restrict__ base, 
     float w[32];
     if (F8 && v < Vh) {
       const uint4* src = reinterpret_cast<const uint4*>(w2q + (size_t)v * kDspRank + 32 * li);
-      const float sc = ue8m0_f32(w2s[(size_t)v * (kDspRank / 32) + li]);
+      const float sc = gk::ue8m0_f32(w2s[(size_t)v * (kDspRank / 32) + li]);
 #pragma unroll
       for (int q2 = 0; q2 < 2; q2++) {
         const uint4 u = src[q2];
@@ -242,7 +242,7 @@ __global__ void __launch_bounds__(256) k_markov(const float* __restrict__ base, 
         const uint4 u = src[q4];
         const uint32_t x[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
-        for (int j = 0; j < 4; j++) w[8 * q4 + 2 * j] = bf16_lo(x[j]), w[8 * q4 + 2 * j + 1] = bf16_hi(x[j]);
+        for (int j = 0; j < 4; j++) w[8 * q4 + 2 * j] = gk::bf16_lo(x[j]), w[8 * q4 + 2 * j + 1] = gk::bf16_hi(x[j]);
       }
     } else {
 #pragma unroll
@@ -349,7 +349,7 @@ __global__ void __launch_bounds__(128) k_conf(const bf16* __restrict__ h, const 
   for (int d = tid; d < kHidden; d += 128) acc = fmaf(w[d], __bfloat162float(h[(size_t)r * kHidden + d]), acc);
   for (int d = tid; d < kDspRank; d += 128) acc = fmaf(w[kHidden + d], __bfloat162float(w1t[(size_t)prev * kDspRank + d]), acc);
   __shared__ float red[4];
-  acc = warp_sum(acc);
+  acc = gk::warp_sum(acc);
   if ((tid & 31) == 0) red[tid >> 5] = acc;
   __syncthreads();
   if (tid == 0) conf[r] = (red[0] + red[1]) + (red[2] + red[3]);

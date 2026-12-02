@@ -34,8 +34,11 @@ if [ -z "$(penv TP2_LOCKED)" ]; then
     pre() { on "$1" "flock -s $WORK/cache/gpu.share docker run --rm --name $N_STEM-pre-$TREE-$1-$$ --label project=$N_PROJECT --user 1000:1000 -e HOME=/tmp \
       -e HF_HOME=/tmp/hf --gpus all -v $WORK:/work -w $SRC -e ${N_ENV}_EXT_CACHE=/work/dev/$TREE/ext $N_IMAGE:dev \
       python3 engine/tests/build.py /work/dev/$TREE/build-$1.log"; }
+    # stopped here (pair.sh's hold ends with it): the build containers go too, not left running on the nodes
+    trap 'for x in A B; do on $x "docker rm -f $N_STEM-pre-$TREE-$x-$$" >/dev/null 2>&1; done; exit 130' INT TERM
     pre A > /tmp/.${N_STEM}_pre_A.$$ 2>&1 & pa=$!; pre B > /tmp/.${N_STEM}_pre_B.$$ 2>&1 & pb=$!
     wait $pa; ra=$?; wait $pb; rb=$?
+    trap - INT TERM
     tail -1 /tmp/.${N_STEM}_pre_A.$$; rm -f /tmp/.${N_STEM}_pre_A.$$ /tmp/.${N_STEM}_pre_B.$$
     [ $ra = 0 ] && [ $rb = 0 ] || bad tp2 "build failed ($HN $ra · $WN $rb) · logs <work>/dev/$TREE/build-{A,B}.log"
   fi
@@ -95,6 +98,8 @@ fi
 # XX_TP2_HEAD_ENV=1: the head's address as XX_HEAD_IP in the environment (the launcher's way, server/control.py pair)
 # instead of "--head-ip" — for a command that takes --rank alone (e.g. a model's own reference run)
 harg="--head-ip $head_ip"
+# stopped during the run: both ranks' containers removed (rank 1's is detached, rank 0's outlives its ssh)
+trap 'for x in A B; do on $x "docker rm -f $C" >/dev/null 2>&1; done; exit 130' INT TERM
 [ "$(penv TP2_HEAD_ENV)" = 1 ] && { harg=""; pass="$pass -e ${N_ENV}_HEAD_IP=$head_ip"; }
 on B "docker rm -f $C >/dev/null 2>&1; docker run -d --name $C $common $(envs "$W") $pass $N_IMAGE:dev $cmd --rank 1 $harg >/dev/null" \
   || bad tp2 "rank 1 did not start"

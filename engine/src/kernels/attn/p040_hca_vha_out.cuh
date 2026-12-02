@@ -12,7 +12,7 @@ __device__ __forceinline__ void ld8(const bf16* p, float v[8]) {
   const uint4 u = *reinterpret_cast<const uint4*>(p);
   const uint32_t w[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
-  for (int i = 0; i < 4; i++) v[2 * i] = bf16_lo(w[i]), v[2 * i + 1] = bf16_hi(w[i]);
+  for (int i = 0; i < 4; i++) v[2 * i] = gk::bf16_lo(w[i]), v[2 * i + 1] = gk::bf16_hi(w[i]);
 }
 
 // grid (M, 32 / HPB [+ 1 with POST]), 64 threads; CTA: heads HPB·y … of row x; thread i: dims 8i … 8i+7. HPB = 32 at
@@ -89,11 +89,11 @@ __global__ void __launch_bounds__(64) k_vha_out(const bf16* __restrict__ o, cons
     for (int j = 0; j < 8; j++) amax = fmaxf(amax, fabsf(v[j]));
 #pragma unroll
     for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-    const uint32_t e = act_scale_e8(amax, 1e-10f);
+    const uint32_t e = gk::act_scale_e8(amax, 1e-10f);
     const int gi = h >> 3, col = (h & 7) * kHeadDim + d0;
     uint32_t lo = 0, hi = 0;
 #pragma unroll
-    for (int j = 0; j < 4; j++) lo |= quant_e4m3(v[j], e) << (8 * j), hi |= quant_e4m3(v[4 + j], e) << (8 * j);
+    for (int j = 0; j < 4; j++) lo |= gk::quant_e4m3(v[j], e) << (8 * j), hi |= gk::quant_e4m3(v[4 + j], e) << (8 * j);
     *reinterpret_cast<uint2*>(q + ((size_t)gi * M + m) * 4096 + col) = make_uint2(lo, hi);
     if ((d0 & 127) == 0) sc[((size_t)gi * M + m) * 32 + col / 128] = uint8_t(e);
   }

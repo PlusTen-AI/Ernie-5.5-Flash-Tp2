@@ -272,7 +272,7 @@ def run_case(name, seqs, seed=0, prefill=False):
     torch.cuda.synchronize()
 
 
-def act_quant_ref(y):  # kernels/gemm/fp8.cu k_act_quant (group 128) in torch: e4m3 bytes, UE8M0 scales
+def act_quant_ref(y):  # the e8b act quant (common kernels/gemm, group 128) in torch: e4m3 bytes, UE8M0 scales
     M, K = y.shape
     v = y.float().view(M, K // 128, 128)
     am = torch.clamp(v.abs().amax(-1), min=1e-10)

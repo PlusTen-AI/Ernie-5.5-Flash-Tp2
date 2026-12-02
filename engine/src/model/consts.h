@@ -8,7 +8,7 @@
 //   bf16      : embedding, lm_head, routers, compressor, indexer wk / weights_proj, VHA, norms; fp32: mHC, sinks, ape
 // Quantized GEMMs keep the reference's activation quantization: the activation is put on its FP8 grid first (W8A8:
 // 1×128 UE8M0 groups; W4A8 experts: 1×32) and the product runs natively on tensor cores as block-scaled MMA
-// (kernels/gemm/mma.cuh: mma.sync kind::mxf8f6f4.block_scale, e4m3 × e4m3 / e2m1 × e4m3, UE8M0 scales per 32), fp32
+// (kernels/gemm/gemm_prim.cuh: mma.sync kind::mxf8f6f4.block_scale, e4m3 × e4m3 / e2m1 × e4m3, UE8M0 scales per 32), fp32
 // sums.
 #pragma once
 #include <cstdint>

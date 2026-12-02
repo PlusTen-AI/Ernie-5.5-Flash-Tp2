@@ -44,7 +44,7 @@ static_assert(sizeof(Smem) <= 99 * 1024, "shared memory");
 __device__ __forceinline__ void unpack8(const uint4& u, float v[8]) {
   const uint32_t w[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
-  for (int i = 0; i < 4; i++) v[2 * i] = bf16_lo(w[i]), v[2 * i + 1] = bf16_hi(w[i]);
+  for (int i = 0; i < 4; i++) v[2 * i] = gk::bf16_lo(w[i]), v[2 * i + 1] = gk::bf16_hi(w[i]);
 }
 
 // one thread's share of a K tile: key kk = lane, part = warp (64 dims) — a context row's raw bytes in registers
@@ -88,7 +88,7 @@ __device__ __forceinline__ void put(const Raw& R, Smem& S, int kk, int part, int
   } else if (R.src == 2) {
     dequant_kv_part(S.brow[key - nctx], part, dst);
   } else if (part < 7) {
-    const float s = ue8m0_f32(R.sc);
+    const float s = gk::ue8m0_f32(R.sc);
 #pragma unroll
     for (int j = 0; j < 8; j++) {
       const uint2 u = R.w[j];
@@ -130,12 +130,12 @@ __global__ void __launch_bounds__(kNT) k_fattn(const bf16* __restrict__ q, const
   // per launch costs its instruction fetch, so nothing here is unrolled beyond a round
 #pragma unroll 1
   for (int i = tid; i < kLH * (kHeadDim / 8); i += kNT)
-    cp_async16(&S.q[i >> 6][8 * (i & 63)], q + ((size_t)r * kLH + (i >> 6)) * kHeadDim + 8 * (i & 63), true);
+    gk::cp16(&S.q[i >> 6][8 * (i & 63)], q + ((size_t)r * kLH + (i >> 6)) * kHeadDim + 8 * (i & 63), true);
 #pragma unroll 1
   for (int i = tid; i < nblk * (kHeadDim / 8); i += kNT)
-    cp_async16(&S.k[i >> 6][8 * (i & 63)], kv + (size_t)(mt.r0 + (i >> 6)) * ldkv + 8 * (i & 63), true);
-  cp_async_commit();
-  cp_async_wait<0>();
+    gk::cp16(&S.k[i >> 6][8 * (i & 63)], kv + (size_t)(mt.r0 + (i >> 6)) * ldkv + 8 * (i & 63), true);
+  gk::cp_commit();
+  gk::cp_wait<0>();
   __syncthreads();
   // q prep (k_q_prep's arithmetic): head 4·t + g in round t, 64 threads a head; one barrier for the 8 rounds' sums
 #pragma unroll 1
@@ -144,7 +144,7 @@ __global__ void __launch_bounds__(kNT) k_fattn(const bf16* __restrict__ q, const
     load_bf16x8(&S.q[4 * t + g][d0], v);
 #pragma unroll
     for (int j = 0; j < 8; j++) ss += v[j] * v[j];
-    ss = warp_sum(ss);
+    ss = gk::warp_sum(ss);
     if (lane == 0) S.red[t][warp] = ss;
   }
   __syncthreads();
@@ -194,7 +194,7 @@ __global__ void __launch_bounds__(kNT) k_fattn(const bf16* __restrict__ q, const
           ldsm_x4(fa[n][0], fa[n][1], fa[n][2], fa[n][3], qa + 16 * (k16 + 1));
           ldsm_x2(fb[n][0], fb[n][1], kb + 16 * (k16 + 1));
         }
-        mma_bf16(sacc, fa[c][0], fa[c][1], fa[c][2], fa[c][3], fb[c][0], fb[c][1]);
+        gk::mma_bf16(sacc, fa[c][0], fa[c][1], fa[c][2], fa[c][3], fb[c][0], fb[c][1]);
       }
       const int gg = lane >> 2, t = lane & 3;
 #pragma unroll
@@ -251,7 +251,7 @@ __global__ void __launch_bounds__(kNT) k_fattn(const bf16* __restrict__ q, const
 #pragma unroll
         for (int a = 0; a < 2; a++)
 #pragma unroll
-          for (int b = 0; b < 8; b++) mma_bf16(o[a][b], pa[a][0], pa[a][1], pa[a][2], pa[a][3], vb[b][0], vb[b][1]);
+          for (int b = 0; b < 8; b++) gk::mma_bf16(o[a][b], pa[a][0], pa[a][1], pa[a][2], pa[a][3], vb[b][0], vb[b][1]);
       }
     }
   }

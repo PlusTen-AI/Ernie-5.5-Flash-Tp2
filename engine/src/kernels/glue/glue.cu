@@ -2,7 +2,7 @@
 #include "kernels/glue/glue.h"
 
 #include "core/log.h"
-#include "kernels/gemm/mma.cuh"
+#include "kernels/gemm/gemm_act.cuh"
 
 namespace e55 {
 namespace {
@@ -33,12 +33,12 @@ __global__ void k_rms(const T* __restrict__ x, int ldx, const bf16* __restrict__
     const float v = ld(r + i);
     ss += v * v;
   }
-  ss = warp_sum(ss);
+  ss = gk::warp_sum(ss);
   if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
   __syncthreads();
   if (threadIdx.x < 32) {
     float v = threadIdx.x < 8 ? red[threadIdx.x] : 0.f;
-    v = warp_sum(v);
+    v = gk::warp_sum(v);
     if (threadIdx.x == 0) red[0] = v;
   }
   __syncthreads();

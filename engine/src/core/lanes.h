@@ -17,6 +17,9 @@ namespace PLUS_NS {
 
 struct Lanes {
   std::vector<int> b;  // bounds [0 … n] (empty: no lanes)
+  // the last lane may have rows not a multiple of world: parts of ⌈rows / world⌉, the last rank's part running past the
+  // step into scratch rows (the model's buffers hold them; computed, never read) — false: every lane splits evenly
+  bool odd_last = false;
   // lanes of ⌈M / want⌉ rows rounded up to a multiple of align; fewer than 2 lanes → none
   void plan(int M, int want, int align);
   void clear() { b.clear(); }
@@ -24,11 +27,11 @@ struct Lanes {
   int n() const { return b.empty() ? 0 : int(b.size()) - 1; }
   int off(int k) const { return b[k]; }
   int rows(int k) const { return b[k + 1] - b[k]; }
-  int part(int k, int world = 2) const { return rows(k) / world; }  // a rank's SP rows of lane k
+  int part(int k, int world = 2) const { return (rows(k) + world - 1) / world; }  // a rank's SP rows of lane k
   int half(int k) const { return part(k, 2); }
   // this rank's first SP row
   size_t own(int k, int rank, int world = 2) const { return size_t(b[k]) + size_t(rank) * part(k, world); }
-  bool even(int world = 2) const;  // every lane splits in world equal parts
+  bool even(int world = 2) const;  // every lane splits in world equal parts (odd_last: but the last one)
 };
 
 // all-gather of a flat block of `bytes` per rank (as rows of ≤ 1 MiB), asynchronous: its ticket

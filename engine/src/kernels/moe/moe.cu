@@ -17,7 +17,7 @@
 #include <vector>
 
 #include "core/log.h"
-#include "kernels/gemm/mma.cuh"
+#include "kernels/gemm/gemm_act.cuh"
 #include "kernels/moe_common/chain.cuh"
 #include "kernels/moe_common/plan.cuh"
 #include "kernels/moe_common/route.cuh"
@@ -322,15 +322,15 @@ __global__ void __launch_bounds__(128) k_up(const uint2* __restrict__ W, const u
         const int r = i / (kStage / 16), ch = i % (kStage / 16);
         const bool ok = q0 + r < np;
         const int row = ok ? prow[p0 + q0 + r] : 0;
-        cp_async16(d + r * RB + ch * 16, xq + (size_t)row * kLatent + st * kStage + ch * 16, ok);
+        gk::cp16(d + r * RB + ch * 16, xq + (size_t)row * kLatent + st * kStage + ch * 16, ok);
       }
       uint8_t* sd = ssc + buf * MT * 16;
       for (int i = threadIdx.x; i < MT; i += 128) {
         const bool ok = q0 + i < np;
         const int row = ok ? prow[p0 + q0 + i] : 0;
-        cp_async16(sd + i * 16, xs + (size_t)row * (kLatent / 32) + st * 16, ok);
+        gk::cp16(sd + i * 16, xs + (size_t)row * (kLatent / 32) + st * 16, ok);
       }
-      cp_async_commit();
+      gk::cp_commit();
     };
     float acc[MT / 8][4];
 #pragma unroll
@@ -347,21 +347,21 @@ __global__ void __launch_bounds__(128) k_up(const uint2* __restrict__ W, const u
       }
       if (st + 1 < nst) {
         load(st + 1, buf ^ 1);
-        cp_async_wait<1>();
+        gk::cp_wait<1>();
       } else {
-        cp_async_wait<0>();
+        gk::cp_wait<0>();
       }
       __syncthreads();
       const uint8_t* bx = sx + buf * MT * RB;
       const uint8_t* bs = ssc + buf * MT * 16;
 #pragma unroll
       for (int kb = 0; kb < kStage / 32; kb++) {
-        const uint32_t a0 = e2m1x4_expand(wf[kb].x & 0xFFFF), a1 = e2m1x4_expand(wf[kb].x >> 16);
-        const uint32_t a2 = e2m1x4_expand(wf[kb].y & 0xFFFF), a3 = e2m1x4_expand(wf[kb].y >> 16);
+        const uint32_t a0 = gk::e2m1x4_expand(wf[kb].x & 0xFFFF), a1 = gk::e2m1x4_expand(wf[kb].x >> 16);
+        const uint32_t a2 = gk::e2m1x4_expand(wf[kb].y & 0xFFFF), a3 = gk::e2m1x4_expand(wf[kb].y >> 16);
 #pragma unroll
         for (int nt = 0; nt < MT / 8; nt++) {
           const uint8_t* p = bx + (nt * 8 + g) * RB + kb * 32 + 4 * t;
-          mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(p),
+          gk::mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(p),
                         *reinterpret_cast<const uint32_t*>(p + 16), sf[kb], bs[(nt * 8 + g) * 16 + kb]);
         }
       }
@@ -380,9 +380,9 @@ __global__ void __launch_bounds__(128) k_up(const uint2* __restrict__ W, const u
     // h = SiTU(g, u), MXFP8 per pair over these 32 inter dims: one warp per pair, lane = dim
     for (int r = warp; r < MT && q0 + r < np; r += 4) {
       const float h = situ(gu[lane * MT + r], gu[32 * MT + lane * MT + r]);
-      const uint32_t ex = act_scale_e8(warp_max(fabsf(h)), 1e-10f);
+      const uint32_t ex = gk::act_scale_e8(gk::warp_max(fabsf(h)), 1e-10f);
       const size_t p = (size_t)(p0 + q0 + r);
-      hq[p * kInterR + 32 * c + lane] = uint8_t(quant_e4m3(h, ex));
+      hq[p * kInterR + 32 * c + lane] = uint8_t(gk::quant_e4m3(h, ex));
       if (lane == 0) hs[p * (kInterR / 32) + c] = uint8_t(ex);
     }
     __syncthreads();
@@ -414,15 +414,15 @@ __global__ void __launch_bounds__(128) k_down(const uint2* __restrict__ W, const
         const int r = i / (kStage / 16), ch = i % (kStage / 16);
         const bool ok = q0 + r < np;
         const size_t p = ok ? (size_t)(p0 + q0 + r) : 0;
-        cp_async16(d + r * RB + ch * 16, hq + p * kInterR + st * kStage + ch * 16, ok);
+        gk::cp16(d + r * RB + ch * 16, hq + p * kInterR + st * kStage + ch * 16, ok);
       }
       uint8_t* sd = ssc + buf * MT * 16;
       for (int i = threadIdx.x; i < MT; i += 128) {
         const bool ok = q0 + i < np;
         const size_t p = ok ? (size_t)(p0 + q0 + i) : 0;
-        cp_async16(sd + i * 16, hs + p * (kInterR / 32) + st * 16, ok);
+        gk::cp16(sd + i * 16, hs + p * (kInterR / 32) + st * 16, ok);
       }
-      cp_async_commit();
+      gk::cp_commit();
     };
     float acc[MT / 8][4];
 #pragma unroll
@@ -439,21 +439,21 @@ __global__ void __launch_bounds__(128) k_down(const uint2* __restrict__ W, const
       }
       if (st + 1 < nst) {
         load(st + 1, buf ^ 1);
-        cp_async_wait<1>();
+        gk::cp_wait<1>();
       } else {
-        cp_async_wait<0>();
+        gk::cp_wait<0>();
       }
       __syncthreads();
       const uint8_t* bx = sx + buf * MT * RB;
       const uint8_t* bs = ssc + buf * MT * 16;
 #pragma unroll
       for (int kb = 0; kb < kStage / 32; kb++) {
-        const uint32_t a0 = e2m1x4_expand(wf[kb].x & 0xFFFF), a1 = e2m1x4_expand(wf[kb].x >> 16);
-        const uint32_t a2 = e2m1x4_expand(wf[kb].y & 0xFFFF), a3 = e2m1x4_expand(wf[kb].y >> 16);
+        const uint32_t a0 = gk::e2m1x4_expand(wf[kb].x & 0xFFFF), a1 = gk::e2m1x4_expand(wf[kb].x >> 16);
+        const uint32_t a2 = gk::e2m1x4_expand(wf[kb].y & 0xFFFF), a3 = gk::e2m1x4_expand(wf[kb].y >> 16);
 #pragma unroll
         for (int nt = 0; nt < MT / 8; nt++) {
           const uint8_t* p = bx + (nt * 8 + g) * RB + kb * 32 + 4 * t;
-          mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(p),
+          gk::mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(p),
                         *reinterpret_cast<const uint32_t*>(p + 16), sf[kb], bs[(nt * 8 + g) * 16 + kb]);
         }
       }

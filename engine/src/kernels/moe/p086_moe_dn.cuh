@@ -23,7 +23,7 @@ constexpr int kYS = 68;  // staged y row stride (floats), as P2702
 
 __device__ __forceinline__ void put4(float* o, float4 a) { *reinterpret_cast<float4*>(o) = a; }
 __device__ __forceinline__ void put4(bf16* o, float4 a) {
-  *reinterpret_cast<uint2*>(o) = make_uint2(pack_bf16x2(a.x, a.y), pack_bf16x2(a.z, a.w));
+  *reinterpret_cast<uint2*>(o) = make_uint2(gk::pack_bf16x2(a.x, a.y), gk::pack_bf16x2(a.z, a.w));
 }
 // the combine chains (moe_common chain16): park fp32 (the base's y buffer), a row's slots = its routing slots (pidx →
 // pair, wts), part = the fp32 sum (or bf16 of it); no fence beyond the warp barriers (P2702's protocol)
@@ -70,24 +70,24 @@ __device__ __forceinline__ void dn_tile(int e, int q0, int by, uint8_t* smem, co
 #pragma unroll
     for (int i = tid; i < kWB / 16; i += 256) {
       const int tl = i / (kKC * 16), pc = i % (kKC * 16);
-      cp_async16(sw + i * 16, reinterpret_cast<const uint8_t*>(wbase + ((size_t)tl * KB + kb0) * 32) + pc * 16, true);
+      gk::cp16(sw + i * 16, reinterpret_cast<const uint8_t*>(wbase + ((size_t)tl * KB + kb0) * 32) + pc * 16, true);
     }
     if (tid < kWSB / 16) {
       const int tl = tid / kKC, pc = tid % kKC;
-      cp_async16(sw + kWB + tid * 16, wsbase + ((size_t)tl * KB + kb0 + pc) * 16, true);
+      gk::cp16(sw + kWB + tid * 16, wsbase + ((size_t)tl * KB + kb0 + pc) * 16, true);
     }
     if (kKC * 32 / 16 == 4 || my_c < kKC * 2)
-      cp_async16(sw + kWB + kWSB + my_q * kXS + my_c * 16, my_x + kb0 * 32 + my_c * 16, my_ok);
+      gk::cp16(sw + kWB + kWSB + my_q * kXS + my_c * 16, my_x + kb0 * 32 + my_c * 16, my_ok);
   };
   if (tid < kNP * (SROW / 16)) {  // h's scales: 16-B cp.async pieces (P2702: 4-B pieces)
     const int q = tid / (SROW / 16), c16 = tid % (SROW / 16);
     const bool ok = q < nq;
-    cp_async16(sxs + q * kSS + c16 * 16, xs + (size_t)(ok ? p0 + q0 + q : 0) * SROW + c16 * 16, ok);
+    gk::cp16(sxs + q * kSS + c16 * 16, xs + (size_t)(ok ? p0 + q0 + q : 0) * SROW + c16 * 16, ok);
   }
 #pragma unroll
   for (int s = 0; s < kST - 1; s++) {
     load(s, s);
-    cp_async_commit();
+    gk::cp_commit();
   }
   float acc[4][4][4];
 #pragma unroll
@@ -97,10 +97,10 @@ __device__ __forceinline__ void dn_tile(int e, int q0, int by, uint8_t* smem, co
   const int ntv = min(4, max(0, (nq - 32 * ph + 7) / 8));
 #pragma unroll 1
   for (int st = 0; st < NS; st++) {
-    cp_async_wait<kST - 2>();
+    gk::cp_wait<kST - 2>();
     __syncthreads();
     if (st + kST - 1 < NS) load(st + kST - 1, (st + kST - 1) % kST);
-    cp_async_commit();
+    gk::cp_commit();
     const uint8_t* sw = smem + (st % kST) * kStageB;
     const uint8_t* sx = sw + kWB + kWSB;
 #pragma unroll
@@ -111,8 +111,8 @@ __device__ __forceinline__ void dn_tile(int e, int q0, int by, uint8_t* smem, co
       for (int mt = 0; mt < 4; mt++) {
         const int tl = 4 * rq + mt;
         const uint2 w = *reinterpret_cast<const uint2*>(sw + ((tl * kKC + kbl) * 32 + lane) * 8);
-        A[mt][0] = e2m1x4_expand(w.x & 0xFFFF), A[mt][1] = e2m1x4_expand(w.x >> 16);
-        A[mt][2] = e2m1x4_expand(w.y & 0xFFFF), A[mt][3] = e2m1x4_expand(w.y >> 16);
+        A[mt][0] = gk::e2m1x4_expand(w.x & 0xFFFF), A[mt][1] = gk::e2m1x4_expand(w.x >> 16);
+        A[mt][2] = gk::e2m1x4_expand(w.y & 0xFFFF), A[mt][3] = gk::e2m1x4_expand(w.y >> 16);
         sa[mt] = sw[kWB + (tl * kKC + kbl) * 16 + g + 8 * (lane & 1)];
       }
 #pragma unroll
@@ -124,12 +124,12 @@ __device__ __forceinline__ void dn_tile(int e, int q0, int by, uint8_t* smem, co
           const uint32_t sb = sxs[q * kSS + kb];
 #pragma unroll
           for (int mt = 0; mt < 4; mt++)
-            mma_e2m1_e4m3(acc[mt][nt], A[mt][0], A[mt][1], A[mt][2], A[mt][3], b0, b1, sa[mt], sb);
+            gk::mma_e2m1_e4m3(acc[mt][nt], A[mt][0], A[mt][1], A[mt][2], A[mt][3], b0, b1, sa[mt], sb);
         }
       }
     }
   }
-  cp_async_wait<0>();
+  gk::cp_wait<0>();
   __syncthreads();  // the stages are free: stage y per warp (16 pairs × 64 dims at a time), then the chains
   float* ysw = reinterpret_cast<float*>(smem) + warp * 16 * kYS;
   const int col = 256 * by + 64 * rq;

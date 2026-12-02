@@ -9,10 +9,10 @@ Reads model.safetensors.index.json + every shard header and writes one row per t
   layer   decoder layer, -1 = model-global, mtp = the bundled DSpark draft (model.mtp.*)
   block   embed lm_head head hca dsa dsa_indexer hc dense router moe_proj shared expert mtp (a draft stage's tensors
           take mtp_<the target layer's block>, part "<stage>.<part>"; the draft's own tensors block mtp)
-  tp      TP=2 placement (engine/src/core/weights.cc):
+  tp      TP=2 placement, read by engine/src/core/weights.cc (the common loader; rules in weights.h). This table uses:
             rep  both ranks hold the whole tensor
-            col  dim 0 halved: rank r takes rows [r·N/2, (r+1)·N/2)
-            row  dim 1 halved (input side; packed FP4 bytes and scale columns halve with it)
+            col  dim 0 halved (d0): rank r takes rows [r·N/2, (r+1)·N/2)
+            row  dim 1 halved (d1; input side: packed bytes and scale columns halve with it)
             skip not loaded (none in this checkpoint)
 TP=2 plan (docs/design.md): attention heads, output groups and FFN intermediates split, everything that feeds both
 halves (q / kv down projections, compressor, indexer, routers, latent projections, mHC) replicated; o_proj and down

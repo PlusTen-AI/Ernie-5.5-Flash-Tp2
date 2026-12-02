@@ -47,6 +47,13 @@ __device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.laun
 __device__ __forceinline__ void l2_prefetch(const void* p, uint32_t bytes) {
   asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(p), "r"(bytes) : "memory");
 }
+// four 8 × 8 b16 matrices from shared memory (lane l gives row l & 7 of matrix l >> 3): r_i = matrix i's row g, cols 2t
+__device__ __forceinline__ void ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
+  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+               : "r"(s));
+}
 
 // ---- MMA ------------------------------------------------------------------------------------------------------------
 // D += A(16×16 bf16) · B(16×8 bf16): a0 = A[g][2t, 2t+1], a1 = A[g+8][…], a2 = A[g][2t+8, 2t+9], a3 = A[g+8][…];

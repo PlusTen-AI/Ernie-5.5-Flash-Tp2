@@ -1,13 +1,14 @@
 // Test binding for the format GEMM library (src/kernels/gemm, gemm.h; built by tests/bind/gemmlib_inst.cu): make from
 // host bytes, the activation quantization, a call (dec / prefill kind, ≤ 3 weights on one activation, any epilogue),
-// the path a call takes, the model switches, and ms per call (CUDA events around back-to-back calls; cold: rotating
-// over weight copies that exceed L2 several times).
+// the path a call takes, the model switches, a P900 pick forced (tools/tune.py), and ms per call (CUDA events around
+// back-to-back calls; cold: rotating over weight copies that exceed L2 several times).
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
 #include <algorithm>
 #include <vector>
 
+#include "core/tune.h"
 #include "kernels/gemm/gemm.h"
 
 namespace PLUS_NS {
@@ -20,7 +21,7 @@ std::vector<GemmLin> g_lin;
 GemmWs g_ws;
 
 GemmWs& ws() {
-  if (!g_ws.q) g_ws = gemm_ws_alloc(8192, 16384, 8192);
+  if (!g_ws.q) g_ws = gemm_ws_alloc(8192, 16384, 8192, size_t(256) << 20);  // (e8b split partials)
   return g_ws;
 }
 cudaStream_t cur() { return c10::cuda::getCurrentCUDAStream().stream(); }
@@ -50,14 +51,14 @@ void set_model(double glu_limit, bool gluq_dec, bool pf_mx2, bool pf_fb, bool pf
   m.glu_limit = float(glu_limit), m.gluq_dec = gluq_dec, m.pf_mx2 = pf_mx2, m.pf_fb = pf_fb, m.pf_fb2 = pf_fb2;
 }
 
-// (q uint8 [M, k], qs: fp8b fp32 [M, k/128], mxfp8_a8 uint8 [M, k/32], e8b int32 words [M, k/128])
+// (q uint8 [M, k], qs: fp8b fp32 [M, k/128], mxfp8_a8 uint8 [M, k/32], e8b uint8 [M, k/128])
 std::vector<torch::Tensor> act_quant(torch::Tensor x, int fmt) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.dim() == 2);
   x = x.contiguous();
   const int M = int(x.size(0)), k = int(x.size(1));
   auto q = torch::empty({M, k}, x.options().dtype(torch::kUInt8));
   auto qs = fmt == kGemmFp8b     ? torch::empty({M, k / 128}, x.options().dtype(torch::kFloat32))
-            : fmt == kGemmFp8e8 ? torch::empty({M, k / 128}, x.options().dtype(torch::kInt32))
+            : fmt == kGemmFp8e8 ? torch::empty({M, k / 128}, x.options().dtype(torch::kUInt8))
                                 : torch::empty({M, k / 32}, x.options().dtype(torch::kUInt8));
   gemm_act_quant(fmt, reinterpret_cast<const bf16*>(x.data_ptr()), k, M, k, q.data_ptr<uint8_t>(), k, qs.data_ptr(),
                  cur());
@@ -83,9 +84,8 @@ Call build(const std::vector<int64_t>& hs, const std::vector<int64_t>& epis, tor
     if (o.epi == kEpiGluQ) {
       const int d = L.n / 2;
       auto tq = torch::empty({M, d}, opt.dtype(torch::kUInt8));
-      auto ts = L.fmt == kGemmFp8b     ? torch::empty({M, d / 128}, opt.dtype(torch::kFloat32))
-                : L.fmt == kGemmFp8e8 ? torch::empty({M, d / 128}, opt.dtype(torch::kInt32))
-                                      : torch::empty({M, d / 32}, opt.dtype(torch::kUInt8));
+      auto ts = L.fmt == kGemmFp8b ? torch::empty({M, d / 128}, opt.dtype(torch::kFloat32))
+                                   : torch::empty({M, d / 32}, opt.dtype(torch::kUInt8));
       o.q = tq.data_ptr<uint8_t>(), o.qs = ts.data_ptr(), o.ldq = d;
       c.keep.push_back(tq), c.keep.push_back(ts);
     } else {
@@ -130,7 +130,8 @@ double bench(int kind, std::vector<int64_t> hs, std::vector<int64_t> epis, torch
       if (c > 0) {
         const GemmLin& o = g_lin.at(h);
         const size_t wb = size_t(o.npad / 16) * (o.k / 32) * 512;
-        const size_t sb = o.fmt == kGemmMxfp8A8 ? size_t(o.npad / 16) * (o.k / 32) * 16 : size_t(o.npad / 16) * (o.k / 128) * 4;
+        const size_t sb = o.fmt == kGemmMxfp8A8 ? size_t(o.npad / 16) * (o.k / 32) * 16
+                                                : size_t(o.npad / 16) * (o.k / 128) * (o.fmt == kGemmFp8e8 ? 1 : 4);
         C10_CUDA_CHECK(cudaMalloc(&L.w, wb));
         C10_CUDA_CHECK(cudaMalloc(&L.s, sb));
         C10_CUDA_CHECK(cudaMemcpy(L.w, o.w, wb, cudaMemcpyDeviceToDevice));
@@ -174,4 +175,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bench", &bench, py::arg("kind"), py::arg("hs"), py::arg("epis"), py::arg("x"), py::arg("M"), py::arg("iters"),
         py::arg("cold"));
   m.def("test_pf_cfg", &gemm_test_pf_cfg);
+  m.def("tune_force", [](int fam, int v) { tune::g_force[fam] = v; });  // tools/tune.py (P900)
 }

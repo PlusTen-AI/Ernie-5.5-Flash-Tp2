@@ -275,10 +275,13 @@ inline int tiles_of(const Lin* const* Ls, int n) {
 // warps a CTA: P115 — one when every warp chain gets its own CTA in one wave (2 an SM) and the clusters are ≤ 2 CTAs;
 // P165 lin_small2 — two when one-warp CTAs would need a second wave but two-warp ones fit one (the whole router /
 // compressor at 17–32 rows: 64 tiles × 2 splits); else lin_kernel's 4 (measured: indexer k, 12 tiles × 8 splits, one-warp
-// CTAs 12.4 → 14.4 µs; two warps a CTA no better on the router pairs)
-inline int warps_of(const Lin* const* Ls, int n) {
+// CTAs 12.4 → 14.4 µs; two warps a CTA no better on the router pairs). P900 tune: the model's table before P115 / P165.
+inline int warps_of(const Lin* const* Ls, int n, int M) {
   if (g_warps) return g_warps;
   if (!patch::on(patch::lin_small) || Ls[0]->split > 2) return 4;
+  int rows = 0;
+  for (int i = 0; i < n; i++) rows += Ls[i]->n;
+  if (const int t = tune::pick(tune::kLinDec, fmt_of(*Ls[0]), rows, Ls[0]->k, 0, M, patch::on(patch::tune)); t > 0) return t;
   const int chains = tiles_of(Ls, n) * Ls[0]->split;  // warp chains (16-row tile × K split)
   if (chains <= 2 * g_sms) return 1;
   if (chains <= 4 * g_sms && patch::on(patch::lin_small2)) return 2;  // P165
@@ -318,7 +321,7 @@ template <bool F32>
 void forward_parts_x(const Lin* const* Ls, void* const* ys, const int* ldy, const bf16* const* xs, int n, int M,
                      cudaStream_t s) {
   const Lin& L0 = *Ls[0];
-  const int f = fmt_of(L0), ck = ck_of(L0, f), w = warps_of(Ls, n);
+  const int f = fmt_of(L0), ck = ck_of(L0, f), w = warps_of(Ls, n, M);
   Args a{};
   a.np = n, a.M = M, a.K = L0.k, a.KB = L0.k / 32, a.kb_split = L0.k / 32 / L0.split;
   for (int i = 0; i < n; i++) {

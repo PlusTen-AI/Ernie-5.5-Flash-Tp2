@@ -114,14 +114,14 @@ __global__ void __launch_bounds__(512) k_pre(const bf16* __restrict__ kv, int ld
 #pragma unroll 16
         for (int t = 0; t < kRatio; t++) cv += S.sc[t][tid] * S.kv[t][tid];
         S.cv[tid] = cv;
-        const float ss = warp_sum(cv * cv);
+        const float ss = gk::warp_sum(cv * cv);
         if ((tid & 31) == 0) __stcg(xs + (size_t)r * 16 + 2 * x + (tid >> 5), ss);
       }
       asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
       asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
       if (tid < 32) {  // k_compress's second level over the 16 warp sums, every CTA alike
         float v = tid < 16 ? __ldcg(xs + (size_t)r * 16 + tid) : 0.f;
-        v = warp_sum(v);
+        v = gk::warp_sum(v);
         if (tid == 0) S.red[0] = v;
       }
       __syncthreads();

@@ -11,6 +11,7 @@
 #include <functional>
 #include <vector>
 
+#include "core/step.h"  // StepInputs
 #include "kernels/sample/sample.h"
 
 namespace PLUS_NS {
@@ -91,6 +92,18 @@ struct SpecTarget {
                      const std::vector<int>& keep)> commit;
   std::function<void(const std::vector<SpecSeq*>&)> draft;  // drafts at the new anchors
   std::function<void(const std::vector<int>&)> emitted;     // a sequence's emitted tokens (optional)
+  // the drafts each sequence's round verifies (optional; null: round()'s rule — the cap, then the gate): the model's
+  // own rule in place of it, a stopping time of the drafts (from the drafts' confidences, the caps, its cost tables)
+  std::function<std::vector<int>(const std::vector<SpecSeq*>&)> lengths;
+  // P019 sparse_logits (optional; null: every verify gives full rows). A verify run while Spec::sparse is true may
+  // leave each rank's vocab-half top candidates instead of all-gathering the full rows: cands() after it → the records
+  // [2][M][kSparseRec] (kernels/sample), or null when it gathered the full rows after all. full(): that verify's full
+  // rows now ([M][V]: a row the records cannot decide). halves(rows, n): n rows [n][V] holding this rank's vocab half in
+  // their first V/2 floats (a sparse drafter's q rows) made full in place. A target with these hooks applies the
+  // round's penalties itself, inside its verify before the candidates (Spec::pen_rows while pen_on).
+  std::function<const SparseCand*()> cands;
+  std::function<const float*()> full;
+  std::function<void(float* rows, int n)> halves;
 };
 
 class Spec {
@@ -109,24 +122,38 @@ class Spec {
   SpecStats stats;
   std::vector<int> verified;  // the last round's (or copy round's) verified drafts per sequence, in its order
 
-  // prob drafts: per slot how its current drafts were drawn (prob: from q with these parameters), their q rows
+  // prob drafts: per slot how its current drafts were drawn (prob: from q with these parameters — the round's temp /
+  // top_p / top_k; mp: the min_p of the draws, spec_accept's q_min_p), their q rows; sparse (P019): drawn from
+  // candidate records — their records in qc, this rank's vocab half in each qs row's first V/2 floats
   struct QDraw {
     bool prob = false;
     float t = 0.f, tp = 1.f, mp = 0.f;
     int tk = 0;
+    bool sparse = false;
   };
   std::vector<QDraw> qd;
-  float* qs = nullptr;  // [slots][ndraft][V] fp32 (allocated on first use: qs_alloc)
+  float* qs = nullptr;       // [slots][ndraft][V] fp32 (allocated on first use: qs_alloc)
+  SparseCand* qc = nullptr;  // [slots][ndraft][2][kSparseRec] (qs_alloc)
   void qs_alloc();
   SpecRule rule;        // P684's thresholds (the drafter reads them when the patch is on)
+  // MODEL: the seeds of a sequence's first draw and copy-round draws (q.seed ^ xr_first) and of the accept draws
+  // (q.seed ^ xr_acc) — an engine whose earlier release keyed these streams apart keeps them
+  uint64_t xr_first = 0, xr_acc = 0;
+  // P019 (SpecTarget::cands): true while a verify may leave records; pen_on while it applies the round's penalties
+  // itself — pen_rows on its logit rows (x [R][ld], this rank's vocabulary part [off, off + Vb))
+  bool sparse = false, pen_on = false;
+  void pen_rows(float* x, int ld, int off, int Vb, int R, cudaStream_t s) const;
 
  private:
   int S_, LR_, ND_, V_;
   cudaStream_t s_;
-  float *q_, *a_temp_, *a_topp_, *a_minp_, *s_prob_;
+  float *q_, *a_temp_, *a_topp_, *a_minp_, *a_qminp_, *s_prob_;
   int *a_topk_, *a_next_, *a_nacc_, *a_pst_, *a_qst_, *a_dr_, *a_ntok_;
   uint64_t *a_seed_, *a_ctr_;
   PenSeq* a_pen_;
+  SparseCand* qcb_;  // P019: a round's draft records in q_start order [2][rows]
+  int pen_B_ = 0;
+  StepInputs in_;    // the per-call arrays above (a_temp_ … a_ntok_) in one block, sent as one pinned copy
   cudaEvent_t ev_[5];
   void time_round(int B, int M);
 };

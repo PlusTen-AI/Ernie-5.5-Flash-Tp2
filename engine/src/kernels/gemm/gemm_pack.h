@@ -14,7 +14,8 @@ struct SplitRule {
   int unit, smax, min_ctas;
 };
 constexpr SplitRule kSplitG{128, 8, 96};   // fp8b / mxfp8_a8 (GLM): 128-k groups, ≤ 8 (one thread-block cluster)
-constexpr SplitRule kSplitE8{256, 8, 96};  // e8b: ERNIE's 256-k units (its own rule takes ≤ 16), ≤ 8 (one cluster)
+constexpr SplitRule kSplitE8{256, 16, 96};  // e8b (ERNIE's): 256-k units, ≤ 16 (dec / mid run ≤ 8 as a cluster, the base
+                                             // kernel and the prefill schedules any)
 inline int pick_split(int npad, int k, SplitRule r) {
   const int ctas = npad / 64, units = k / r.unit;
   int best = 1;
@@ -29,7 +30,7 @@ inline int pick_split(int npad, int k, SplitRule r) {
 // The lane's 16-byte word of one k32 block of a 16-row tile: lane (g = lane >> 2, t = lane & 3), ra / rb = the block's
 // 32 bytes of rows 16T + g / 16T + g + 8 (nullptr: a padding row, left zero).
 //   kPackNat: the m16n8k32 A operand in the natural slot order — a0 = ra[4t …], a1 = rb[4t …], a2 = ra[16+4t …],
-//             a3 = rb[16+4t …] (fp8b, e8b, ERNIE's f8)
+//             a3 = rb[16+4t …] (fp8b, e8b)
 //   kPackMx : the slot permutation of mxfp8_a8 — a0 = ra[8t …], a1 = rb[8t …], a2 = ra[8t+4 …], a3 = rb[8t+4 …]
 enum PackLayout : int { kPackNat = 0, kPackMx = 1 };
 inline void pack_lane(int layout, const uint8_t* ra, const uint8_t* rb, int t, uint8_t* o) {
@@ -38,7 +39,7 @@ inline void pack_lane(int layout, const uint8_t* ra, const uint8_t* rb, int t, u
   if (rb) std::memcpy(o + 4, rb + c0, 4), std::memcpy(o + 12, rb + c1, 4);
 }
 
-// A block scale that must be a positive power of two (an e8b / ERNIE f8 weight) as its UE8M0 byte; false: it is not.
+// A block scale that must be a positive power of two (an e8b weight) as its UE8M0 byte; false: it is not.
 inline bool pow2_e8(float f, uint8_t& e) {
   uint32_t b;
   std::memcpy(&b, &f, 4);
