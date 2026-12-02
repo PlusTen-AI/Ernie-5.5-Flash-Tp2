@@ -125,9 +125,11 @@ __device__ __forceinline__ int warp_find(int n, int& need, F c) {
 // 1024 bins at a time (the upper half of bits 20 … 10 first, then — if the need is not reached there — the lower
 // half: one more pass over the logits), level 3's 1024 counts 32-bit; the same exact counts, the same bins → the same
 // list. Not WIDE: P091's code as it was.
+// rec (P240 dsa_sel_rec; null: none): the listed keys' selection records too — rec[i] = {key, its position} for list
+// entry i < kIdxTop (the order key of the logit, as dsa_cand's; position = dsa_pos(local row, rank))
 template <int U, bool WIDE>  // float4 loads in flight per lane
 __device__ __forceinline__ void select_rest(const float* lg, int ncand, int p, uint32_t b1, int need, uint32_t* h,
-                                            int* out) {
+                                            int* out, DsaCand* rec, int rrank) {
   const p046::Grp<1> G{int(threadIdx.x & 31), 32};
   const int step = 4 * U * 32;
   uint32_t b2 = 0;
@@ -187,6 +189,7 @@ __device__ __forceinline__ void select_rest(const float* lg, int ncand, int p, u
     uint32_t* pk = h;
     int* pp = reinterpret_cast<int*>(h + kPCap);
     int* T = reinterpret_cast<int*>(h + 2 * kPCap);
+    uint32_t* TK = h + 3 * kPCap;  // (P240: the taken members' keys beside T)
     __syncwarp();  // h's counts read by every lane
     int nd = 0, npd = 0;
     for (int i0 = 0; i0 < ncand; i0 += step) {
@@ -214,7 +217,10 @@ __device__ __forceinline__ void select_rest(const float* lg, int ncand, int p, u
         int pos = nd + pre[k];
 #pragma unroll
         for (int j = 0; j < 4; j++)
-          if (i + j < ncand && (u[k][j] >> 10) > pre22) out[pos++] = i + j;
+          if (i + j < ncand && (u[k][j] >> 10) > pre22) {
+            if (rec) rec[pos] = DsaCand{u[k][j], dsa_pos(i + j, rrank)};
+            out[pos++] = i + j;
+          }
         nd += ttot[k];
       }
       if (__any_sync(0xffffffffu, anyp)) {
@@ -244,7 +250,10 @@ __device__ __forceinline__ void select_rest(const float* lg, int ncand, int p, u
         tk = rank < need;
       }
       const unsigned bt = __ballot_sync(0xffffffffu, tk);
-      if (tk) T[nT + __popc(bt & ((1u << G.rank) - 1))] = pp[e];
+      if (tk) {
+        const int at = nT + __popc(bt & ((1u << G.rank) - 1));
+        T[at] = pp[e], TK[at] = pk[e];
+      }
       nT += __popc(bt);
     }
     __syncwarp();
@@ -260,19 +269,28 @@ __device__ __forceinline__ void select_rest(const float* lg, int ncand, int p, u
       return lo;
     };
     const int slast = nd > 0 ? below(out[nd - 1]) : 0;
-    for (int j = slast + G.rank; j < nT; j += 32) out[j + nd] = T[j];
+    for (int j = slast + G.rank; j < nT; j += 32) {
+      out[j + nd] = T[j];
+      if (rec) rec[j + nd] = DsaCand{TK[j], dsa_pos(T[j], rrank)};
+    }
     for (int c0 = (nd - 1) & ~31; c0 >= 0; c0 -= 32) {
       const int i = c0 + G.rank;
       int d = 0, sd = 0, sp = 0;
+      DsaCand dr{};
       if (i < nd) {
         d = out[i];
+        if (rec) dr = rec[i];
         sd = below(d);
         sp = i > 0 ? below(out[i - 1]) : 0;
       }
       __syncwarp();
       if (i < nd) {
         out[i + sd] = d;
-        for (int j = sp; j < sd; j++) out[j + i] = T[j];
+        if (rec) rec[i + sd] = dr;
+        for (int j = sp; j < sd; j++) {
+          out[j + i] = T[j];
+          if (rec) rec[j + i] = DsaCand{TK[j], dsa_pos(T[j], rrank)};
+        }
       }
       __syncwarp();
     }
@@ -337,7 +355,10 @@ __device__ __forceinline__ void select_rest(const float* lg, int ncand, int p, u
       int pos = base + pre[k];
 #pragma unroll
       for (int j = 0; j < 4; j++)
-        if (take[k][j]) out[pos++] = i + j;
+        if (take[k][j]) {
+          if (rec) rec[pos] = DsaCand{u[k][j], dsa_pos(i + j, rrank)};
+          out[pos++] = i + j;
+        }
       base += ttot[k];
     }
   }
@@ -346,27 +367,33 @@ __device__ __forceinline__ void select_rest(const float* lg, int ncand, int p, u
 
 template <int U>  // (out of line: the 16-bit path's code stays as it was)
 __device__ __noinline__ void select_rest_wide(const float* lg, int ncand, int p, uint32_t b1, int need, uint32_t* h,
-                                              int* out) {
-  select_rest<U, true>(lg, ncand, p, b1, need, h, out);
+                                              int* out, DsaCand* rec, int rrank) {
+  select_rest<U, true>(lg, ncand, p, b1, need, h, out, rec, rrank);
 }
 
 // one warp selects its row: lg[0 … ncand) logits, hg the row's complete 11-bit prefix counts (global, 32-bit), h the
 // row's 4 KB of shared memory; out: list row. Level 1 from hg, then select_rest (WIDE only when the threshold's bin
 // has ≥ 65536 members — never with fewer than 65536 candidates)
 template <int U>
-__device__ __noinline__ void select_row(const float* lg, int ncand, int p, const int* hg, uint32_t* h, int* out) {
+__device__ __noinline__ void select_row(const float* lg, int ncand, int p, const int* hg, uint32_t* h, int* out,
+                                        DsaCand* rec, int rrank) {
   int need = kIdxTop;
   const uint32_t b1 = warp_find(kBins, need, [&](int b) { return __ldcg(hg + b); });
-  if (__ldcg(hg + b1) <= 0xFFFF) select_rest<U, false>(lg, ncand, p, b1, need, h, out);
-  else select_rest_wide<U>(lg, ncand, p, b1, need, h, out);
+  if (__ldcg(hg + b1) <= 0xFFFF) select_rest<U, false>(lg, ncand, p, b1, need, h, out, rec, rrank);
+  else select_rest_wide<U>(lg, ncand, p, b1, need, h, out, rec, rrank);
 }
 
 // grid: ⌈n / 8⌉ row groups × ks_n key splits of kr keys (split fastest). Warp w: row r0 + 8·grp + w over the CTA's
 // keys. lg [n][ldl] fp32; hist [n][2048] (zero on entry, zeroed again by the selecting CTA); ctr per group (zero, reset).
+// P240 dsa_sel_rec (rec non-null; the position split, meta = the select's view, gmeta = the rows' own): the rows'
+// selection records too, rec [call rows][2][kIdxTop] at [row][c.rank] — dsa_cand's records bit for bit: a selecting
+// row's 2048 listed keys (select_rest), and a row with ≤ kIdxTop own candidates but more than kIdxTop in all (its
+// records: every own candidate, whose logits it then computes as a selecting row's — counts discarded)
 __global__ void __launch_bounds__(256, 2)
     k_select(const uint8_t* __restrict__ qf4, const uint8_t* __restrict__ qs, const float* __restrict__ wts,
              const RowMeta* __restrict__ meta, DsaCache c, int row0, int n, int ks_n, int kr, int ldl, float* lg,
-             int* hist, int* ctr, int* list, int* cnt) {
+             int* hist, int* ctr, int* list, int* cnt, const RowMeta* __restrict__ gmeta = nullptr,
+             DsaCand* rec = nullptr) {
   extern __shared__ __align__(16) uint8_t smraw[];
   Smem& S = *reinterpret_cast<Smem*>(smraw);
   constexpr int NT = 32 * RPC;
@@ -376,14 +403,16 @@ __global__ void __launch_bounds__(256, 2)
   const bool rowok = ri < n;
   const RowMeta mt = meta[rowok ? r : row0];
   const int ncand = rowok ? mt.pos - kWindow + 1 : 0;
-  const bool work = rowok && ncand > kIdxTop;
+  // a row with logits to compute: it selects, or (P240) its own candidates are its records
+  auto busy = [&](int rr) {
+    const int nc = meta[row0 + rr].pos - kWindow + 1;
+    return nc > kIdxTop || (rec && nc > 0 && gmeta[row0 + rr].pos - kWindow + 1 > kIdxTop);
+  };
+  const bool work = rowok && busy(ri);
   int kmax = 0;
   for (int i = 0; i < RPC; i++) {
     const int rr = grp * RPC + i;
-    if (rr < n) {
-      const int nc = meta[row0 + rr].pos - kWindow + 1;
-      if (nc > kIdxTop) kmax = max(kmax, nc);
-    }
+    if (rr < n && busy(rr)) kmax = max(kmax, meta[row0 + rr].pos - kWindow + 1);
   }
   const int kc0 = ks * kr, kc1 = min(kmax, kc0 + kr);
   for (int i = tid; i < RPC * kBins / 2; i += NT) (&S.hist[0][0])[i] = 0;
@@ -423,7 +452,7 @@ __global__ void __launch_bounds__(256, 2)
     int slot = -1;
     for (int i = 0; i < RPC; i++) {
       const int rr = grp * RPC + i;
-      if (rr < n && !(done >> i & 1) && meta[row0 + rr].pos - kWindow + 1 > kIdxTop) {
+      if (rr < n && !(done >> i & 1) && busy(rr)) {
         slot = meta[row0 + rr].slot;
         break;
       }
@@ -601,11 +630,18 @@ __global__ void __launch_bounds__(256, 2)
   if (!rowok) return;
   int* out = list + (size_t)r * kMaxKeys;
   int* hg = hist + (size_t)ri * kBins;
+  DsaCand* rc = rec ? rec + ((size_t)r * 2 + c.rank) * kIdxTop : nullptr;
   if (ncand <= kIdxTop) {
     for (int i = lane; i <= mt.pos; i += 32) out[i] = i;
     if (lane == 0) cnt[r] = mt.pos + 1;
+    if (work) {  // (P240) every own candidate, in order; its counts unused
+      for (int i = lane; i < ncand; i += 32) rc[i] = DsaCand{okey(__ldcg(lrow + i)), dsa_pos(i, c.rank)};
+      const char* lb = reinterpret_cast<const char*>(lrow);
+      for (int i = lane; i < (ncand * 4 + 127) / 128; i += 32) discard_l2(lb + (size_t)i * 128);
+      for (int i = lane; i < kBins; i += 32) hg[i] = 0;
+    }
   } else {
-    select_row<8>(lrow, ncand, mt.pos, hg, hrow, out);
+    select_row<8>(lrow, ncand, mt.pos, hg, hrow, out, rc, c.rank);
     if (lane == 0) cnt[r] = kIdxTop + kWindow;
     const char* lb = reinterpret_cast<const char*>(lrow);
     for (int i = lane; i < (ncand * 4 + 127) / 128; i += 32) discard_l2(lb + (size_t)i * 128);
@@ -634,9 +670,11 @@ inline void bufs(size_t rows, int*& hist, int*& ctr, int*& bnd, cudaStream_t s) 
   hist = h, ctr = c, bnd = c + nh;
 }
 
-// false: not handled here (decode-size M, or — P142 dsa_select_wide off — rows with ≥ 65536 candidates)
+// false: not handled here (decode-size M, or — P142 dsa_select_wide off — rows with ≥ 65536 candidates). rec / gmeta
+// (P240): the selection records too (k_select)
 inline bool run(const uint8_t* qf4, const uint8_t* qs, const float* wts, const RowMeta* meta, DsaCache c, int M,
-                int max_pos, int* list, int* cnt, float* ws, size_t ws_bytes, cudaStream_t s) {
+                int max_pos, int* list, int* cnt, float* ws, size_t ws_bytes, cudaStream_t s,
+                const RowMeta* gmeta = nullptr, DsaCand* rec = nullptr) {
   const int maxc = max_pos - kWindow + 1;
   if (M < 32 || (maxc > 65535 && !e55::patch::on(e55::patch::dsa_select_wide))) return false;
   const int ldl = std::max(64, maxc + 63) / 64 * 64;
@@ -655,7 +693,7 @@ inline bool run(const uint8_t* qf4, const uint8_t* qs, const float* wts, const R
   for (int r0 = 0; r0 < M; r0 += pass) {
     const int n = std::min(pass, M - r0);
     k_select<<<((n + RPC - 1) / RPC) * ks_n, 32 * RPC, sizeof(Smem), s>>>(qf4, qs, wts, meta, c, r0, n, ks_n, kr, ldl, ws,
-                                                                         hist, ctr, list, cnt);
+                                                                         hist, ctr, list, cnt, gmeta, rec);
     CUDA_CHECK(cudaGetLastError());
   }
   return true;

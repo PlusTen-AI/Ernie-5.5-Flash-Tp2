@@ -9,6 +9,11 @@ whole cache (one real DSA layer's W_UK / W_UV / sink / norms, rank 0's heads; ra
   3. attention: decode — both ranks' f32 partials merged (dsa_merge_lat) vs the whole cache's attention (bf16 ulps);
      prefill — bf16 partials + lse through W_UV, dsa_merge_v vs W_UV of the whole cache's attention
   4. every attention kernel's partials (patches off / on) and every select's records bitwise equal
+  5. P240 dsa_sel_rec: the records the prefill selects write themselves (+ dsa_cand's small-rows pass after P153) =
+     the local select + dsa_cand's, bitwise, and the same lists; P242 dsa_vha_q: the FP8 bytes / scales = act_quant's
+     (group 128, its arithmetic in torch) on dsa_vha_gate's bf16 output
+--prof: ms per call of the prefill selection stages at 2048-row lanes (@128K, and @0's mixed lane 4096 … 6143): local
+select + dsa_cand vs the select writing the records (P240), dsa_sel_merge, dsa_vha_gate vs P242 (warm, mean of 5)
 Rows: decode-sized and prefill-sized calls, rows with ≤ 2048 candidates mixed with selecting rows, several slots, and
 a long history (≥ 131072 local candidates: the long-context select)."""
 import argparse
@@ -27,6 +32,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True)
 ap.add_argument("--layer", type=int, default=7)
 ap.add_argument("--only", default="")
+ap.add_argument("--prof", action="store_true")
 a = ap.parse_args()
 m = ext.load("dsa", ["src/kernels/attn/dsa.cu", "src/model/patches.cc", "tests/bind/dsa_peak.cu"],
              log=os.environ.get("E55_BUILD_LOG"))
@@ -51,7 +57,8 @@ W = dict(wuk=kvd[:, :192, :].transpose(1, 2).contiguous().bfloat16(), wuv=kvd[:,
 INV = m.inv8()
 WS = torch.empty(1 << 28, dtype=torch.float32, device=dev)
 DSA_PATCHES = ["dsa_attn_fast", "dsa_select_fast", "dsa_attn_ws", "dsa_select_pf", "dsa_attn_pf", "dsa_attn_ep",
-               "dsa_select_long", "dsa_select_wide", "dsa_sel_v32", "dsa_bmm_dec", "dsa_bmm_pf", "dsa_bmm_f8"]
+               "dsa_select_long", "dsa_select_wide", "dsa_sel_v32", "dsa_bmm_dec", "dsa_bmm_pf", "dsa_bmm_f8",
+               "dsa_sel_rec", "dsa_vha_q"]
 
 
 def nloc(n, r):
@@ -146,6 +153,7 @@ def run_case(name, seqs, seed=0, prefill=False):
     m.q_pe(rr["q"], meta, INV, q576)
     m.bmm(rr["q"], 0, 8192, 256, W["wuk"], 32, 512, 192, M, q576, 0, 32 * 576, 576)
     res = {}
+    rec_q = []
     for on in (False, True):
         set_all(on)
         lf = torch.full((M, 2176), -1, dtype=torch.int32, device=dev)
@@ -158,7 +166,15 @@ def run_case(name, seqs, seed=0, prefill=False):
             lr = torch.full((M, 2176), -1, dtype=torch.int32, device=dev)
             cr = torch.zeros(M, dtype=torch.int32, device=dev)
             m.select(qf4, qs, wts, sm, *loc_c[r], int(sm[:, 0].max()), lr, cr, WS)
-            m.cand(qf4, qs, wts, meta, *loc_c[r], lr, cd, r)
+            m.cand(qf4, qs, wts, meta, *loc_c[r], lr, cd, r, False)
+            if on:  # 5. P240: the select writing the records (+ the small rows' dsa_cand after P153)
+                lq = torch.full((M, 2176), -1, dtype=torch.int32, device=dev)
+                cq = torch.zeros(M, dtype=torch.int32, device=dev)
+                cdq = torch.zeros(M, 2, 2048, 2, dtype=torch.int32, device=dev)
+                code = m.select_rec(qf4, qs, wts, sm, meta, *loc_c[r], r, int(sm[:, 0].max()), lq, cq, WS, cdq)
+                if code != 1:
+                    m.cand(qf4, qs, wts, meta, *loc_c[r], lq, cdq, r, code == 2)
+                rec_q.append((r, code, lq, cq, cdq, lr, cr))
         own, oc, c2 = [], [], []
         for r in (0, 1):
             lr = torch.full((M, 2176), -1, dtype=torch.int32, device=dev)
@@ -209,6 +225,16 @@ def run_case(name, seqs, seed=0, prefill=False):
         for j, i in enumerate(rows_rec):
             okc &= torch.equal(A["cd"][i, r, :K[j]], Bq["cd"][i, r, :K[j]])
     check(okc, "records (local select + dsa_cand): patches off = on")
+    if rec_q:  # 5. P240
+        okr = okl = True
+        for r, code, lq, cq, cdq, lr, cr in rec_q:
+            okl &= torch.equal(lq, lr) and torch.equal(cq, cr)
+            for i in rows_rec:
+                K = min(nloc(pos[i] - 127, r), 2048)
+                okr &= torch.equal(cdq[i, r, :K], Bq["cd"][i, r, :K])
+        codes = sorted(set(x[1] for x in rec_q))
+        check(okl and okr, f"P240 records written by the select (codes {codes}) = local select + dsa_cand, bitwise; "
+                           f"the same lists")
     okp = True
     for r in (0, 1):
         for i in range(M):
@@ -246,6 +272,106 @@ def run_case(name, seqs, seed=0, prefill=False):
     torch.cuda.synchronize()
 
 
+def act_quant_ref(y):  # kernels/gemm/fp8.cu k_act_quant (group 128) in torch: e4m3 bytes, UE8M0 scales
+    M, K = y.shape
+    v = y.float().view(M, K // 128, 128)
+    am = torch.clamp(v.abs().amax(-1), min=1e-10)
+    b = (am / torch.full_like(am, 448.0)).view(torch.int32)  # (a tensor divisor: IEEE division, as the kernel's)
+    e = ((b >> 23) & 0xFF) + ((b & 0x7FFFFF) != 0).int()
+    sc = ((254 - e) << 23).view(torch.float32)
+    q = (v * sc[..., None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    return q.view(M, K), e.to(torch.uint8)
+
+
+def vha_q_case():
+    print("[split] P242 dsa_vha_q: FP8 bytes vs act_quant of dsa_vha_gate", flush=True)
+    g = torch.Generator(device=dev).manual_seed(11)
+    V = torch.randn(32, 16, generator=g, device=dev) * 0.3
+    ok = True
+    for M in (17, 64, 2048):
+        o = (torch.randn(M, 8192, generator=g, device=dev) * 2).bfloat16()
+        z = torch.randn(M, 16, 256, generator=g, device=dev) * 0.5
+        gate = torch.rand(M, 8192, generator=g, device=dev).bfloat16()
+        gate[0, :128] = 0  # a group of zeros (amax at the eps)
+        y = torch.zeros(M, 8192, dtype=torch.bfloat16, device=dev)
+        m.patch("dsa_vha_fast", True)
+        m.vha_gate(o, z, V, gate, y)
+        q, qs = u8(M, 8192), u8(M, 64)
+        m.patch("dsa_vha_q", True)
+        ran = m.vha_gate_q(o, z, V, gate, q, qs)
+        qr, sr = act_quant_ref(y)
+        ok &= ran and torch.equal(q, qr) and torch.equal(qs, sr)
+    m.patch("dsa_vha_q", False)
+    ok &= not m.vha_gate_q(o, z, V, gate, q, qs)
+    check(ok, "P242: bytes and scales = act_quant(dsa_vha_gate) at M 17 / 64 / 2048 (patch off: not run)")
+
+
+def prof_case():
+    import time
+    set_all(True)
+    g = torch.Generator(device=dev).manual_seed(21)
+
+    def tm(f, n=5):
+        f()
+        torch.cuda.synchronize()
+        t = time.time()
+        for _ in range(n):
+            f()
+        torch.cuda.synchronize()
+        return 1e3 * (time.time() - t) / n
+
+    for nm, p0 in (("@128K lane", 131072), ("@0 lane 4096…6143", 4096)):
+        n = 2048
+        lctx = nloc(p0 + n, 0) + 256
+        loc_c = [(u8(1, lctx, 656), u8(1, lctx, 68)) for _ in range(2)]
+        for h0 in range(0, p0, 8192):
+            hn = min(8192, p0 - h0)
+            rr, mt = rand_rows(hn, g), meta_of([(0, h0, hn)])
+            for r in (0, 1):
+                m.idx_prep_s(rr["kw"], rr["qi"], W["knw"], W["knb"], mt, INV, *loc_c[r], u8(hn, 4096), u8(hn, 256),
+                             torch.zeros(hn, 64, device=dev), r)
+        meta = meta_of([(0, p0, n)])
+        rr = rand_rows(n, g)
+        qf4, qs, wts = u8(n, 4096), u8(n, 256), torch.zeros(n, 64, device=dev)
+        for r in (0, 1):
+            m.idx_prep_s(rr["kw"], rr["qi"], W["knw"], W["knb"], meta, INV, *loc_c[r], qf4, qs, wts, r)
+        pos = meta[:, 0].tolist()
+        cd = torch.zeros(n, 2, 2048, 2, dtype=torch.int32, device=dev)
+        res = {}
+        for r in (0, 1):
+            sm = meta.clone()
+            sm[:, 0] = torch.tensor([nloc(p - 127, r) + 127 for p in pos], dtype=torch.int32, device=dev)
+            smax = int(sm[:, 0].max())
+            lr = torch.full((n, 2176), -1, dtype=torch.int32, device=dev)
+            cr = torch.zeros(n, dtype=torch.int32, device=dev)
+            m.patch("dsa_sel_rec", False)
+            t_sel = tm(lambda: m.select(qf4, qs, wts, sm, *loc_c[r], smax, lr, cr, WS))
+            t_cand = tm(lambda: m.cand(qf4, qs, wts, meta, *loc_c[r], lr, cd, r, False))
+            m.patch("dsa_sel_rec", True)
+            t_rec = tm(lambda: m.select_rec(qf4, qs, wts, sm, meta, *loc_c[r], r, smax, lr, cr, WS, cd))
+            res[r] = (t_sel, t_cand, t_rec)
+        lo, co, c2 = (torch.full((n, 2176), -1, dtype=torch.int32, device=dev), torch.zeros(n, dtype=torch.int32, device=dev),
+                      torch.zeros(n, 2, dtype=torch.int32, device=dev))
+        t_mg = tm(lambda: m.sel_merge(cd, meta, 0, lo, co, c2))
+        t_sel, t_cand, t_rec = res[0]
+        print(f"[prof] {nm} ({n} rows, rank 0): select {t_sel:.3f} + dsa_cand {t_cand:.3f} = {t_sel + t_cand:.3f} ms · "
+              f"P240 select with records {t_rec:.3f} ms · dsa_sel_merge {t_mg:.3f} ms", flush=True)
+    n = 2048
+    o = torch.randn(n, 8192, device=dev).bfloat16()
+    z = torch.randn(n, 16, 256, device=dev)
+    V = torch.randn(32, 16, device=dev)
+    gate = torch.rand(n, 8192, device=dev).bfloat16()
+    y = torch.zeros(n, 8192, dtype=torch.bfloat16, device=dev)
+    q, qs = u8(n, 8192), u8(n, 64)
+    t_v = tm(lambda: m.vha_gate(o, z, V, gate, y))
+    t_q = tm(lambda: m.vha_gate_q(o, z, V, gate, q, qs))
+    print(f"[prof] {n} rows: dsa_vha_gate (P047) {t_v:.3f} ms (+ act_quant launch) · P242 dsa_vha_q {t_q:.3f} ms", flush=True)
+
+
+if a.prof:
+    prof_case()
+    sys.exit(0)
+
 CASES = [
     ("dec1 short", [(0, 700, 1)], 1),
     ("dec8 9.4K", [(0, 9465, 8)], 2),
@@ -254,10 +380,13 @@ CASES = [
     ("pf 512 @16K", [(0, 16384, 512)], 5),
     ("dec4 270K", [(0, 270000, 4)], 6),
     ("pf 64 270K", [(0, 270100, 64)], 7),
+    ("pf 270K + 2.5K mixed", [(0, 270100, 40), (1, 2300, 64)], 8),
 ]
 for nm, sq, sd in CASES:
     if a.only and not any(x in nm for x in a.only.split(",")):
         continue
     run_case(nm, sq, sd)
+if not a.only or "vha_q" in a.only:
+    vha_q_case()
 print(f"[split] {'ALL OK' if not fails else 'FAILED: ' + '; '.join(fails)}", flush=True)
 sys.exit(1 if fails else 0)

@@ -1037,13 +1037,17 @@ int Engine::attn_hca_b(Layer& l, int il, const Lane& ln, bool async) {
 //              groups; the partials (o / l bf16, lse) through W_UV of both groups → V [rows, 64 × 256] (in q_'s rows);
 //              P100 lanes: the peer's rows of V + lse to their owner (a2a_dsa), merged there in V space (attn_own);
 //              otherwise the peer's 32 heads of every row to the peer, dsa_merge_v of this rank's heads, then as before
-int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async) {
+int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async, int phase, int* sel_t, int par) {
   auto& d = l.d;
   const int M = ln.n, o = ln.o, r = c_.rank;
   const RowMeta* meta = d_meta_ + ln.o;
   const bool pf = step_prefill();
   if (!pf && M > dec_rows_) qlog::fail("dsa", "a decode-kind step of %d rows (the split's decode partials: %d)", M, dec_rows_);
-  if (M > cand_rows_) qlog::fail("dsa", "%d rows a call (selection records: %d)", M, cand_rows_);
+  if (M > (par < 0 ? cand_rows_ : cand_rows_ / 2))
+    qlog::fail("dsa", "%d rows a call (selection records: %d)", M, par < 0 ? cand_rows_ : cand_rows_ / 2);
+  if (phase && !pf) qlog::fail("dsa", "attn_dsa_a phases: prefill only");
+  // the selection records of this call's rows (P241: half `par` of dcand_, lanes alternating)
+  DsaCand* cand = par < 0 ? dcand_ : dcand_ + size_t(par) * (cand_rows_ / 2) * 2 * kIdxTop;
   // (P094 sp_resid: q_a ‖ kv_a gathered into spq_ — t1_ holds the earlier lanes' q576 then — and the indexer's k ‖
   // weights into kw, both by attn_front)
   bf16 *inp = at(inp_, o, kHidden), *t1 = at(sp_on_ ? spq_ : t1_, o, 1600), *t2 = at(t2_, o, kQLora);
@@ -1057,59 +1061,65 @@ int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async) {
   const DsaCache dc = dc_[id];
   const bool sel_any = ln.max_pos - kWindow + 1 > kIdxTop;
   bf16 *qown = pf ? q + r * 8192 : q, *qpeer = q + (1 - r) * 8192;  // (qpeer: prefill)
-  if (!sp_on_) {
-    F8Act xa = act(inp, kHidden, M, kHidden, 128);
-    chk(s_, "act", __LINE__);
-    f8_forward(d.qkv, xa, M, t1, 1600, fws_, s_);
-    chk(s_, "f8_forward", __LINE__);
-  }
-  if (f8_fuse_ok(M)) {  // P060 f8_fuse_ops: q_a norm as the activation op, kv_a norm as the side RMSNorm, σ as gate's epilogue
-    const F8Aux kv{t1 + kQLora, 1600, d.kvan, kKvLora, t4, kKvLora};
-    const F8Act qa = f8_pro(kProRms, t1, 1600, d.qan, 0, xq_, xs_, kQLora);
-    if (pf) {
-      f8_forward_multi({{&d.qb, qown, 16384}, {&d.qbp, qpeer, 16384}, {&d.iq, qi, 16384}}, qa, M, fws_, s_, &kv);
-      if (!a2a_on_)  // (P100: the gate on the row owner, attn_own)
-        f8_forward_multi({{&d.gate, t3, 8192, kEpiSigmoid}}, f8_pro(kProRms, t1, 1600, d.qan, 0, xq_, xs_, kQLora), M,
-                         fws_, s_);
-    } else if (a2a_on_) {
-      f8_forward_multi({{&d.qb, q, 8192}, {&d.iq, qi, 16384}}, qa, M, fws_, s_, &kv);
-    } else {
-      f8_forward_multi({{&d.qb, q, 8192}, {&d.gate, t3, 8192, kEpiSigmoid}, {&d.iq, qi, 16384}}, qa, M, fws_, s_, &kv);
+  if (phase != 2) {  // (phase 2: done by phase 1)
+    if (!sp_on_) {
+      F8Act xa = act(inp, kHidden, M, kHidden, 128);
+      chk(s_, "act", __LINE__);
+      f8_forward(d.qkv, xa, M, t1, 1600, fws_, s_);
+      chk(s_, "f8_forward", __LINE__);
     }
-    chk(s_, "f8_forward", __LINE__);
-  } else {
-    rmsnorm(t1, 1600, d.qan, M, kQLora, t2, kQLora, s_);
-    chk(s_, "rmsnorm", __LINE__);
-    rmsnorm(t1 + kQLora, 1600, d.kvan, M, kKvLora, t4, kKvLora, s_);
-    chk(s_, "rmsnorm", __LINE__);
-    F8Act qa = act(t2, kQLora, M, kQLora, 128);
-    chk(s_, "act", __LINE__);
-    // q_b, gate, indexer q [M, 64, 128] — P034: one launch at decode
-    if (pf) {
-      f8_forward_multi({{&d.qb, qown, 16384}, {&d.qbp, qpeer, 16384}, {&d.iq, qi, 16384}}, qa, M, fws_, s_);
-      f8_forward_multi({{&d.gate, t3, 8192}}, qa, M, fws_, s_);
+    if (f8_fuse_ok(M)) {  // P060 f8_fuse_ops: q_a norm as the activation op, kv_a norm as the side RMSNorm, σ as
+                          // gate's epilogue
+      const F8Aux kv{t1 + kQLora, 1600, d.kvan, kKvLora, t4, kKvLora};
+      const F8Act qa = f8_pro(kProRms, t1, 1600, d.qan, 0, xq_, xs_, kQLora);
+      if (pf) {
+        f8_forward_multi({{&d.qb, qown, 16384}, {&d.qbp, qpeer, 16384}, {&d.iq, qi, 16384}}, qa, M, fws_, s_, &kv);
+        if (!a2a_on_)  // (P100: the gate on the row owner, attn_own)
+          f8_forward_multi({{&d.gate, t3, 8192, kEpiSigmoid}}, f8_pro(kProRms, t1, 1600, d.qan, 0, xq_, xs_, kQLora), M,
+                           fws_, s_);
+      } else if (a2a_on_) {
+        f8_forward_multi({{&d.qb, q, 8192}, {&d.iq, qi, 16384}}, qa, M, fws_, s_, &kv);
+      } else {
+        f8_forward_multi({{&d.qb, q, 8192}, {&d.gate, t3, 8192, kEpiSigmoid}, {&d.iq, qi, 16384}}, qa, M, fws_, s_, &kv);
+      }
+      chk(s_, "f8_forward", __LINE__);
     } else {
-      f8_forward_multi({{&d.qb, q, 8192}, {&d.gate, t3, 8192}, {&d.iq, qi, 16384}}, qa, M, fws_, s_);
+      rmsnorm(t1, 1600, d.qan, M, kQLora, t2, kQLora, s_);
+      chk(s_, "rmsnorm", __LINE__);
+      rmsnorm(t1 + kQLora, 1600, d.kvan, M, kKvLora, t4, kKvLora, s_);
+      chk(s_, "rmsnorm", __LINE__);
+      F8Act qa = act(t2, kQLora, M, kQLora, 128);
+      chk(s_, "act", __LINE__);
+      // q_b, gate, indexer q [M, 64, 128] — P034: one launch at decode
+      if (pf) {
+        f8_forward_multi({{&d.qb, qown, 16384}, {&d.qbp, qpeer, 16384}, {&d.iq, qi, 16384}}, qa, M, fws_, s_);
+        f8_forward_multi({{&d.gate, t3, 8192}}, qa, M, fws_, s_);
+      } else {
+        f8_forward_multi({{&d.qb, q, 8192}, {&d.gate, t3, 8192}, {&d.iq, qi, 16384}}, qa, M, fws_, s_);
+      }
+      chk(s_, "f8_forward", __LINE__);
+      sigmoid_inplace(t3, size_t(M) * 8192, s_);
+      chk(s_, "sigmoid_inplace", __LINE__);
     }
-    chk(s_, "f8_forward", __LINE__);
-    sigmoid_inplace(t3, size_t(M) * 8192, s_);
-    chk(s_, "sigmoid_inplace", __LINE__);
-  }
-  if (!sp_on_) lin_forward(d.ikw, inp, kw, M, s_);  // indexer k ‖ weights [M, 192]
-  dsa_mla_rows(t4, kKvLora, t1 + 1536, 1600, meta, inv_dsa_, M, dc, s_);  // (this rank's positions)
-  chk(s_, "dsa_mla_rows", __LINE__);
-  dsa_idx_prep(kw, qi, d.knw, d.knb, meta, inv_dsa_, M, dc, qf4, qs, wts, s_, true, 16384);
-  chk(s_, "dsa_idx_prep", __LINE__);
-  // this rank's top kIdxTop of its own candidates (the select on its local rows) and their logits → dcand_[row][rank]
-  if (sel_any) {
-    const int smax = dsa_nloc(ln.max_pos - kWindow + 1, r) + kWindow - 1;
-    dsa_select(qf4, qs, wts, d_smeta_ + o, dc, M, smax, list, cnt, aws_, aws_bytes_, s_);
-    chk(s_, "dsa_select", __LINE__);
-    dsa_cand(qf4, qs, wts, meta, dc, M, list, dcand_, s_);
-    chk(s_, "dsa_cand", __LINE__);
+    if (!sp_on_) lin_forward(d.ikw, inp, kw, M, s_);  // indexer k ‖ weights [M, 192]
+    dsa_mla_rows(t4, kKvLora, t1 + 1536, 1600, meta, inv_dsa_, M, dc, s_);  // (this rank's positions)
+    chk(s_, "dsa_mla_rows", __LINE__);
+    dsa_idx_prep(kw, qi, d.knw, d.knb, meta, inv_dsa_, M, dc, qf4, qs, wts, s_, true, 16384);
+    chk(s_, "dsa_idx_prep", __LINE__);
+    // this rank's top kIdxTop of its own candidates (the select on its local rows) and their logits → dcand_[row][rank]
+    if (sel_any) {
+      const int smax = dsa_nloc(ln.max_pos - kWindow + 1, r) + kWindow - 1;
+      // (P240 dsa_sel_rec: the prefill selects write the records themselves — 1: all, 2: the rows that select)
+      const int rec = dsa_select(qf4, qs, wts, d_smeta_ + o, dc, M, smax, list, cnt, aws_, aws_bytes_, s_, cand, meta);
+      chk(s_, "dsa_select", __LINE__);
+      if (rec != 1) {
+        dsa_cand(qf4, qs, wts, meta, dc, M, list, cand, s_, rec == 2);
+        chk(s_, "dsa_cand", __LINE__);
+      }
+    }
   }
   constexpr long kRec = long(kIdxTop) * sizeof(DsaCand);  // a rank's records of a row (16 KiB)
-  const AgPiece pk{dcand_ + r * kIdxTop, dcand_, 2 * kRec, 2 * kRec, 0, kRec, int(kRec)};
+  const AgPiece pk{cand + r * kIdxTop, cand, 2 * kRec, 2 * kRec, 0, kRec, int(kRec)};
   // an exchange as an all-gather piece (a2a's form): this rank's rows at send (row stride w = its width) go to the
   // peer's recv; the peer's arrive at recv here; this rank's part lands in place
   auto xpiece = [&](const void* send, void* recv, long ld, int w) {
@@ -1132,7 +1142,7 @@ int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async) {
     pc[np++] = xpiece(q576, q576p_, 32 * 576 * 2, 32 * 576 * 2);  // the peer's heads' q576 → q576p_
     comm_->all_gather_rows(pc, np, M, s_);
     chk(s_, "comm_->all_gather_rows", __LINE__);
-    dsa_sel_merge(dcand_, meta, M, r, list, cnt, cnt2, s_);
+    dsa_sel_merge(cand, meta, M, r, list, cnt, cnt2, s_);
     chk(s_, "dsa_sel_merge", __LINE__);
     float *pa = slab_, *pb = slab_ + size_t(dec_rows_) * kDsaSlab, *pr = slab_ + size_t(2) * dec_rows_ * kDsaSlab;
     const DsaPart A{pa}, B{pb};
@@ -1156,17 +1166,19 @@ int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async) {
     chk(s_, "vha_partial", __LINE__);
   } else {  // ---- prefill rows: both head groups here, V = W_UV of each group's partial in q's columns of the group
     int tc = -1;
-    if (sel_any) {  // (under the first group's q_side)
+    if (phase != 2 && sel_any) {  // (under the first group's q_side; P241: under the previous lane's attention)
       tc = async ? comm_->all_gather_rows_async(&pk, 1, M, s_) : (comm_->all_gather_rows(&pk, 1, M, s_), -1);
       chk(s_, "comm_->all_gather_rows", __LINE__);
     }
+    if (phase == 1) return *sel_t = tc, -1;
+    if (phase == 2) tc = *sel_t, *sel_t = -1;
     float* lse = lse_ + size_t(o) * 64;  // [rows][64 heads]
     for (int k = 0; k < 2; k++) {
       const int g = k ? 1 - r : r;
       q_side(g, q576);
       if (k == 0) {
         comm_->join(tc, s_);
-        dsa_sel_merge(dcand_, meta, M, r, list, cnt, cnt2, s_);
+        dsa_sel_merge(cand, meta, M, r, list, cnt, cnt2, s_);
         chk(s_, "dsa_sel_merge", __LINE__);
       }
       DsaPart P;
@@ -1211,9 +1223,12 @@ int Engine::attn_dsa_b(Layer& l, int id, const Lane& ln, bool async) {
   bf16 *q = pf ? at(q_, o, 16384) + c_.rank * 8192 : at(q_, o, 8192), *t2 = at(t2_, o, 8192), *t3 = at(t3_, o, 8192);
   bf16* aout = at(aout_, o, kHidden);
   const float* zp = at(zp_, o, size_t(kVhaRank) * kMlaV);
-  dsa_vha_gate(q, zp, d.V, t3, M, t2, s_, pf ? 16384 : 0);
-  chk(s_, "dsa_vha_gate", __LINE__);
-  F8Act ya = act(t2, 8192, M, 8192, 128);
+  F8Act ya{xq_, xs_, 8192};
+  if (!pf || !dsa_vha_gate_q(q, zp, d.V, t3, M, xq_, xs_, s_, 16384)) {  // (P242 dsa_vha_q: prefill, M > 16)
+    dsa_vha_gate(q, zp, d.V, t3, M, t2, s_, pf ? 16384 : 0);
+    chk(s_, "dsa_vha_gate", __LINE__);
+    ya = act(t2, 8192, M, 8192, 128);
+  }
   chk(s_, "act", __LINE__);
   f8_forward(d.oproj, ya, M, aout, kHidden, fws_, s_);
   chk(s_, "f8_forward", __LINE__);
@@ -1726,6 +1741,15 @@ void Engine::attn_own(Layer& l, int i, const Lane& ln, bf16* g) {
   chk(s_, "vha_z", __LINE__);
   if (!g) attn_gate(l, i, ln, g = t3_);
   bf16 *gm = g, *gp = g + size_t(M) * 8192, *ym = t2_, *yp = t2_ + size_t(M) * 8192, *pm = t4_;
+  uint8_t *qa = oq_, *qb = oq_ + size_t(M) * 8192, *sa = os_, *sb = os_ + size_t(M) * 64;
+  if (dsa_vha_gate_q(om, z, d.V, gm, M, qa, sa, s_, ldo)) {  // P242 dsa_vha_q: o_proj's FP8 input written directly
+    dsa_vha_gate_q(op, z, p.V, gp, M, qb, sb, s_, ldo);
+    chk(s_, "dsa_vha_gate", __LINE__);
+    f8_forward(d.oproj, F8Act{qa, sa, 8192}, M, pm, kHidden, fws_, s_);
+    f8_forward_out({&p.oproj, aout, kHidden, kEpiAdd, pm, kHidden}, F8Act{qb, sb, 8192}, M, fws_, s_);
+    chk(s_, "f8_forward", __LINE__);
+    return;
+  }
   dsa_vha_gate(om, z, d.V, gm, M, ym, s_, ldo);
   dsa_vha_gate(op, z, p.V, gp, M, yp, s_, ldo);
   chk(s_, "dsa_vha_gate", __LINE__);
@@ -1955,7 +1979,12 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       pt[q] = lane(lb[parts[q]], lb[parts[q + 1]] - lb[parts[q]]);
       for (int k = parts[q]; k < parts[q + 1]; k++) part_first[k] = parts[q];
     }
-    std::vector<int> tg(NL, -1), tz(NL, -1), to(NL, -1), tf(NL, -1), tsh(NL, -1), tl(NL, -1);
+    std::vector<int> tg(NL, -1), tz(NL, -1), to(NL, -1), tf(NL, -1), tsh(NL, -1), tl(NL, -1), ts(NL, -1);
+    // P241 dsa_sel_ahead (P100 lanes, prefill, ≥ 2 lanes of ≤ cand_rows_ / 2 rows): a DSA layer's lane j + 1 runs its
+    // projections and selection (and starts its records' exchange) before lane j's attention, the lanes' records in
+    // alternating halves of dcand_ — the exchange under lane j's attention instead of under one W_UK group
+    bool sel_ahead = a2a_on_ && step_prefill() && NL >= 2 && patch::on(patch::dsa_sel_ahead);
+    for (int k = 0; k < NL; k++) sel_ahead = sel_ahead && ln[k].n <= cand_rows_ / 2;
     auto tail = [&](int Lprev, int k, const MhcW* next) {
       comm_->join(tl[k], s_), tl[k] = -1;
       comm_->join(tsh[k], s_), tsh[k] = -1;
@@ -1986,8 +2015,17 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
             tg[k] = attn_front(l, ln[k], async);
           }
           if (k >= A) {
-            comm_->join(tg[k - A], s_), tg[k - A] = -1;
-            tz[k - A] = l.dsa ? attn_dsa_a(l, id, ln[k - A], async) : attn_hca_a(l, il, ln[k - A], async);
+            const int j = k - A;
+            if (l.dsa && sel_ahead) {  // P241: lane j + 1's selection, then lane j's attention
+              for (int x = j == 0 ? 0 : j + 1; x <= j + 1 && x < NL; x++) {
+                comm_->join(tg[x], s_), tg[x] = -1;
+                attn_dsa_a(l, id, ln[x], async, 1, &ts[x], x & 1);
+              }
+              tz[j] = attn_dsa_a(l, id, ln[j], async, 2, &ts[j], j & 1);
+              continue;
+            }
+            comm_->join(tg[j], s_), tg[j] = -1;
+            tz[j] = l.dsa ? attn_dsa_a(l, id, ln[j], async) : attn_hca_a(l, il, ln[j], async);
           }
           continue;
         }

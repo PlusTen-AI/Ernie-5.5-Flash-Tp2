@@ -40,7 +40,9 @@ Heads, output groups and FFN intermediates are split; whatever feeds both halves
   Selection: each rank scores its own candidates with all 64 indexer heads and keeps its top 2048 (the same select
   kernels on its local rows), their logits go to the peer (an all-gather of 16 KiB a row), and both ranks merge the
   two lists to the same global top 2048 — by logit, then the lower position: exactly the set and order of one select
-  over the whole cache — plus the window; each rank keeps its share as local rows in position order. Attention: each
+  over the whole cache — plus the window; each rank keeps its share as local rows in position order. In prefill the
+  select writes those records as it lists its keys (P240: the logits it compared, no second pass) and a lane's
+  records travel under the previous lane's attention (P241: lane j + 1 selects before lane j attends). Attention: each
   rank attends with all 64 heads over its share; the partials are merged exactly. Decode / verify / draft steps: q576
   of this rank's 32 heads rides the candidates' all-gather, the fp32 partial of the peer's heads (m, l, unnormalized o:
   the chunk merge's terms without the sink) goes to the peer, and dsa_merge_lat merges the two ranks as one more level
@@ -48,7 +50,8 @@ Heads, output groups and FFN intermediates are split; whatever feeds both halves
   collectives a layer). Prefill chunks (the prefill rule, gate `--pf`): q of all 64 heads from q_b and W_UK whole on
   each rank, each rank's partial (o / l bf16, lse) through W_UV of all 64 heads, and the merge in V space — with P100
   the peer's rows of V and lse go to their owner (32 KiB + 256 B a row) and are merged there before the output side;
-  without it the peer's 32 heads of every row are exchanged. MLA heads 32 + 32 for W_UV / VHA / o_proj (row-split).
+  without it the peer's 32 heads of every row are exchanged. MLA heads 32 + 32 for W_UV / VHA / o_proj (row-split);
+  in prefill the VHA + gate kernel writes o_proj's FP8 input itself (P242).
 - **MoE**: routers and fc1 / fc2 latent projections replicated; every routed expert's intermediate split 1024 + 1024
   (balanced: each rank reads half of each selected expert); shared expert split. One bf16 all-reduce of
   [latent partial 2048 ‖ shared partial 4096] (both rounded to bf16 first, as vLLM's two bf16 all-reduces), then
