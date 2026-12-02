@@ -14,6 +14,7 @@ One line per change. The newest heading is the engine's version (shown on the se
 - `./start.sh download`: an interrupted download resumes when run again (a marker file in the folder while it fills; `./start.sh` refuses a folder that still has it), a `SOURCE` file names the repository and full commit, a full 40-character revision skips the commit lookup
 - the development server (tools/dev.sh) runs each node's `ernie55-plus:dev` image instead of building and copying the deployed tag
 - server_check needle: answer up to 1,024 tokens (was 64)
+- measured, not kept: L2 prefetch under the decode collectives (base P350 form, its side stream started by the collective's programmatic event): verify 1 × 8 / 4 × 8 −0.2 … +1.8 ms, a DSpark draft round at B = 1 +0.03 ms — most windows already stream the next GEMM's weights (PDL), the side kernel costs ~2 µs a window in the eager step
 
 ## 0.6.0
 - concurrency up to 16 requests (server.slots 1 … 16, default still 4): every step carries its kind, set by its caller — a prompt chunk is prefill, decode / verify / draft steps are decode (core/step_kind.h, `Engine::step(…, prefill)`) — and the kind, never M alone, chooses the kernels (a 1-row prompt chunk after a restore takes the prefill kernels, a 128-row verify the decode ones); the DSpark draft head (P081's NVFP4 lm_head) called in 64-row pieces, bitwise at B ≥ 10; nothing else in the engine was fixed at 4 (16 sequences a round, logit rows slots × 8)
