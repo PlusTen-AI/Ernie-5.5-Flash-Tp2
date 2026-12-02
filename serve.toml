@@ -69,7 +69,7 @@ decode_chunk = 0
 # first), else it waits; a longer reply takes more as it goes and ends with finish "length" only when the pool is full.
 # A prompt no pool could hold is refused (400). Without the pool: start refuses slots × context when their caches do not
 # fit in what is left after the weights and workspaces, less memory_free_gib.
-memory_free_gib = 15
+memory_free_gib = 12
 kv_pool_gib = 0
 output_reserve = 32768
 # Both nodes' MemFree is read every 5 s; while either is below this, new requests wait (one [mem] line; /health says

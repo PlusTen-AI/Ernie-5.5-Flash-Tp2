@@ -21,7 +21,7 @@ MXFP4 kernels, DSpark speculative decoding, two-rail RDMA between the Sparks. No
 
 ```
 ┌─────────────────────────────────────────────────────────────┬────────────────────────────┐
-│ ERNIE 5.5 Flash on 2x DGX Spark · 131K-token agent context  │                 plus 0.6.0 │
+│ ERNIE 5.5 Flash on 2x DGX Spark · 131K-token agent context  │                 plus 0.7.0 │
 ├─────────────────────────────────────────────────────────────┼────────────────────────────┤
 │ one agent writing                                           │                 58.6 tok/s │
 │   code · JSON · counting                                    │         70 · 70 · 97 tok/s │
@@ -32,7 +32,7 @@ MXFP4 kernels, DSpark speculative decoding, two-rail RDMA between the Sparks. No
 │ reading a 990K prompt *                                     │        1,894 tok/s · 523 s │
 │ an agent's next turn after a tool result                    │       3.3 s to first token │
 │ rewriting a file with one edit (copy drafts)                │                  307 tok/s │
-│ context a request · KV pool (12 GiB kept free)              │          1,048,576 · ~5.4M │
+│ context a request · KV pool (12 GiB kept free)              │          1,048,576 · ~6.7M │
 └─────────────────────────────────────────────────────────────┴────────────────────────────┘
   our bench (2026-11-25, engine 0.5.0) · effort max (engine high) · default sampling (T 1.0, top_p 0.95) · seed 1
   * updated 2026-11-28, engine 0.6.0 (server/bench_lite.py: the coding item at ≈9.4K context; prefill_marks)
@@ -48,7 +48,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 0.6.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 0.7.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves the [`ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) checkpoint (`de3ffd3e`)
 at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. The weights
 run as Baidu ships them: block FP8 linears and MXFP4 routed experts (W4A8), FP8 KV caches, an FP4 indexer. Rank 0
@@ -59,7 +59,7 @@ serves the API; rank 1 follows its steps.
 - **Deterministic and batch-invariant.** A row's result is the same chain of operations whatever else is in the step,
   so decoding and speculative rounds give the same bits for the same token, and so do chunked prefill and cache reuse.
   Prefill kernels may sum in their own order and are checked against the reference instead (the prefill rule).
-- **1M context.** Up to 1,048,576 tokens a request; the caches of all requests come from one KV pool (about 2.9M
+- **1M context.** Up to 1,048,576 tokens a request; the caches of all requests come from one KV pool (about 6.7M
   tokens on the pair), and requests are admitted by it.
 - **Agent-ready.** ERNIE's own chat template and output parser (Baidu's files, unchanged), thinking with three effort
   levels, tool calls, prefix reuse across turns even when the client drops the last reply's reasoning.
@@ -236,10 +236,10 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 ┌──────────────────────────────┬────────────────┬────────────────────┬─────────────────────┐
 │ memory_free_gib              │ KV pool a node │ tokens in the pool │ 1M requests at once │
 ├──────────────────────────────┼────────────────┼────────────────────┼─────────────────────┤
-│ 12 (computed)                │      ~12.1 GiB │             ~2.89M │      2, plus ~0.79M │
-│ 15 (measured)                │        9.2 GiB │              2.19M │      2, plus ~0.09M │
+│ 12 (measured)                │       14.6 GiB │              6.72M │      6, plus ~0.43M │
+│ 15 (computed)                │      ~11.6 GiB │             ~5.32M │      5, plus ~0.08M │
 └──────────────────────────────┴────────────────┴────────────────────┴─────────────────────┘
-  12: computed from the start at 15 (same free memory before the pool, ~1.8 % overhead)
+  15: computed from the start at 12 (same free memory before the pool; measured 2026-12-02, engine 0.7.0)
 ```
 
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
