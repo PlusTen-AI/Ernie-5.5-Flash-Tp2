@@ -28,21 +28,21 @@ ap.add_argument("--runs", type=int, default=25)
 ap.add_argument("--base-only", action="store_true")
 ap.add_argument("--det", action="store_true", help="determinism: big prefill calls repeated and against 4096-row calls")
 ap.add_argument("--prefill", action="store_true",
-                help="P088 / P089: M 1024 / 4096 × position 0 / 16384, current default vs the patches: every output bitwise, ms per kernel")
+                help="P2007 / P2204: M 1024 / 4096 × position 0 / 16384, current default vs the patches: every output bitwise, ms per kernel")
 ap.add_argument("--stages", default="pre,attn_fused,post", help="--prefill: the stages timed")
 ap.add_argument("--shapes", default="", help="--prefill: subset, e.g. 1024@0,4096@16384")
 ap.add_argument("--lanes", action="store_true", help="--prefill: also the model.cc lane convention (4 × 1024 rows) with the patches")
 ap.add_argument("--long", action="store_true",
-                help="P150 / P172: attn_fused, --rows rows of one sequence at --positions, current vs patch (--long-patch: "
+                help="P2011 / P2012: attn_fused, --rows rows of one sequence at --positions, current vs patch (--long-patch: "
                      "the patch switched; current = every other patch at its default): o / zp bitwise, ms (CUDA events, "
                      "median, current / patch interleaved), TFLOPS vs the bf16 MMA floor; then a mixed-sequence call and 4 "
                      "lanes (model.cc convention) at 262144 bitwise")
 ap.add_argument("--long-patch", default="hca_attn_long2",
-                help="--long: the patch compared (hca_attn_long: P150 vs P088; hca_attn_long3: P180 vs the default P172)")
+                help="--long: the patch compared (hca_attn_long: P2011 vs P2007)")
 ap.add_argument("--positions", default="0,16384,131072,524288,1040000")
 ap.add_argument("--rows", type=int, default=2048)
-ap.add_argument("--G", type=int, default=0, help="--long: P150 chunks per work item (0: the default)")
-ap.add_argument("--minch", type=int, default=0, help="--long: P150 from rows of this many chunks (0: the default)")
+ap.add_argument("--G", type=int, default=0, help="--long: P2011 chunks per work item (0: the default)")
+ap.add_argument("--minch", type=int, default=0, help="--long: P2011 from rows of this many chunks (0: the default)")
 ap.add_argument("--no-extra", action="store_true", help="--long: skip the mixed / lanes checks")
 a = ap.parse_args()
 m = ext.load("hca", ["src/kernels/attn/hca.cu", "src/model/patches.cc"])
@@ -147,7 +147,7 @@ def stages_base(c, t):
 
 
 def stages_fused(c, t):
-    """P042 hca_fuse: the three launches model.cc makes when it is on (q is read raw, not prepped in place)"""
+    """P2201 hca_fuse: the three launches model.cc makes when it is on (q is read raw, not prepped in place)"""
     cache = (t["ring"], t["comp"], t["state"])
     return [
         ("pre", lambda: m.pre(c.kv, c.ckv, W["ape"], W["nw"], c.meta, INV, t["rows"], *cache, WS)),
@@ -255,7 +255,7 @@ def det_check(p0, n, split=4096, reps=3, ws=False):
               zp=torch.cat(parts["zp"]), q8=torch.cat(parts["q8"], 1), sc=torch.cat(parts["sc"], 1))
     spl = compare(outs[0], sp, keys)
     good = not any(rep) and not spl
-    print(f"[det {n} rows at {p0}{' P070' if ws else ''}] {reps} runs: " + ("bitwise equal" if not any(rep) else "; ".join(sum(rep, []))) +
+    print(f"[det {n} rows at {p0}{' P2004' if ws else ''}] {reps} runs: " + ("bitwise equal" if not any(rep) else "; ".join(sum(rep, []))) +
           f" · vs calls of ≤ {split} rows: " + ("bitwise equal" if not spl else "; ".join(spl)), flush=True)
     return good
 
@@ -318,17 +318,17 @@ def lanes_modelcc(p0, n, lane=4096, ws=False):
     torch.cuda.synchronize()
     keys = ["rows", "comp", "state", "ring", "o", "zp"]
     b1, b2 = compare(full, res[0], keys), compare(res[0], res[1], keys)
-    print(f"[lanes {n} rows at {p0}{' P070' if ws else ''}, model.cc convention] vs one call: " + ("bitwise equal" if not b1 else "; ".join(b1)) +
+    print(f"[lanes {n} rows at {p0}{' P2004' if ws else ''}, model.cc convention] vs one call: " + ("bitwise equal" if not b1 else "; ".join(b1)) +
           " · run vs run: " + ("bitwise equal" if not b2 else "; ".join(b2)), flush=True)
     return not b1 and not b2
 
 
-NEW = ["hca_attn_pf", "hca_pre_pf"]  # P088, P089
+NEW = ["hca_attn_pf", "hca_pre_pf"]  # P2007, P2204
 
 
 def prefill_check():
     """the prefill shapes (one sequence, caches holding p0 positions of history): the fused chain with every patch at its
-    default except P088 / P089 (current) against the same with them on (patch), bit for bit; then ms per kernel"""
+    default except P2007 / P2204 (current) against the same with them on (patch), bit for bit; then ms per kernel"""
     shapes = [(1024, 0), (1024, 16384), (4096, 0), (4096, 16384)]
     if a.shapes:
         shapes = [tuple(int(x) for x in sh.split("@")) for sh in a.shapes.split(",")]
@@ -374,11 +374,11 @@ PEAK = 94e12  # bf16 MMA, GB10
 
 
 def long_check():
-    """--long-patch (P172 / P150) against the current default without it on attn_fused: o and zp bit for bit, ms per
+    """--long-patch (P2012 / P2011) against the current default without it on attn_fused: o and zp bit for bit, ms per
     call, TFLOPS"""
     m.long_tune(a.G, a.minch)
     LP = a.long_patch
-    if LP == "hca_attn_long":  # P172 (default, ≥ 5 chunks) would take both sides
+    if LP == "hca_attn_long":  # P2012 (default, ≥ 5 chunks) would take both sides
         m.patch("hca_attn_long2", False)
     good = True
     for p0 in [int(x) for x in a.positions.split(",")]:
@@ -430,7 +430,7 @@ def long_check():
         m.patch(LP, True)
         good &= lanes_modelcc(262144, 4096, lane=1024)  # 9 chunks: the long-context kernel
     setp(True)
-    m.patch(LP, LP != "hca_attn_long3"), m.patch("hca_attn_long2", True)
+    m.patch(LP, True), m.patch("hca_attn_long2", True)
     return good
 
 
@@ -476,14 +476,14 @@ for c in CASES:
         everything = ["q", "rows", "comp", "state", "ring", "o", "zp", "q8", "sc"]
         res["patch"] = compare(tb, tp, everything)
         res["fused"] = compare(tb, tf, everything[1:])
-        if c.M <= 10:  # the P041 decode slices and the base pre stage (P043, P044 off)
+        if c.M <= 10:  # the P2000 decode slices and the base pre stage (P2001, P2202 off)
             m.patch("hca_attn_dec", False), m.patch("hca_compress_dec", False)
             tq, tg = c.fresh(), c.fresh()
             run(stages_base(c, tq))
             run(stages_fused(c, tg))
             torch.cuda.synchronize()
-            res["patch w/o P043"] = compare(tb, tq, everything)
-            res["fused w/o P043/44"] = compare(tb, tg, everything[1:])
+            res["patch w/o P2001"] = compare(tb, tq, everything)
+            res["fused w/o P2001/44"] = compare(tb, tg, everything[1:])
             setp(True)
         for k, v in res.items():
             ok &= not v

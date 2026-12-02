@@ -282,7 +282,7 @@ void Comm::ar_f32(float* buf, size_t n, cudaStream_t s) {
   if (use_rdma()) return rd_->all_reduce_f32(buf, n, s);
   NCCL_CHECK(ncclAllReduce(buf, buf, n, ncclFloat32, ncclSum, nc_, s));
 }
-void Comm::rs_bf16(bf16* buf, size_t n, cudaStream_t s) {  // P094: NCCL — the all-reduce itself (same bits)
+void Comm::rs_bf16(bf16* buf, size_t n, cudaStream_t s) {  // P261: NCCL — the all-reduce itself (same bits)
   if (world_ > 2 && ((2 * n) % 16 || reinterpret_cast<uintptr_t>(buf) % 16))  // the ring's reduce-scatter takes
     return rd_->all_reduce_bf16(buf, size_t(world_) * n, s);  // 16-byte parts: else the all-reduce (same sums)
   if (use_rdma()) return rd_->reduce_scatter_bf16(buf, n, s);
@@ -496,7 +496,7 @@ int Comm::all_gather_rows_async(const AgPiece* p, int np, int M, cudaStream_t s)
   std::vector<AgPiece> v(p, p + np);
   return issue_async(s, [=](cudaStream_t x) { ag_rows(v.data(), np, M, x, true); }, 'G', ag_bytes(p, np, M));
 }
-// P176 (comm.h)
+// P707 (comm.h)
 void* Comm::zc_alloc(size_t bytes) { return rd_ ? rd_->zc_alloc(bytes) : nullptr; }
 bool Comm::zc_ok(const ZcPut* p, int np) const { return use_rdma() && rd_->put_ok(p, np); }
 bool Comm::zc_ready() const { return use_rdma() && rd_->put_ready(); }

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""test_hca_pf.py — P210 hca_attn_1p (prefill rule 11-28: one online softmax over a row's keys in 16-key tiles, its own
-accumulation order) against the current prefill kernel of hca_attn_fused (P088 / P150 / P172 by the call's key count),
+"""test_hca_pf.py — P2014 hca_attn_1p (prefill rule 11-28: one online softmax over a row's keys in 16-key tiles, its own
+accumulation order) against the current prefill kernel of hca_attn_fused (P2007 / P2011 / P2012 by the call's key count),
 on one real HCA layer's VHA U / sink / compressor (rank 0) and random q / kv / compressor rows (test_hca.py's cases).
   python3 engine/tests/test_hca_pf.py --model /models/ERNIE-5.5-Flash-Preview [--do gate,noise,det,chunk,time]
   gate   patch on but a decode / verify step (step kind off): bitwise the default kernel (M 1 / 4 / 128 at 131K)
   noise  o and zp of both kernels vs an fp64 reference (sampled rows: the reference's rounding points q bf16, K = the
-         cache values, o bf16), and P210 vs current over all rows in bf16 ulps — P210 must sit at the current's noise
-  det    P210 twice: o, zp bitwise
+         cache values, o bf16), and P2014 vs current over all rows in bf16 ulps — P2014 must sit at the current's noise
+  det    P2014 twice: o, zp bitwise
   chunk  the fused chain (pre → attention → all-reduce stand-in → post, caches carried) of one 8192-row prompt piece
          as one call, as 4 × 2048, as 1 / 3 / 60 / 1984 / 2048 / 4096 rows and as model.cc's 4 lanes of 2048 rows:
          every row's o / zp (and KV rows, wo_a input, caches) bitwise
-  time   2048 rows (an 8192-row chunk's lane) at --positions: ms (CUDA events, median, current / P210 interleaved),
+  time   2048 rows (an 8192-row chunk's lane) at --positions: ms (CUDA events, median, current / P2014 interleaved),
          TFLOPS, × the bf16 MMA floor"""
 import argparse
 import json
@@ -39,7 +39,7 @@ ap.add_argument("--runs", type=int, default=25)
 a = ap.parse_args()
 m = ext.load("hca_pf", ["src/kernels/attn/hca.cu", "src/model/patches.cc"])
 dev = "cuda"
-P210 = "hca_attn_1p"
+P2014 = "hca_attn_1p"
 
 wm = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
 
@@ -58,13 +58,13 @@ INV = m.inv_freq()
 WS = torch.empty(1 << 28, dtype=torch.float32, device=dev)  # 1 GiB, the engine's attention workspace
 PEAK = 94e12  # bf16 MMA, GB10 (test_hca.py)
 DRAM = 250e9  # achievable DRAM read+write, B/s (est.)
-L2BW = 1.6e12  # L2 gather (P172 notes: 1.5–1.7 TB/s)
+L2BW = 1.6e12  # L2 gather (P2012 notes: 1.5–1.7 TB/s)
 
 
 def kernel(which):
-    """which: 'cur' — a decode-kind call sees the default dispatch; 'p210' — a prefill step with P210 on"""
+    """which: 'cur' — a decode-kind call sees the default dispatch; 'p210' — a prefill step with P2014 on"""
     m.set_prefill(which == "p210")
-    m.patch(P210, which == "p210")
+    m.patch(P2014, which == "p210")
 
 
 def meta_of(seqs):
@@ -216,7 +216,7 @@ def ulps(x, y):
 
 # ---- checks ---------------------------------------------------------------------------------------------------------
 def gate_check():
-    """P210 on in a decode / verify / draft step (kind off): the default kernel, bitwise"""
+    """P2014 on in a decode / verify / draft step (kind off): the default kernel, bitwise"""
     good = True
     for n in (1, 4, 128):
         c = Case(131072, n, seed=3)
@@ -225,7 +225,7 @@ def gate_check():
         outs = {}
         for nm, on in (("default", False), ("patch on, decode kind", True)):
             m.set_prefill(False)
-            m.patch(P210, on)
+            m.patch(P2014, on)
             t["o"].fill_(float("nan")), t["zp"].fill_(float("nan"))
             m.attn_fused(c.q, t["rows"], c.meta, t["ring"], t["comp"], t["state"], W["sink"], INV, W["U"], c.max_keys,
                          t["o"], t["zp"], WS)
@@ -235,7 +235,7 @@ def gate_check():
         good &= not bad
         print(f"[gate M={n} at 131072] patch on, step kind decode vs default: " + ("bitwise equal" if not bad else "; ".join(bad)),
               flush=True)
-    m.patch(P210, False)
+    m.patch(P2014, False)
     return good
 
 
@@ -273,9 +273,9 @@ def noise_check():
                   st["p210"]["omax"] <= 1.5 * st["cur"]["omax"] + 1e-7)
             good &= ok
             print(f"[noise {n} rows at {p0}, kscale {ks:g}] vs fp64 ({len(rs)} rows, rms |o_ref| {orms:.3g}): o max / rms "
-                  f"current {st['cur']['omax']:.3g} / {st['cur']['orms']:.3g} · P210 {st['p210']['omax']:.3g} / "
+                  f"current {st['cur']['omax']:.3g} / {st['cur']['orms']:.3g} · P2014 {st['p210']['omax']:.3g} / "
                   f"{st['p210']['orms']:.3g}; zp max / rms {st['cur']['zmax']:.3g} / {st['cur']['zrms']:.3g} · "
-                  f"{st['p210']['zmax']:.3g} / {st['p210']['zrms']:.3g} · P210 vs current (all rows): o bf16 ulps = 0 "
+                  f"{st['p210']['zmax']:.3g} / {st['p210']['zrms']:.3g} · P2014 vs current (all rows): o bf16 ulps = 0 "
                   f"{(u == 0).sum().item() / tot:.4f}, ≤ 1 {(u <= 1).sum().item() / tot:.5f}, ≤ 2 "
                   f"{(u <= 2).sum().item() / tot:.6f}, max {u.max().item()}; zp max |Δ| {zd.max().item():.3g} · "
                   + ("OK" if ok else "NOT at the noise floor"), flush=True)
@@ -306,7 +306,7 @@ def det_check():
         torch.cuda.synchronize()
         bad += [f"reversed rows: {x}" for x in diff(outs[0], dict(o=o2[0][rv], zp=o2[1][rv]), ["o", "zp"])]
         good &= not bad
-        print(f"[det {c.M} rows at {p0}] P210 run vs run, and the rows reversed: " + ("bitwise equal" if not bad else "; ".join(bad)),
+        print(f"[det {c.M} rows at {p0}] P2014 run vs run, and the rows reversed: " + ("bitwise equal" if not bad else "; ".join(bad)),
               flush=True)
     return good
 
@@ -419,9 +419,9 @@ def time_check():
             for which in ("cur", "p210"):
                 ts[which].append(timeit(lambda: do_attn(c, t, which)))
         ms = {k: statistics.median(v) for k, v in ts.items()}
-        print(f"[time {c.M} rows at {p0}: {nk / c.M:.0f} keys a row] ms current {ms['cur']:.3f} → P210 {ms['p210']:.3f} · "
+        print(f"[time {c.M} rows at {p0}: {nk / c.M:.0f} keys a row] ms current {ms['cur']:.3f} → P2014 {ms['p210']:.3f} · "
               f"TFLOPS {flops / ms['cur'] / 1e9:.1f} → {flops / ms['p210'] / 1e9:.1f} · floors: MMA {fl:.3f} ms, DRAM "
-              f"(q, o, zp) {dram:.3f}, L2 keys {l2:.3f} → P210 at {ms['p210'] / max(fl, dram, l2):.2f}× the bound",
+              f"(q, o, zp) {dram:.3f}, L2 keys {l2:.3f} → P2014 at {ms['p210'] / max(fl, dram, l2):.2f}× the bound",
               flush=True)
         del c, t
         torch.cuda.empty_cache()
@@ -434,6 +434,6 @@ for name, f in (("gate", gate_check), ("noise", noise_check), ("det", det_check)
     if name in todo:
         ok &= f()
 m.set_prefill(False)
-m.patch(P210, False)
+m.patch(P2014, False)
 print("[hca_pf]", "all OK" if ok else "FAILED")
 sys.exit(0 if ok else 1)

@@ -5,17 +5,15 @@
 1. routing == vLLM-ERNIE's routing kernel, bitwise: ids in torch.topk(sorted=False) slot order, the 16-slot tree sum
 2. rank 0 + rank 1 partials == the reference's expert sum (dequantized weights, MXFP8 activations, fp32) to fp32 order
 3. a row's partial is bitwise the same at every M
-4. patches (moe.cu P035–P037, P065–P069, P086) against the base, same inputs: bitwise equal; time per call (CUDA events,
-   median), decode cold (L2 flushed before every call, a different routing each call). P066 (moe_fused: routing +
+4. patches (moe.cu P2700, P2701, P2702, P2703, P2704) against the base, same inputs: bitwise equal; time per call (CUDA events,
+   median), decode cold (L2 flushed before every call, a different routing each call). P2703 (moe_fused: routing +
    latent quantization + experts) against route + act_quant (tests/bind/moe_aq.cu, the engine's kernel) + experts, timed
-   on the reference dumps' real routing (/work/results/ref/v3) as DSpark-like blocks of 8 consecutive tokens. P086
-   (moe_pf_dn) against the default prefill path (P037 + P065) at M = 4096 / 8192 on layer L's real routing (the
+   on the reference dumps' real routing (/work/results/ref/v3) as DSpark-like blocks of 8 consecutive tokens. P2704
+   (moe_pf_dn) against the default prefill path (P2701 + P2702) at M = 4096 / 8192 on layer L's real routing (the
    reference's router on real hidden states, ref v3 dumps: doc_long + en_tools + ko_short = 4575 tokens, 8192 rows
    repeat doc_long), both ranks, bf16 and fp32 outputs bitwise; ms per call (median of 12, warm: the 1.7 GB expert
-   set does not fit L2). P190 (moe_fused64, with P066) as P066 at 33 … 64 rows: bitwise vs the base, timed on real
-   routing as 5–8 DSpark-like blocks (--only moe_fused64). P194 (moe_fused128, with P066) at 65 … 128 rows: bitwise vs
-   the base and, per row, vs P066 on the rows' 8-row pieces (each sequence's block alone); timed against today's
-   default at those M (route + act_quant + P037 / P065 / P086) on real routing as 9–16 blocks (--only moe_fused128).
+   set does not fit L2). P2705 (moe_fused64, with P2703) as P2703 at 33 … 64 rows: bitwise vs the base, timed on real
+   routing as 5–8 DSpark-like blocks (--only moe_fused64).
    The timed parts read the ref v3 dumps' routing (--ref-dir, default /work/results/ref/v3: en_tools, doc_long)"""
 import argparse
 import json
@@ -32,17 +30,15 @@ import ext  # noqa: E402
 import ernie_ref as R  # noqa: E402
 
 PATCHES = ["moe_decode", "route_fast", "moe_prefill", "moe_combine", "moe_fused", "moe_pf_dn",
-           "moe_fused64", "moe_fused128"]  # this family's patches
+           "moe_fused64"]  # this family's patches
 REF = {"moe_combine": ["moe_prefill"], "moe_fused": ["moe_decode", "route_fast"],  # timed against the base with these on
-       "moe_pf_dn": ["moe_prefill", "moe_combine"],  # (bitwise against the plain base; P086 against this default)
-       "moe_fused64": ["moe_decode", "route_fast"],
-       "moe_fused128": ["moe_decode", "route_fast", "moe_prefill", "moe_combine", "moe_pf_dn"]}  # today's M > 64
-# P190 moe_fused64 (33 … 64 rows) runs with P066 on: the patches each one switches on (default: itself)
-WITH = {"moe_fused64": ["moe_fused", "moe_fused64"], "moe_fused128": ["moe_fused", "moe_fused128"]}
-# the fused patches' bitwise sizes and timed sizes (P066 ≤ 32, P190 33 … 64: DSpark verify of 5–8 sequences × 8 rows)
+       "moe_pf_dn": ["moe_prefill", "moe_combine"],  # (bitwise against the plain base; P2704 against this default)
+       "moe_fused64": ["moe_decode", "route_fast"]}
+# P2705 moe_fused64 (33 … 64 rows) runs with P2703 on: the patches each one switches on (default: itself)
+WITH = {"moe_fused64": ["moe_fused", "moe_fused64"]}
+# the fused patches' bitwise sizes and timed sizes (P2703 ≤ 32, P2705 33 … 64: DSpark verify of 5–8 sequences × 8 rows)
 FUSED = {"moe_fused": ((1, 2, 3, 4, 5, 8, 9, 16, 17, 24, 32), (1, 4, 8, 16, 32)),
-         "moe_fused64": ((33, 40, 47, 48, 56, 63, 64), (40, 48, 56, 64)),
-         "moe_fused128": ((65, 72, 96, 112, 127, 128), (65, 96, 112, 128))}  # 9–16 sequences × 7 / 8 rows
+         "moe_fused64": ((33, 40, 47, 48, 56, 63, 64), (40, 48, 56, 64))}
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True)
 ap.add_argument("--table", required=True)
@@ -127,9 +123,7 @@ def real_logits(MM, i):
             with so(fn, framework="pt", device="cpu") as f:
                 REAL[n] = f.get_tensor("route")[L].long()
     starts = [("en_tools", 100), ("doc_long", 1000), ("en_tools", 500), ("doc_long", 3000), ("en_tools", 300),
-              ("doc_long", 1500), ("doc_long", 2000), ("doc_long", 2500),  # (8 streams: M ≤ 64)
-              ("doc_long", 100), ("en_tools", 200), ("doc_long", 400), ("en_tools", 0), ("doc_long", 700),
-              ("doc_long", 1250), ("doc_long", 1750), ("doc_long", 2250)]  # (16 streams: M ≤ 128)
+              ("doc_long", 1500), ("doc_long", 2000), ("doc_long", 2500)]  # (8 streams: M ≤ 64)
     rows = []
     for k in range(max(1, -(-MM // 8))):  # (ceil: an M that is not a multiple of 8 gets its last stream cut)
         n, s0 = starts[k]
@@ -200,7 +194,7 @@ SIZES = {"moe_decode": (1, 2, 4, 8, 9), "moe_prefill": (65, 300, 4096), "moe_com
 TIMED = {"moe_decode": (1, 4, 8), "moe_prefill": (128, 4096), "moe_combine": (128, 4096)}
 for p in only:
     good = True
-    if p in FUSED:  # route + act_quant + experts (base, P035 / P036 on) vs one launch: ids, w, part bitwise
+    if p in FUSED:  # route + act_quant + experts (base, P2700 / P2600 on) vs one launch: ids, w, part bitwise
         sizes, timed = FUSED[p]
 
         def on():
@@ -232,25 +226,6 @@ for p in only:
                                   f"{(y0 - y1).abs().max().item():.3e})")
                             good = False
                     base()
-        if p == "moe_fused128":  # per row vs the decode path of one sequence: P066 on each 8-row piece alone
-            for MM in (112, 128):
-                g = torch.Generator(device="cuda").manual_seed(900 + MM)
-                lt = (torch.randn(MM, 4096, device="cuda", generator=g) * 0.3).bfloat16().float() @ wr.t()
-                lat = (torch.randn(MM, 2048, device="cuda", generator=g) * 0.5).bfloat16()
-                for r in (0, 1):
-                    base()
-                    on()
-                    for preq in (False, True):
-                        i1, w1, y1 = m.fused(h[r], lt, bias, scale, lat, False, preq)
-                        pc = [m.fused(h[r], lt[k:k + 8].contiguous(), bias, scale, lat[k:k + 8].contiguous(), False,
-                                      preq) for k in range(0, MM, 8)]
-                        same = all(torch.equal(x, torch.cat([q[j] for q in pc])) for j, x in enumerate((i1, w1, y1)))
-                        if not same:
-                            d = (y1 - torch.cat([q[2] for q in pc])).abs().max().item()
-                            print(f"    M={MM} rank {r} preq {preq}: rows differ from P066 on 8-row pieces "
-                                  f"(fp32 max diff {d:.3e})")
-                            good = False
-                    base()
         for MM in timed:
             lg = torch.stack([real_logits(MM, i) for i in range(8)])
             lat = (torch.randn(MM, 2048, device="cuda") * 0.5).bfloat16()
@@ -259,7 +234,7 @@ for p in only:
             base()
             for rp in REF[p]:
                 m.set_patch(rp, True)
-            preq = MM <= 8  # model.cc at M ≤ 8 (P060): fc1 writes the latent's MXFP8 copy; above, act_quant runs
+            preq = MM <= 8  # model.cc at M ≤ 8 (P1005): fc1 writes the latent's MXFP8 copy; above, act_quant runs
             t0 = m.bench_dec(h[0], lg, zb, scale, lat, 30, preq)
             on()
             t1 = m.bench_dec(h[0], lg, zb, scale, lat, 30, preq)
@@ -303,7 +278,7 @@ for p in only:
             m.set_patch(p, True)
             t1 = m.bench_cold(h[0], q, sc, ids[None], w[None], 12, False)
             base()
-            print(f"    {p} M={MM}: {t0:.2f} ms → {t1:.2f} ms per call (P037 + P065 → P086; layer {L}, {nexp} experts, "
+            print(f"    {p} M={MM}: {t0:.2f} ms → {t1:.2f} ms per call (P2701 + P2702 → P2704; layer {L}, {nexp} experts, "
                   f"real routing)")
         print(f"[{p}] {'bitwise equal to the default prefill path' if good else 'FAIL'}")
         ok &= good

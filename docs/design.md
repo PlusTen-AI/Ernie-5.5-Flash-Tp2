@@ -21,7 +21,7 @@ speculative rounds therefore give the same bits for the same token, and so do ch
 `core/step_kind.h`): a prompt chunk is prefill; a decode step, a verify step and a draft pass are decode. Kernels choose
 by the kind, never by M alone: a 1-row prompt chunk after a checkpoint restore still takes the prefill kernels, and a
 128-row verify of 16 sequences takes the decode kernels. Since 0.6.0 a prefill kernel may accumulate in its own order
-instead of the decode kernels' (P210: HCA prefill attention as one online softmax over a row's keys in 16-key tiles,
+instead of the decode kernels' (P2014: HCA prefill attention as one online softmax over a row's keys in 16-key tiles,
 no 256-key chunks or merge). It keeps the reference's rounding points, determinism, batch and chunk-size invariance
 within prefill and the MoE combine's slot order, and is judged by the reference gate at the noise floor (`gate.py
 --pf`: the rule's patches off and on against the reference) instead of bitwise against decode. Decode, verify and draft
@@ -46,26 +46,26 @@ Heads, output groups and FFN intermediates are split; whatever feeds both halves
   kernels on its local rows), their logits go to the peer (an all-gather of 16 KiB a row), and both ranks merge the
   two lists to the same global top 2048 — by logit, then the lower position: exactly the set and order of one select
   over the whole cache — plus the window; each rank keeps its share as local rows in position order. In prefill the
-  select writes those records as it lists its keys (P240: the logits it compared, no second pass) and a lane's
-  records travel under the previous lane's attention (P241: lane j + 1 selects before lane j attends). Attention: each
+  select writes those records as it lists its keys (P2107: the logits it compared, no second pass) and a lane's
+  records travel under the previous lane's attention (P4101: lane j + 1 selects before lane j attends). Attention: each
   rank attends with all 64 heads over its share; the partials are merged exactly. Decode / verify / draft steps: q576
   of this rank's 32 heads rides the candidates' all-gather, the fp32 partial of the peer's heads (m, l, unnormalized o:
   the chunk merge's terms without the sink) goes to the peer, and dsa_merge_lat merges the two ranks as one more level
   of the chunk merge (rank order, the sink last) → W_UV, VHA and o_proj on this rank's 32 heads as before (2 more
   collectives a layer). Prefill chunks (the prefill rule, gate `--pf`): q of all 64 heads from q_b and W_UK whole on
-  each rank, each rank's partial (o / l bf16, lse) through W_UV of all 64 heads, and the merge in V space — with P100
+  each rank, each rank's partial (o / l bf16, lse) through W_UV of all 64 heads, and the merge in V space — with P703
   the peer's rows of V and lse go to their owner (32 KiB + 256 B a row) and are merged there before the output side;
   without it the peer's 32 heads of every row are exchanged. MLA heads 32 + 32 for W_UV / VHA / o_proj (row-split);
-  in prefill the VHA + gate kernel writes o_proj's FP8 input itself (P242).
+  in prefill the VHA + gate kernel writes o_proj's FP8 input itself (P1018).
 - **MoE**: routers and fc1 / fc2 latent projections replicated; every routed expert's intermediate split 1024 + 1024
   (balanced: each rank reads half of each selected expert); shared expert split. One bf16 all-reduce of
   [latent partial 2048 ‖ shared partial 4096] (both rounded to bf16 first, as vLLM's two bf16 all-reduces), then
   latent_norm → fc2 on both ranks, bf16 + bf16.
 - **Dense FFN** (layer 0): intermediate split, down row-split.
 - **lm_head** split by vocabulary rows; logits all-gathered. mHC runs replicated on identical inputs.
-- **Prefill** (8192-row chunks as lanes): the residual stream sequence-parallel (P094: per-row work on each rank's own
-  rows, all-gather in / reduce-scatter out), attention output to the row owners by one o all-to-all (P100), whose peer
-  half lands straight in the owner's NIC-registered receive buffer (P176).
+- **Prefill** (8192-row chunks as lanes): the residual stream sequence-parallel (P261: per-row work on each rank's own
+  rows, all-gather in / reduce-scatter out), attention output to the row owners by one o all-to-all (P703), whose peer
+  half lands straight in the owner's NIC-registered receive buffer (P707).
 
 Per rank: 73.7 GiB of weights (+0.14 GiB for the split prefill: the peer's q_b rows and kv_b heads). Caches per
 token on one rank: DSA 6 × 724 B / 2 (split by position) + HCA 37 × 584 B / 128 (replicated, + window and compressor
@@ -81,7 +81,7 @@ collectives (q of all heads, the partials) and a merge — measured with those a
    vLLM-ERNIE's code) layer by layer, prefill and the cached decode path ([engine/tests/gate.py](../engine/tests/gate.py)).
    Then the server (the common serving layer, ERNIE's protocol from the checkpoint).
 2. **Speed** — measured first, then: DSpark drafts, RDMA all-reduce on both rails, overlap, PDL, larger GEMM / MoE
-   tiles, FP4 indexer at the mxf4nvf4 rate, the indexer's exact threshold pre-filter, HCA compression on a side stream.
+   tiles, FP4 indexer at the mxf4nvf4 rate, the indexer's exact threshold pre-filter.
 
 ## DSpark speculative decoding (`engine/src/model/dspark.cc`)
 
@@ -97,10 +97,10 @@ collectives (q of all heads, the partials) and a merge — measured with those a
   before the step and put back; when the block closes a compressor group and the closing row is rejected, the state
   rows the new group overwrote come back and the kept rows' state is written from the step's stashed projections.
   Positional caches (DSA latent / indexer keys on their owner, compressed entries) need nothing.
-- **Verify length**: fixed (`depth`), gated by the draft's confidence head (P121 conf_gate: verify draft j while
-  Π_{i≤j} σ(conf_i) ≥ gate), or (the default, `[decode] verify = "cost"`, P143 verify_joint) chosen for the whole round:
+- **Verify length**: fixed (`depth`), gated by the draft's confidence head (P803 conf_gate: verify draft j while
+  Π_{i≤j} σ(conf_i) ≥ gate), or (the default, `[decode] verify = "cost"`, P805 verify_joint) chosen for the whole round:
   the total rows whose expected tokens (the confidence products) per ms of the round's measured cost by sequences and
-  rows is best; never past the round's cap (P122 cap_verify).
+  rows is best; never past the round's cap (P804 cap_verify).
 - **Serving** (`server/scheduler.py`, the common scheduler; `[decode]` in serve.toml / serve.model.toml): the decode
   step is one round over every decoding sequence with its own sampling settings; a prompt's last chunk is a plain
   step whose logits row gives the first token (`spec_begin`, then its drafts). Each sequence's cap — max_tokens, the

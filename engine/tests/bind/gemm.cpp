@@ -1,5 +1,5 @@
 // Test binding for the FP8 GEMM family (engine/src/kernels/gemm/fp8.cu): upload from the checkpoint (either rank),
-// activation quantization, forward (bf16 / fp32 out, quantized or — P032 — bf16 activation), patch switches, timing
+// activation quantization, forward (bf16 / fp32 out, quantized or — P1002 — bf16 activation), patch switches, timing
 // per call with CUDA events (cold: rotating over weight copies that together exceed L2 several times).
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
@@ -55,7 +55,7 @@ void run(const e55::F8Lin& L, const e55::F8Act& a, int M, bool f32, void* y, flo
   else e55::f8_forward(L, a, M, static_cast<e55::bf16*>(y), L.n, w, st, gx, gs);
 }
 
-// q [M or G·M, ld], s [·, ld/128] → y [M, n]; or (P032) x bf16 [M, k] given as `x` with q / s as scratch
+// q [M or G·M, ld], s [·, ld/128] → y [M, n]; or (P1002) x bf16 [M, k] given as `x` with q / s as scratch
 torch::Tensor forward(int h, torch::Tensor q, torch::Tensor s, int M, bool f32, int64_t gx, int64_t gs,
                       c10::optional<torch::Tensor> x) {
   const auto& L = g_lin.at(h);
@@ -123,7 +123,7 @@ std::vector<double> bench(int h, torch::Tensor q, torch::Tensor s, int M, int ru
   return ms;
 }
 
-// P034: weights hs on one activation → [y_i]; q / s quantized (or scratch with x given, P032)
+// P1004: weights hs on one activation → [y_i]; q / s quantized (or scratch with x given, P1002)
 std::vector<torch::Tensor> forward_multi(std::vector<int> hs, torch::Tensor q, torch::Tensor s, int M,
                                          c10::optional<torch::Tensor> x) {
   auto st = c10::cuda::getCurrentCUDAStream().stream();
@@ -144,8 +144,8 @@ std::vector<torch::Tensor> forward_multi(std::vector<int> hs, torch::Tensor q, t
   return ys;
 }
 
-// per-call ms of f8_forward_multi over cold weight copies (x given: deferred activation, P032 — or with quant_first,
-// one act_quant of x into q / s first, as the engine does without P032)
+// per-call ms of f8_forward_multi over cold weight copies (x given: deferred activation, P1002 — or with quant_first,
+// one act_quant of x into q / s first, as the engine does without P1002)
 std::vector<double> bench_multi(std::vector<int> hs, torch::Tensor q, torch::Tensor s, int M, int runs,
                                 c10::optional<torch::Tensor> x, int chain, bool quant_first) {
   auto st = c10::cuda::getCurrentCUDAStream().stream();
@@ -227,7 +227,7 @@ std::vector<double> bench_act(torch::Tensor x, int group, int runs) {
   for (auto& e : ev) cudaEventDestroy(e);
   return ms;
 }
-// ---- P103 f8_tile / P104 f8_tile_epi: the prefill call sites as model.cc runs them (P060 on) --------------------------
+// ---- P1007 f8_tile / P1008 f8_tile_epi: the prefill call sites as model.cc runs them (P1005 on) --------------------------
 // a bf16 vector (norm weight) of this rank
 torch::Tensor vec(int rank, const std::string& name) {
   if (!g_w[rank]) g_w[rank] = std::make_unique<e55::Weights>(g_dir, g_table, rank);
@@ -266,7 +266,7 @@ void site(const std::string& k, const std::vector<int>& h, const std::vector<tor
                      f8_pro(kProRms, P(T[0]), 1536, P(T[1]), 0, U(3), U(4), 1024), M, ws, s, &kv);
   } else if (k == "hca.wo") {  // 601 + 604: wo_a → z ⊙ gate → o_proj. T: oq, os, t3, t4, xq, xs, aout
     const F8Act ga{U(0), U(1), 4096};
-    if (f8_epi_fused(L(0), M, kEpiMulQ128, ws)) {  // P104: o_proj's activation from wo_a's store
+    if (f8_epi_fused(L(0), M, kEpiMulQ128, ws)) {  // P1008: o_proj's activation from wo_a's store
       f8_forward_out({&L(0), nullptr, 4096, kEpiMulQ128, P(T[2]), 4096, U(4), U(5)}, ga, M, ws, s, long(M) * 4096,
                      long(M) * 32);
       f8_forward(L(1), F8Act{U(4), U(5), 4096}, M, P(T[6]), 4096, ws, s);
@@ -278,7 +278,7 @@ void site(const std::string& k, const std::vector<int>& h, const std::vector<tor
     const F8Aux kv{P(T[0]) + 1024, 1600, P(T[2]), 512, P(T[8]), 512};
     f8_forward_multi({{&L(0), P(T[5]), 8192}, {&L(1), P(T[6]), 8192, kEpiSigmoid}, {&L(2), P(T[7]), 8192}},
                      f8_pro(kProRms, P(T[0]), 1600, P(T[1]), 0, U(3), U(4), 1024), M, ws, s, &kv);
-  } else if (k == "hca.qup") {  // 747 (P100: the gate on the owner): q norm → q_up, kv norm aside. T: t1, qn, kvn, xq, xs, q, t4
+  } else if (k == "hca.qup") {  // 747 (P703: the gate on the owner): q norm → q_up, kv norm aside. T: t1, qn, kvn, xq, xs, q, t4
     const F8Aux kv{P(T[0]) + 1024, 1536, P(T[2]), 512, P(T[6]), 512};
     f8_forward_multi({{&L(0), P(T[5]), 16384}}, f8_pro(kProRms, P(T[0]), 1536, P(T[1]), 0, U(3), U(4), 1024), M, ws, s,
                      &kv);
@@ -315,7 +315,7 @@ void site(const std::string& k, const std::vector<int>& h, const std::vector<tor
     f8_forward_out({&L(1), P(T[7]), 4096, kEpiAdd, P(T[6]), 4096}, F8Act{U(4), U(5), 4096}, M, ws, s);
   } else if (k == "moe.gd") {  // 1261 + 1269 ffn_tp shared: gate/up → SiTU → down. T: xq, xs, t1, xq2, xs2, pk
     const F8Act xa{U(0), U(1), 4096};
-    if (f8_epi_fused(L(0), M, kEpiSituQ128, ws)) {  // P134: SiTU + the down's FP8 activation in gate/up's store
+    if (f8_epi_fused(L(0), M, kEpiSituQ128, ws)) {  // P1011: SiTU + the down's FP8 activation in gate/up's store
       f8_forward_out({&L(0), nullptr, 1024, kEpiSituQ128, nullptr, 0, U(3), U(4)}, xa, M, ws, s);
       f8_forward(L(1), F8Act{U(3), U(4), 1024}, M, P(T[5]), 4096, ws, s);
     } else {

@@ -18,7 +18,7 @@ TP=2 plan (docs/design.md): attention heads, output groups and FFN intermediates
 halves (q / kv down projections, compressor, indexer, routers, latent projections, mHC) replicated; o_proj and down
 projections row-split (partial sums, all-reduced); lm_head split by vocabulary rows. Not weights, so not here: the DSA
 caches are split by position (each rank holds its 256-token pages' rows, kernels/attn/dsa.h); the split prefill also
-loads the peer's q_b rows and kv_b heads through a view of the peer's placement (model.cc, as P100 does).
+loads the peer's q_b rows and kv_b heads through a view of the peer's placement (model.cc, as P703 does).
 """
 import json
 import os

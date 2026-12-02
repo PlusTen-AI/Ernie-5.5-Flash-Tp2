@@ -32,3 +32,11 @@ build_skip = [
   "engine/src/core/stage.cc",
   "engine/src/core/step.cc",
 ]
+# common files this engine's repo does not have (tools/export.sh leaves them out): the tests of the kernel libraries
+# it does not build (idxsel, delta; their headers stay — common/engine/src/kernels)
+omit = [
+  "engine/tests/bind/idxsel.cpp",
+  "engine/tests/bind/idxsel_k.cu",
+  "engine/tests/test_delta.py",
+  "engine/tests/test_idxsel.py",
+]

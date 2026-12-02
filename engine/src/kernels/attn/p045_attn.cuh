@@ -1,4 +1,4 @@
-// p045_attn.cuh — P045 dsa_attn_fast: the sparse MLA attention of dsa_attn (base: dsa.cu k_mla_attn + k_mla_merge),
+// p045_attn.cuh — P2002 dsa_attn_fast: the sparse MLA attention of dsa_attn (base: dsa.cu k_mla_attn + k_mla_merge),
 // selected by patch::on(dsa_attn_fast). Included by dsa.cu inside its anonymous namespace (uses its constants, the
 // MMA / ldmatrix wrappers and pack_bf16x2).
 //

@@ -41,7 +41,7 @@ for p in ("rdma_ar", "rdma_gather", "ar_pdl", "ar_lanes"):
     m.set_patch(p, True)
 dev = "cuda"
 B = a.mib << 20
-W = 32768                       # gather row bytes (the P100 exchange's HCA row)
+W = 32768                       # gather row bytes (the P703 exchange's HCA row)
 M = B // W
 z = torch.zeros(B // 2, device=dev, dtype=torch.bfloat16)
 src = torch.zeros(M, W, device=dev, dtype=torch.uint8)

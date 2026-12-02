@@ -1,4 +1,4 @@
-// Test binding for P176's feasibility check (tests/zcmem.py): GPU kernels on cuMemCreate HOST_NUMA memory (what the
+// Test binding for P707's feasibility check (tests/zcmem.py): GPU kernels on cuMemCreate HOST_NUMA memory (what the
 // NIC can register on GB10) against cudaMalloc memory — CUDA events around each kernel.
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>

@@ -1,24 +1,24 @@
-// p200_f8_mid.cuh — P200 f8_mid: P030's decode FP8 block GEMM for 33 … 128 rows (verify steps of 4 / 8 / 16
-// sequences: 32 / 64 / 128 rows, their drafts 28 / 56 / 112), selected by patch::on(f8_mid) and fp8.cu mid_takes (the measured rule). Below it P030 (M ≤ 32),
-// today at these rows the base kernel (k_f8<64 / 128> + k_reduce) or P031's prefill tiles.
+// p200_f8_mid.cuh — P1012 f8_mid: P1000's decode FP8 block GEMM for 33 … 128 rows (verify steps of 4 / 8 / 16
+// sequences: 32 / 64 / 128 rows, their drafts 28 / 56 / 112), selected by patch::on(f8_mid) and fp8.cu mid_takes (the measured rule). Below it P1000 (M ≤ 32),
+// today at these rows the base kernel (k_f8<64 / 128> + k_reduce) or P1001's prefill tiles.
 // Included by fp8.cu inside its anonymous namespace after p030_f8_decode.cuh (uses its Args / Part / put_out /
 // ldg_stream / kD / g_pfn, and mma, cp_async, act_scale_e8, quant_e4m3 from mma.cuh).
 //
-// Bitwise contract — every output element is P030's (= the base kernel's): the same packed weights and 16-row tiles,
+// Bitwise contract — every output element is P1000's (= the base kernel's): the same packed weights and 16-row tiles,
 // the same MMA instruction with the same operands (weight tile = A, 8 tokens = B, the tile's 128-block scale and the
 // token's group scale as UE8M0), the k32 blocks of one K split chained in ascending order into one fp32 accumulator
 // from 0, the fixed splits of the upload (L.split), the split sum v = p0 + p1 + … in rank order z = 0..S−1 through
-// distributed shared memory (P030's cluster loop, unchanged), the same bf16 / fp32 output rounding and P060 epilogues
+// distributed shared memory (P1000's cluster loop, unchanged), the same bf16 / fp32 output rounding and P1005 epilogues
 // (put_out: σ / + e; kEpiQ32 in the cluster loop). A row's result does not depend on M or on the other rows. Only the
-// schedule differs from P030:
+// schedule differs from P1000:
 //   · token tiles of MT = 32 / 64 (/ 128) rows, H = ⌈M / MT⌉ CTAs a 64-row weight block, adjacent in blockIdx.y: each
-//     weight fragment streamed to registers (P030's kD = 8 k32 blocks in flight a warp, L1 bypassed) feeds MT / 8
+//     weight fragment streamed to registers (P1000's kD = 8 k32 blocks in flight a warp, L1 bypassed) feeds MT / 8
 //     MMAs, and the block's other tiles read it from L2, so the weights come from DRAM about once a call (mt_for);
-//   · the activation does not fit in shared memory whole (P030 stages MT × K/S bytes): it comes through a 2-stage
+//   · the activation does not fit in shared memory whole (P1000 stages MT × K/S bytes): it comes through a 2-stage
 //     cp.async ring of 128 k a stage (one scale group: the stage's scales are read once into registers); the
-//     activation and weight scales of the CTA's k range are staged once at the start (as P030);
-//   · P033 programmatic launch, P034 several weights in one grid (P030's cluster units), P064 L2 prefetch after
-//     griddepcontrol.wait — as P030. No P032 fused quantization and no P060 Aux unit (M > 8: the caller's p060::prep).
+//     activation and weight scales of the CTA's k range are staged once at the start (as P1000);
+//   · P1003 programmatic launch, P1004 several weights in one grid (P1000's cluster units), P1006 L2 prefetch after
+//     griddepcontrol.wait — as P1000. No P1002 fused quantization and no P1005 Aux unit (M > 8: the caller's p060::prep).
 #pragma once
 
 namespace p200 {
@@ -53,7 +53,7 @@ __global__ void __launch_bounds__(128) k_mid(Args a) {
 #pragma unroll
   for (int i = 1; i < p030::kParts; i++)
     if (i < a.np && u >= a.p[i].ubeg) P = a.p[i];
-  const int S = P.split, z = blockIdx.x, zl = z % S, b = z / S;  // K split, block of the unit (P030's units)
+  const int S = P.split, z = blockIdx.x, zl = z % S, b = z / S;  // K split, block of the unit (P1000's units)
   const int blk = (u - P.ubeg) * (a.smax / S) + b;                // this CTA's 64-row block
   if (blk >= P.blocks) {  // past the weight's last block: idle, but in its cluster's barriers
     if (S > 1) cg::this_cluster().sync(), cg::this_cluster().sync();
@@ -67,13 +67,13 @@ __global__ void __launch_bounds__(128) k_mid(Args a) {
   uint8_t* ssx = smem + ring_bytes(MT);  // [MT][kgl] activation scales
   uint8_t* ssw = ssx + MT * kgl;         // [4][kgl] weight block scales
 
-  // 1. the weight stream starts before anything else (P030)
+  // 1. the weight stream starts before anything else (P1000)
   const uint4* wt = P.w + ((size_t)T * KB + (kbeg >> 5)) * 32 + lane;
   uint4 wr[kD];
 #pragma unroll
   for (int i = 0; i < kD; i++) wr[i] = p030::ldg_stream(wt + i * 32);
 
-  // 2. block scales of the 4 tiles; wait for the previous kernel (P033), let the next one start; P064 prefetch; the
+  // 2. block scales of the 4 tiles; wait for the previous kernel (P1003), let the next one start; P1006 prefetch; the
   //    first ring stage and all activation scales of the k range (rows past M: zeros)
   for (int c = threadIdx.x; c < 4 * kgl; c += 128)
     ssw[c] = P.ws[(size_t)(blk * 4 + c / kgl) * KG + (kbeg >> 7) + c % kgl];
@@ -138,7 +138,7 @@ __global__ void __launch_bounds__(128) k_mid(Args a) {
     }
   }
 
-  // 4. epilogue (P030's with t0 = 0): D[row g / g+8][token 2t / 2t+1]
+  // 4. epilogue (P1000's with t0 = 0): D[row g / g+8][token 2t / 2t+1]
   if (S == 1) {
     const int ra = 16 * T + g, rb = ra + 8;
 #pragma unroll
@@ -207,7 +207,7 @@ void launch(const Args& a, int units, int H, int smem, cudaStream_t s) {
     at[na].val.clusterDim.x = a.smax, at[na].val.clusterDim.y = 1, at[na].val.clusterDim.z = 1;
     na++;
   }
-  if (e55::patch::on(e55::patch::f8_pdl)) {  // P033: may start while the previous kernel runs (waits in the kernel)
+  if (e55::patch::on(e55::patch::f8_pdl)) {  // P1003: may start while the previous kernel runs (waits in the kernel)
     at[na].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[na].val.programmaticStreamSerializationAllowed = 1;
     na++;
@@ -217,7 +217,7 @@ void launch(const Args& a, int units, int H, int smem, cudaStream_t s) {
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_mid<MT, F32>, a));
 }
 
-int g_mt = 0;  // tests (f8_test_mid): this token tile (32 / 64 / 128) wherever P200 can run (0: the measured rule)
+int g_mt = 0;  // tests (f8_test_mid): this token tile (32 / 64 / 128) wherever P1012 can run (0: the measured rule)
 
 // the token tile MT for weight L at M rows: H = ⌈M / MT⌉ CTAs a 64-row weight block, adjacent in blockIdx.y, so the
 // weights come from DRAM once and the other tiles' reads hit L2. Measured on B (cold, 2026-11-28): MT 128 is never the
@@ -229,8 +229,8 @@ inline int mt_for(const F8Lin& L, int M) {
   return L.split == 1 && L.k >= 4096 ? 32 : 64;
 }
 
-// can this path run (L, M)? (whether it should: fp8.cu mid_takes, the measured rule) 33 … 128 rows, cluster ≤ 8 ranks (P030's), a CTA's k range ≤ 4096 (staged scales)
-// P220 f8_mid32: from 17 rows (fp8.cu tries P030 first, so P200 takes only the shapes P030 cannot stage at MT 32)
+// can this path run (L, M)? (whether it should: fp8.cu mid_takes, the measured rule) 33 … 128 rows, cluster ≤ 8 ranks (P1000's), a CTA's k range ≤ 4096 (staged scales)
+// P1013 f8_mid32: from 17 rows (fp8.cu tries P1000 first, so P1012 takes only the shapes P1000 cannot stage at MT 32)
 constexpr int kMinM32 = 17;
 inline bool ok(const F8Lin& L, int M) {
   const int lo = e55::patch::on(e55::patch::f8_mid32) ? kMinM32 : kMinM;
@@ -239,11 +239,11 @@ inline bool ok(const F8Lin& L, int M) {
 }
 
 // one launch for weights Ls[0..n) on the same quantized activation (n ≤ kParts, same k; every split divides the
-// largest); outs (P060, may be null): each weight's epilogue (σ / + e in put_out, kEpiQ32 on the cluster path)
+// largest); outs (P1005, may be null): each weight's epilogue (σ / + e in put_out, kEpiQ32 on the cluster path)
 template <bool F32>
 void forward_parts(const F8Lin* const* Ls, void* const* ys, const int* ldys, int n, const F8Act& x, int M,
                    cudaStream_t s, long gx, long gs, const F8Out* outs = nullptr) {
-  if (x.x || x.pro) qlog::fail("gemm", "P200 takes a quantized activation (M %d)", M);
+  if (x.x || x.pro) qlog::fail("gemm", "P1012 takes a quantized activation (M %d)", M);
   Args a{};
   a.np = n, a.k = Ls[0]->k, a.xq = x.q, a.xs = x.s, a.ld = x.ld, a.gx = gx, a.gs = gs, a.M = M, a.smax = 1;
   for (int i = 0; i < n; i++) a.smax = std::max(a.smax, Ls[i]->split);
@@ -275,7 +275,7 @@ void forward(const F8Lin& L, const F8Act& x, int M, void* y, int ldy, cudaStream
   forward_parts<F32>(Ls, ys, ldys, 1, x, M, s, gx, gs);
 }
 
-// P034 with P200: may these weights run as one launch? (each would take this path alone; same k; ungrouped;
+// P1004 with P1012: may these weights run as one launch? (each would take this path alone; same k; ungrouped;
 // splits divide the largest)
 inline bool multi_ok(const F8Lin* const* Ls, int n, int M) {
   if (n < 2 || n > p030::kParts) return false;

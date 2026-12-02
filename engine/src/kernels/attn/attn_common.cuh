@@ -1,11 +1,12 @@
 // attn_common.cuh — device helpers of the attention kernels: bf16 vectors, RoPE pairs, the 584-byte HCA KV row,
-// ldmatrix.
+// ldmatrix (the latent library's).
 #pragma once
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
 #include "core/common.h"
 #include "kernels/gemm/mma.cuh"
+#include "kernels/latent/dev.cuh"
 
 namespace e55 {
 
@@ -96,19 +97,9 @@ __device__ __forceinline__ void dequant_kv_part(const uint8_t* row, int part, bf
   }
 }
 
-__device__ __forceinline__ void ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
-  const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-               : "r"(a));
-}
-__device__ __forceinline__ void ldsm_x2(uint32_t& r0, uint32_t& r1, const void* p) {
-  const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
-}
-__device__ __forceinline__ void ldsm_x2_t(uint32_t& r0, uint32_t& r1, const void* p) {
-  const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
-}
+// ldmatrix (kernels/latent/dev.cuh)
+using latent::ldsm_x2;
+using latent::ldsm_x2_t;
+using latent::ldsm_x4;
 
 }  // namespace e55

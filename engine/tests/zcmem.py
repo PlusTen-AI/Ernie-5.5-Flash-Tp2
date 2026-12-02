@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""zcmem.py — P176 feasibility (one GPU): GPU kernels on cuMemCreate HOST_NUMA memory (NIC-registrable on GB10) vs
+"""zcmem.py — P707 feasibility (one GPU): GPU kernels on cuMemCreate HOST_NUMA memory (NIC-registrable on GB10) vs
 cudaMalloc memory — streaming read / write / copy of a large buffer and L2 reuse (a small set read 32×; a set written
 by one kernel and read by the next). Prints GB/s per op and kind (best of --iters, CUDA events)."""
 import argparse

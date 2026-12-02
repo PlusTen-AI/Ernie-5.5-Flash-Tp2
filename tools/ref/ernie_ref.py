@@ -507,7 +507,7 @@ def moe(x, w, ck, layer):
 # ---------------------------------------------------------------------------------------------------------- driver
 LONG_SEL = 16384     # prompts above this length save fewer positions
 LONG_FROM = 114688   # HCA rows past this read ≥ 5 key chunks of 256 (128 window + p / 128 compressed keys > 1024): the
-                     # engine's base takes its long-context prefill kernels (P150 / P172) there
+                     # engine's base takes its long-context prefill kernels (P2011 / P2012) there
 
 
 def sel_positions(T):

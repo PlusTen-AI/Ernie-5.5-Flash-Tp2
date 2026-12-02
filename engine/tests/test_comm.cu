@@ -233,11 +233,9 @@ void graph(T& t, int c, char* d) {
   CUDA_CHECK(cudaStreamSynchronize(t.s));
   cudaGraph_t g;
   cudaGraphExec_t ge;
-  t.C.graph_seq(true);
   CUDA_CHECK(cudaStreamBeginCapture(t.s, cudaStreamCaptureModeThreadLocal));
   for (int i = 0; i < 3; i++) t.C.all_reduce_bf16(b + off[i], n[i], t.s);
   CUDA_CHECK(cudaStreamEndCapture(t.s, &g));
-  t.C.graph_seq(false);
   CUDA_CHECK(cudaGraphInstantiate(&ge, g, 0));
   CUDA_CHECK(cudaMemcpyAsync(d, in.data(), 2 * all, cudaMemcpyHostToDevice, t.s));
   CUDA_CHECK(cudaGraphLaunch(ge, t.s));

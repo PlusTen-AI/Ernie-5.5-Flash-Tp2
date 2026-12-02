@@ -1,7 +1,7 @@
-// p030_f8_decode.cuh — P030 f8_decode: the FP8 block GEMM for few tokens (M ≤ 32), selected by patch::on(f8_decode);
-// the base kernel (fp8.cu k_f8 + k_reduce) stays and runs when the patch is off. Same file: P032 f8_fuse_act (F8Act::x
-// set: the activation is quantized here, per CTA, instead of by a separate act_quant launch), P033 f8_pdl (launch
-// attribute), P034 f8_multi (up to 3 weights on one activation in one launch: forward_parts).
+// p030_f8_decode.cuh — P1000 f8_decode: the FP8 block GEMM for few tokens (M ≤ 32), selected by patch::on(f8_decode);
+// the base kernel (fp8.cu k_f8 + k_reduce) stays and runs when the patch is off. Same file: P1002 f8_fuse_act (F8Act::x
+// set: the activation is quantized here, per CTA, instead of by a separate act_quant launch), P1003 f8_pdl (launch
+// attribute), P1004 f8_multi (up to 3 weights on one activation in one launch: forward_parts).
 // Included by fp8.cu inside its anonymous namespace (mma, cp_async, act_scale_e8, quant_e4m3 from mma.cuh).
 //
 // Bitwise contract — every output element is the base kernel's: the same weights layout and 16-row tiles, the same
@@ -16,12 +16,12 @@
 //   · split > 1: the S split CTAs of a 64-row block form a thread-block cluster and the partial tiles are summed in
 //     rank order through distributed shared memory — no workspace, no k_reduce launch (measured: as fast as or faster
 //     than one warp running all S chains of its tile, which leaves too few warps streaming on the small shapes);
-//   · P033 f8_pdl: launched as a programmatic dependent — the weight stream starts under the previous kernel's tail;
-//   · P034 f8_multi: several weights in one grid (cluster units per weight, see Part) — the second weight's stream
+//   · P1003 f8_pdl: launched as a programmatic dependent — the weight stream starts under the previous kernel's tail;
+//   · P1004 f8_multi: several weights in one grid (cluster units per weight, see Part) — the second weight's stream
 //     starts with the first's instead of after a launch gap;
-//   · P064 f8_pf_next: after griddepcontrol.wait, each warp's next weight blocks are prefetched into L2 (bulk), so the
+//   · P1006 f8_pf_next: after griddepcontrol.wait, each warp's next weight blocks are prefetched into L2 (bulk), so the
 //     activation prologue does not leave DRAM idle.
-//   · P060 f8_fuse_ops (FUSE only): the activation is computed in the prologue from the previous kernel's output
+//   · P1005 f8_fuse_ops (FUSE only): the activation is computed in the prologue from the previous kernel's output
 //     (Pro: RMSNorm / z ⊙ gate / SiTU, each with its misc kernel's arithmetic and bf16 rounding, then act_quant's), the
 //     bf16 output gets an epilogue (Part::epi: sigmoid / + e / MXFP8 copy, with sigmoid_inplace's / add_bf16's /
 //     act_quant's arithmetic), and one extra cluster unit may run a side RMSNorm (Aux) — each saves a launch and a round
@@ -32,9 +32,9 @@
 namespace p030 {
 namespace cg = cooperative_groups;
 
-constexpr int kMaxSmem = 99 * 1024 - 1024;  // dynamic opt-in; the rest of the 99 KB for static shared (P060 rs_s)
+constexpr int kMaxSmem = 99 * 1024 - 1024;  // dynamic opt-in; the rest of the 99 KB for static shared (P1005 rs_s)
 
-constexpr int kParts = 3;  // P034 f8_multi: up to 3 weights on one activation per launch
+constexpr int kParts = 3;  // P1004 f8_multi: up to 3 weights on one activation per launch
 
 // one weight of a launch: its 64-row blocks are grouped in cluster units of smax / split blocks (smax = the launch's
 // largest split = cluster size); a unit's CTAs: rank z → block z / split of the unit, K split z % split
@@ -45,7 +45,7 @@ struct Part {
   int n, ldy, split, rows_per_group;
   int blocks;  // npad / 64
   int ubeg;    // first cluster unit (blockIdx.y) of this weight
-  int epi;     // P060: kEpi* on the bf16 output
+  int epi;     // P1005: kEpi* on the bf16 output
   const bf16* e;
   int lde;
   uint8_t* q;   // kEpiQ32: e4m3 [M][ldy], scales [M][ldy / 32]
@@ -59,28 +59,22 @@ struct Args {
   const uint8_t* xs;
   int ld;
   long gx, gs;
-  const bf16* x;  // P032: bf16 activation (quantized here) instead of xq / xs; row stride ldx
+  const bf16* x;  // P1002: bf16 activation (quantized here) instead of xq / xs; row stride ldx
   int ldx;
   int M;
-  const bf16* pw;  // P060 prologue operand (F8Act::pw, pld)
+  const bf16* pw;  // P1005 prologue operand (F8Act::pw, pld)
   int pld;
   int units;  // GEMM units (blockIdx.y < units); blockIdx.y == units: the Aux unit
-  F8Aux aux;  // P060: side RMSNorm by the unit after the GEMM units (x == nullptr: none)
-  int pfn;    // P064: k32 blocks per warp prefetched into L2 after griddepcontrol.wait (0: off)
+  F8Aux aux;  // P1005: side RMSNorm by the unit after the GEMM units (x == nullptr: none)
+  int pfn;    // P1006: k32 blocks per warp prefetched into L2 after griddepcontrol.wait (0: off)
 };
 
-__device__ __forceinline__ uint4 ldg_stream(const uint4* p) {
-  uint4 r;
-  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-               : "l"(p));
-  return r;
-}
+using gk::ldg_stream;  // weights: read once, L1 bypassed (the library's primitive)
 
 constexpr int kD = 8;  // k32 weight blocks in flight per warp (16: measured no faster)
-int g_pfn = kD;        // P064: blocks prefetched after the wait (tests: f8_test_pfn)
+int g_pfn = kD;        // P1006: blocks prefetched after the wait (tests: f8_test_pfn)
 
-// bf16 output element (m, r) of part P with its epilogue (P060)
+// bf16 output element (m, r) of part P with its epilogue (P1005)
 template <bool F32>
 __device__ __forceinline__ void put_out(const Part& P, int m, int r, float v) {
   if (F32) {
@@ -108,7 +102,7 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
   constexpr int NT = MT / 8;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int u = blockIdx.y;
-  if (u >= a.units) {  // P060 Aux unit: no cluster barriers here (none of its CTAs takes part in one)
+  if (u >= a.units) {  // P1005 Aux unit: no cluster barriers here (none of its CTAs takes part in one)
     asm volatile("griddepcontrol.wait;\n" ::: "memory");
     asm volatile("griddepcontrol.launch_dependents;\n" :::);
     if (blockIdx.z) return;
@@ -142,13 +136,13 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
 #pragma unroll
   for (int i = 0; i < kD; i++) wr[i] = ldg_stream(wt + i * 32);
 
-  // 2. block scales of the 4 tiles; then (P033 f8_pdl) wait for the previous kernel, let the next one start; then the
+  // 2. block scales of the 4 tiles; then (P1003 f8_pdl) wait for the previous kernel, let the next one start; then the
   //    activation and its scales (both griddepcontrol instructions are no-ops without programmatic launch)
   for (int c = threadIdx.x; c < 4 * kgl; c += 128)
     ssw[c] = P.ws[(size_t)(blk * 4 + c / kgl) * KG + (kbeg >> 7) + c % kgl];
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;\n" :::);
-  // P064 f8_pf_next: the first kD blocks have often landed already (requested under the previous kernel); while the
+  // P1006 f8_pf_next: the first kD blocks have often landed already (requested under the previous kernel); while the
   // activation is staged / computed below, the next a.pfn blocks of this warp go to L2, so DRAM keeps streaming
   if (a.pfn && lane == 0 && nkb > kD) {
     const uint32_t bytes = uint32_t(min(nkb - kD, a.pfn)) * 512u;
@@ -160,14 +154,14 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
     // (4 loads in flight per thread), rows past M zero
     const int per = klen >> 3;  // multiple of 32: a warp never straddles rows, 16 lanes = one group
     const int mv = min(MT, a.M - t0), tot = mv * per;
-    [[maybe_unused]] __shared__ float rs_s[MT], red_s[8 * 8];  // P060 kProRms: each row's rs
+    [[maybe_unused]] __shared__ float rs_s[MT], red_s[8 * 8];  // P1005 kProRms: each row's rs
     if constexpr (PRO == kProRms) {
       static_assert(MT <= 8, "rms_rows: 8 rows");
       p060::rms_rows_n(a.x + (size_t)t0 * a.ldx, a.ldx, a.k, mv, red_s, rs_s);
     }
     for (int c0 = threadIdx.x; c0 < tot; c0 += 4 * 128) {
       uint4 u[4];
-      [[maybe_unused]] uint4 u2[4];  // P060: the second operand (norm weight / gate / up half)
+      [[maybe_unused]] uint4 u2[4];  // P1005: the second operand (norm weight / gate / up half)
 #pragma unroll
       for (int j = 0; j < 4; j++) {
         const int c = c0 + j * 128, row = c / per, col = (c - row * per) * 8;
@@ -328,7 +322,7 @@ void launch(const Args& a, int units, int smem, cudaStream_t s) {
     at[na].val.clusterDim.x = a.smax, at[na].val.clusterDim.y = 1, at[na].val.clusterDim.z = 1;
     na++;
   }
-  if (e55::patch::on(e55::patch::f8_pdl)) {  // P033: may start while the previous kernel runs (waits in the kernel)
+  if (e55::patch::on(e55::patch::f8_pdl)) {  // P1003: may start while the previous kernel runs (waits in the kernel)
     at[na].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[na].val.programmaticStreamSerializationAllowed = 1;
     na++;
@@ -347,11 +341,11 @@ inline bool ok(const F8Lin& L, int M) {
   if (M > 32 || L.split > 8) return false;
   return smem_bytes(mt_for(M), L.k / L.split) <= 33 * 1024;
 }
-// P032: fused quantization only at M ≤ 8, ungrouped
+// P1002: fused quantization only at M ≤ 8, ungrouped
 inline bool fuse_ok(const F8Lin& L, int M) { return M <= 8 && L.groups == 1 && ok(L, M); }
 
 // one launch for weights Ls[0..n) on the same activation (n ≤ kParts, same k; every split divides the largest);
-// outs (P060, may be null): each weight's epilogue; aux (P060, may be null): the side RMSNorm
+// outs (P1005, may be null): each weight's epilogue; aux (P1005, may be null): the side RMSNorm
 template <bool F32>
 void forward_parts(const F8Lin* const* Ls, void* const* ys, const int* ldys, int n, const F8Act& x, int M,
                    cudaStream_t s, long gx, long gs, const F8Out* outs = nullptr, const F8Aux* aux = nullptr) {
@@ -397,7 +391,7 @@ void forward(const F8Lin& L, const F8Act& x, int M, void* y, int ldy, cudaStream
   forward_parts<F32>(Ls, ys, ldys, 1, x, M, s, gx, gs, out);
 }
 
-// P034: may these weights run as one launch? (each would take this path alone; same k; splits divide the largest)
+// P1004: may these weights run as one launch? (each would take this path alone; same k; splits divide the largest)
 inline bool multi_ok(const F8Lin* const* Ls, int n, const F8Act& x, int M) {
   if (n < 2 || n > kParts) return false;
   int smax = 1;

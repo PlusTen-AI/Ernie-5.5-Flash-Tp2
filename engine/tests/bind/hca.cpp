@@ -10,7 +10,7 @@
 #include "model/patches.h"
 
 namespace e55 {
-void hca_attn_long2_tune(int min_ch, int cap);  // hca.cu (tests): P172's dispatch bound and CTA cap
+void hca_attn_long2_tune(int min_ch, int cap);  // hca.cu (tests): P2012's dispatch bound and CTA cap
 }
 namespace {
 using e55::bf16;
@@ -77,7 +77,7 @@ void vha_out(torch::Tensor o, torch::Tensor z, torch::Tensor V, torch::Tensor me
                    q8.data_ptr<uint8_t>(), sc.data_ptr<uint8_t>(), st());
 }
 
-// ---- P042 fused chain
+// ---- P2201 fused chain
 void pre(torch::Tensor kv, torch::Tensor ckv, torch::Tensor ape, torch::Tensor nw, torch::Tensor meta, torch::Tensor inv,
          torch::Tensor rows, torch::Tensor ring, torch::Tensor comp, torch::Tensor state, torch::Tensor ws) {
   e55::hca_pre(B(kv), int(kv.size(1)), ckv.data_ptr<float>(), ape.data_ptr<float>(), B(nw), MT(meta),

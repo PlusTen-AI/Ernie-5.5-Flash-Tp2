@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.0 — 2026-12-02
+- kernels moved into the common layer's library (`engine/src/kernels/`: gemm, moe_common, latent, mhc): one skeleton per family with this engine's policies (accumulation order, rounding, split rules) as constants — the same kernels and the same bits; each family was compared bit for bit with the old kernel on random inputs and timed (no slowdown)
+- the same output: patch_check's golden stages are bitwise 1.0.0's (16 of 16)
+- patch numbers follow one list across the engines of this family (common 1–999, formats 1000s, blocks 2000s, drafters 3000s, model-only 4000s); every patch keeps its name — `E55_PATCHES` and settings are unchanged — and `patches.def` notes the old number (`was P…`)
+- removed patches that stayed off because they measured no gain or a loss (and two already retired): `rdma_numa`, `ar_graph_seq`, `hca_side`, `ctx_side`, `markov_pipe`, `markov_topk`, `hca_attn_long3`, `moe_fused128`, `draft_lm8`, `dsa_sel_split`, `dsa_q_own` — `E55_PATCHES` naming one of them is an unknown-patch error
+- tools: `engine/tests/patch_screen.py` measures every runtime patch once against the defaults in one load (A/B/A, a re-measure for any change beyond the noise, the output compared bit for bit) and reports it — it writes no defaults
+
 ## 1.0.0 — 2026-12-02
 - the engine and server on a common layer shared with the other GB10 engines of this family: a fixed engine interface (iface 1, docs/iface.md — `init(cfg)` returns the engine's facts, which the server checks; every fill / step / run names its kind: a prompt chunk, a prompt's last rows and injected tokens run the prefill kernels, decode and verify steps the decode ones, as in 0.7.0), the common server (main, scheduler, KV guard, HTTP front, chat front, settings, control) in place of 0.7.0's own, and the model's part in `server/model.py`, `server/chat_model.py` (Baidu's Python chat protocol, `server/ernie_proto/`, unchanged, behind the common chat front) and `serve.model.toml`; ERNIE's binding makes 0.7.0's engine calls in 0.7.0's order (fewer drafts near a slot's end, the drafts drawn again after a forced token, the round-cost tables after the KV pool)
 - the same output: patch_check's golden stages are bitwise 0.7.0's (16 of 16: a 16K prefill in one step and in chunks, decode, 5- and 16-row steps, 32 / 64 / 128-row verify steps, DSpark drafts and confidences, the prefill rule's state), and a server session passed (smoke, tools, thinking, the same tokens alone / at once / again for sampled and greedy requests, prefix reuse ≥ 99.7 %)

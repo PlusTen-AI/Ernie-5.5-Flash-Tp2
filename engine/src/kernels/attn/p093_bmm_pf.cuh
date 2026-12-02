@@ -1,4 +1,4 @@
-// p093_bmm_pf.cuh — P093 dsa_bmm_pf: the per-head W_UK / W_UV GEMMs of dsa_bmm at prefill sizes (M > 16), selected
+// p093_bmm_pf.cuh — P2009 dsa_bmm_pf: the per-head W_UK / W_UV GEMMs of dsa_bmm at prefill sizes (M > 16), selected
 // by patch::on(dsa_bmm_pf). Included by dsa.cu inside its anonymous namespace (runs its k_bmm template).
 //
 // Bitwise contract — the base kernel itself (dsa.cu k_bmm<MT>): every output element is the same m16n8k16 chain over

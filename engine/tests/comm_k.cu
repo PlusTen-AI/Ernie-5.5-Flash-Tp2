@@ -1,6 +1,6 @@
 // comm_k.cu — test-only kernel for engine/tests/test_comm.py: a weight-stream stand-in (reads `bytes` once, like a
 // decode GEMM, launched as a programmatic dependent with griddepcontrol.wait + launch_dependents at its start, as
-// P030's decode GEMM) (its result is never stored: the buffers hold ones).
+// P1000's decode GEMM) (its result is never stored: the buffers hold ones).
 #include <cuda_runtime.h>
 
 #include <cstdint>

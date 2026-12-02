@@ -1,12 +1,12 @@
-// p242_vha_q.cuh — P242 dsa_vha_q: dsa_vha_gate written as o_proj's FP8-block activation, selected by
+// p242_vha_q.cuh — P1018 dsa_vha_q: dsa_vha_gate written as o_proj's FP8-block activation, selected by
 // patch::on(dsa_vha_q). Included by dsa.cu inside its anonymous namespace (after p047_vha.cuh).
 //
 // Bitwise contract — the bytes of act_quant (kernels/gemm/fp8.cu k_act_quant, group 128) on dsa_vha_gate's bf16 y:
 // every y element is the base's (a = Σ_r V[h][r]·z[r][d] as the same fma chain over r = 0 … 15 from 0, o' = bf16(o +
 // a), y = bf16(o'·gate)); per 128 columns of a row amax = the max of |y| (fmaxf: any order is the same value), the
 // scale e = act_scale_e8(amax, 1e-10), each byte quant_e4m3(y, e) — act_quant's helpers on the same floats. No bf16
-// y is stored and no act_quant launch runs (GLM5.3F P628's form: the producer writes the GEMM's input).
-// Schedule: one CTA a row (P047's), 256 threads = 4 heads × 64 lanes of 4 consecutive dims; a warp holds one 128-column
+// y is stored and no act_quant launch runs (GLM5.3F P1017's form: the producer writes the GEMM's input).
+// Schedule: one CTA a row (P2203's), 256 threads = 4 heads × 64 lanes of 4 consecutive dims; a warp holds one 128-column
 // quantization group (its amax one warp reduction, its 128 bytes one 4-byte store a lane); z[·][d…d+3] in registers,
 // V in shared memory.
 #pragma once

@@ -1,8 +1,8 @@
-// p071_dsa_ws.cuh — P071 dsa_attn_ws: prefill sparse MLA attention (dsa_attn, the NH = 32 path of P045) with the score
+// p071_dsa_ws.cuh — P2005 dsa_attn_ws: prefill sparse MLA attention (dsa_attn, the NH = 32 path of P2002) with the score
 // and P·V work on separate warps. Included by dsa.cu inside its anonymous namespace after p045_attn.cuh (uses its
 // constants, Smem helpers' arithmetic and the merge).
 //
-// Bitwise contract — P045's (= the base's): per (row, 256-key chunk) the same 32-key tiles in list order, the same
+// Bitwise contract — P2002's (= the base's): per (row, 256-key chunk) the same 32-key tiles in list order, the same
 // scores (Sᵀ = K·Qᵀ, the m16n8k16 chain over the 36 k-steps in order, × 256^-0.5), the same online softmax per tile
 // (max, f = expf(m_old − mx), p = expf(s − mx), P = bf16(p), the tile sum Σ p in key order from 0, l = l·f + sum,
 // o = o·f then the two k16 P·V MMAs) and the same chunk merge by the row's last CTA. Only the schedule differs:
@@ -18,7 +18,7 @@
 namespace p071 {
 
 constexpr int kSW = 8, kVW = 8, kThreads = 32 * (kSW + kVW);  // 512: score groups 0 / 1 (even / odd tiles), P·V
-constexpr int kCpc = 3;  // most chunks per CTA (P045's prefill grouping; whole rows overflow L2 with partials)
+constexpr int kCpc = 3;  // most chunks per CTA (P2002's prefill grouping; whole rows overflow L2 with partials)
 constexpr int NH = 32, TPC = kChunk / kKT, SL = 2 * NH + NH * kKvLora;
 // named barriers: P ready [2], K tile ready [2], P·V warps' own, running max / sum handed to the other score group [2]
 enum { kBarP = 1, kBarK = 3, kBarV = 5, kBarM = 6, kBarL = 8 };
@@ -80,7 +80,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   const int si = warp, vw = warp - kSW, vt = tid - 32 * kSW, u8 = vt & 7, k8 = vt >> 3;  // score / P·V index, thread
   float* wrow = ws + (size_t)ri * nch * SL;
 
-  // ---- P·V warps' K tile gather (P045 Raw: latent bytes 16·lane … of keys vw + 8i, k_pe unit u8 of key k8) ---------
+  // ---- P·V warps' K tile gather (P2002 Raw: latent bytes 16·lane … of keys vw + 8i, k_pe unit u8 of key k8) ---------
   uint4 rkv[4], rpe;
   float rsc[4];
   auto load = [&](int k0, const int* keys) {
@@ -289,7 +289,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   __syncthreads();
   if (!S.last) return;
   __threadfence();
-  // ---- the row's last CTA: merge the chunk partials (P045 / base k_mla_merge arithmetic; DsaPart: this rank's
+  // ---- the row's last CTA: merge the chunk partials (P2002 / base k_mla_merge arithmetic; DsaPart: this rank's
   // partial, no sink)
   const float* wr = wrow;
   const bool fin = !P.f32 && !P.o;
@@ -333,7 +333,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   if (tid == 0) ctr[ri] = 0;
 }
 
-// P045's NH = 32 launches (all but the few-CTA decode case), same chunk grouping
+// P2002's NH = 32 launches (all but the few-CTA decode case), same chunk grouping
 inline bool wanted(int M, int max_keys, int nsm) { return 2 * M * std::max(1, (max_keys + kChunk - 1) / kChunk) > nsm; }
 inline void run(const bf16* q576, const int* list, const int* cnt, const RowMeta* meta, DsaCache c, const float* sink,
                 int M, int max_keys, bf16* olat, float* ws, size_t ws_bytes, cudaStream_t s, DsaPart P = {}) {

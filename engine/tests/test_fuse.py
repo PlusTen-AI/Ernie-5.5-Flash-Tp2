@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """test_fuse.py — decode-path fusions around the GEMMs, on real checkpoint weights (tests/bind/fuse.cpp).
   python3 engine/tests/test_fuse.py --model /models/ERNIE-5.5-Flash-Preview --table /work/cache/table.tsv [--no-time]
-1. P060 f8_fuse_ops: model.cc's decode sequences (HCA qkv → norms → q_up + gate → σ … wo_a → z ⊙ gate → o_proj; DSA
+1. P1005 f8_fuse_ops: model.cc's decode sequences (HCA qkv → norms → q_up + gate → σ … wo_a → z ⊙ gate → o_proj; DSA
    qkv → norms → q_b + gate + iq → σ; MoE fc1 + shared gate/up → latent MXFP8 · SiTU → down · latent_norm → fc2 + shared;
    dense gate/up → SiTU → down) base (separate misc kernels) vs fused: every output bitwise equal, M = 1 … 8, both ranks,
    several random inputs; then ms per layer back to back over several layers (cold weights), base → fused.
-2. P061 lin_pdl / P062 lin12: router and compressor linears (fp32 out) bitwise equal to the base path; ms per call
+2. P061 lin_pdl / P770 lin12: router and compressor linears (fp32 out) bitwise equal to the base path; ms per call
    back to back (after an FP8 GEMM, as in the step), base → patch.
-3. P063 sparse_wire: sampling from the two vocab halves' top-64 records (sample_cands per half → sample_rows_sparse)
+3. P800 sparse_wire: sampling from the two vocab halves' top-64 records (sample_cands per half → sample_rows_sparse)
    gives sample_rows' tokens and probabilities on the full rows, bitwise, for the sampling settings it takes (greedy,
    top_k ≤ 64, top_p ≤ 0; with / without min_p); this rank's ms after multimax, full → sparse (all-gathers not
    included: 2 × R × 402 KB full rows vs 2 × R × 520 B records)."""
@@ -118,7 +118,7 @@ for kind in ("hca", "dsa", "moe", "dense"):
         vs += vv
     if kind == "dense":
         continue  # (model.cc keeps the dense FFN unfused: SiTU over k = 7168 per CTA costs more than it saves at M ≥ 4)
-    print(f"    {kind} × {len(hs)} layers back to back, µs per layer: base → P064 → P060 + P064")
+    print(f"    {kind} × {len(hs)} layers back to back, µs per layer: base → P1006 → P1005 + P1006")
     for M in (1, 4, 8, 16, 32, 4096):
         inp, oq, os_, lat = inputs(M, 1)
         t = []
@@ -153,7 +153,7 @@ if "ops" in only and not a.no_time:
                 line += f" M={M} {t[0]:.1f} → {t[1]:.1f} (+{t[1] - t[0]:.1f}) ·"
             print(line.rstrip(" ·"))
 
-# 2. router / compressor linears: bf16 copy (base) vs P013's 12-bit copy (P062), each with / without P061 PDL
+# 2. router / compressor linears: bf16 copy (base) vs P013's 12-bit copy (P770), each with / without P061 PDL
 if "lin" in only:
     LIN = {"router": lambda i: [L(i) + "block_sparse_moe.gate.weight", L(i) + "block_sparse_moe.gate.weight_1"],
            "compressor": lambda i: [L(i) + "self_attn.core_attention.compressor.linear_wkv.weight",

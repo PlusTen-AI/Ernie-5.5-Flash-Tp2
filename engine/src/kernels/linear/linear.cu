@@ -15,7 +15,7 @@
 // chunk size and stage count are scheduling only (chosen per M), they do not change any row's arithmetic.
 // P013 lin_pack12 (p013_pack12.cuh): with the patch on, a bf16 Lin that holds the 12-bit copy is read from it here
 // (format kPack12); unpacking rebuilds the exact bf16 operands, so every output is bitwise the bf16 copy's.
-// P097 / P098 (p098_lin12_prefill.cuh): a Lin with only the 12-bit copy (lin_make kPack12Only) is read from it at every
+// P771 / P098 (p098_lin12_prefill.cuh): a Lin with only the 12-bit copy (lin_make kPack12Only) is read from it at every
 // M — here at M ≤ 64 whatever P013's switch, M > 64 by p098's tiled kernel (or 64-row passes of this one).
 #include <cooperative_groups.h>
 
@@ -337,7 +337,7 @@ void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
 #include "kernels/linear/linear_prefill.cuh"  // large-M path (big::forward)
 #include "kernels/linear/p004_gemm_tune.cuh"  // P004 gemm_tune: faster large-M path (p004::forward, same bits)
 #include "kernels/linear/p098_lin12_prefill.cuh"  // P098 lin12_prefill: large-M path over the 12-bit copy (same bits)
-#include "kernels/linear/p114_lin_pair.cuh"  // P114 lin_pair / P115 lin_small / P193 lin_small64: small decode grids (same bits)
+#include "kernels/linear/p114_lin_pair.cuh"  // P114 lin_pair / P115 lin_small / P772 lin_small64: small decode grids (same bits)
 #include "kernels/linear/p670_lin_parts.cuh"  // P670 lin_split_pf: large-M K-split shapes / same-input parts (same bits)
 
 // Scheduling per M (measured on GB10): 48 KB per CTA (2 per SM) by default; for M > 16 with 97–144 CTAs, half-size
@@ -415,12 +415,12 @@ void forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
     if (M > kDecodeRows) qlog::fail("linear", "NVFP4 weights need M ≤ %d (M %d)", kDecodeRows, M);
     return dispatch<WMat::NVFP4, F32>(L, x, y, M, s);
   }
-  if (M <= p114::max_rows() && patch::on(patch::lin_small)) {  // P115 (P193: ≤ 64 rows): one-warp CTAs (same bits)
+  if (M <= p114::max_rows() && patch::on(patch::lin_small)) {  // P115 (P772: ≤ 64 rows): one-warp CTAs (same bits)
     const Lin* Ls[1] = {&L};
     void* ys[1] = {y};
     if (p114::takes(Ls, 1, M) && p114::warps_of(Ls, 1) < 4) return p114::forward_parts<F32>(Ls, ys, 1, x, M, s);
   }
-  const bool only12 = L.pk && !L.w;  // P097 / P098: no bf16 copy — every M reads the 12-bit one
+  const bool only12 = L.pk && !L.w;  // P771 / P098: no bf16 copy — every M reads the 12-bit one
   if (M <= kDecodeRows && L.pk && (only12 || patch::on(patch::lin_pack12)))
     return dispatch<kPack12, F32>(L, x, y, M, s);  // P013
   if (M > kDecodeRows && p098::takes<F32>(L) && (only12 || (patch::on(patch::lin12_prefill) && !L.dec12)) &&
@@ -486,7 +486,7 @@ Lin lin_make(int fmt, int n, int k, const uint8_t* w, const uint8_t* s, int spli
   const int KB = k / 32, tiles = L.npad / 16, chunks = KB / chunk_blocks(fmt);
   L.split = split > 0 ? split : pick_split(fmt, L.npad, k);
   if (L.split > kMaxSplit || chunks % L.split) qlog::fail("linear", "split %d not possible (chunks %d)", L.split, chunks);
-  if (pack12 == kPack12Only) {  // P097 / P098: the 12-bit copy alone (the bf16 kernel layout is never uploaded)
+  if (pack12 == kPack12Only) {  // P771 / P098: the 12-bit copy alone (the bf16 kernel layout is never uploaded)
     p013::build(L, reinterpret_cast<const uint16_t*>(w));
     return L;
   }

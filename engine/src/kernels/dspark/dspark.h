@@ -31,7 +31,7 @@ void dsp_ctx_rows(const bf16* kv, int ldkv, const int* pos, const int* slot, int
 // of the block), p0 (anchor position), pend (its last position); ring: this stage's [slots][256][584] → o [M, 32, 512]
 void dsp_attn(const bf16* q, const uint8_t* rows, const RowMeta* meta, const uint8_t* ring, const float* sink, int M,
               bf16* o, cudaStream_t s);
-// P129 draft_attn: hca_q_prep (draft RoPE inv) + hca_kv_rows of the block (kv [M, 512] bf16 after kv_layernorm, row
+// P3102 draft_attn: hca_q_prep (draft RoPE inv) + hca_kv_rows of the block (kv [M, 512] bf16 after kv_layernorm, row
 // stride ldkv) + dsp_attn + vha_partial (U: this rank's [32][16]) in one launch, programmatic dependent — q raw from
 // q_up → o [M, 32, 512] bf16 and zp [M, 16, 512] fp32, the bytes of the four base launches (rows_ is not written)
 void dsp_attn_fused(const bf16* q, const bf16* kv, int ldkv, const RowMeta* meta, const uint8_t* ring, const float* sink,
@@ -42,27 +42,17 @@ void dsp_attn_fused(const bf16* q, const bf16* kv, int ldkv, const RowMeta* meta
 // multimax(base + w2 · w1t[prev]) (w1t [V, 256] bf16, w2 [Vh, 256] bf16, both fp32 products / sums). Greedy: part
 // [K][nb] (value, id) — each CTA's first maximum (global id off + v).
 int dsp_markov_blocks(int Vh);
-int dsp_markov_rows();  // vocabulary rows a sweep CTA covers (block vb: rows vb · this … )
-// w2q / w2s (P082 markov8, else null): w2 as e4m3 [Vh, 256] + UE8M0 [Vh, 8] instead of bf16. g0 / ng: this launch is
-// CTAs g0 … g0 + ng − 1 of the sweep's dsp_markov_blocks(Vh) (ng < 0: to the end); back: CTA g sweeps vocabulary block
-// nb − 1 − g instead of g (P161 markov_back / P163 markov_pipe) — the same values in every element of out and part
+// w2q / w2s (P3100 markov8, else null): w2 as e4m3 [Vh, 256] + UE8M0 [Vh, 8] instead of bf16. back: CTA g sweeps
+// vocabulary block nb − 1 − g instead of g (P3105 markov_back) — the same values in every element of out and part
 void dsp_markov(const float* base, const int* brow, const int* seq, const int* prev, const bf16* w1t, const bf16* w2,
                 const uint8_t* w2q, const uint8_t* w2s, int Vh, int off, const float* mm, int K, float* out,
-                const int* orow, float2* part, cudaStream_t s, int g0 = 0, int ng = -1, bool back = false);
-// P083 markov_topk: item k's row brow[k] of cands [*][kSparseRec] (this rank's top-64 base logits, sample_cands):
-// y_j = multimax(x_j + w2[id_j − off] · w1t[prev]); greedy: exch [2][K][2] as dsp_argmax writes it (this rank's first
-// maximum); sampled (oc != null): oc [K][64] the candidates with y (each rank's, gathered by the caller)
-void dsp_markov_topk(const SparseCand* cands, const int* brow, const int* seq, const int* prev, const bf16* w1t,
-                     const bf16* w2, int off, const float* mm, int K, int rank, float* exch, SparseCand* oc,
-                     cudaStream_t s);
-// sampled drafts from candidates: q rows [K, V] = −inf except both ranks' candidates (oc2 [2][K][64])
-void dsp_cand_rows(const SparseCand* oc2, int K, float* q, cudaStream_t s);
+                const int* orow, float2* part, cudaStream_t s, bool back = false);
 // part → exch [2][K][2] fp32: this rank's (max, id) at [rank], zeros at the other rank (all-reduced next)
 void dsp_argmax(const float2* part, int nb, int K, int rank, float* exch, cudaStream_t s);
 // after the all-reduce: token = the first maximum of the two candidates (rank 0's ids are lower); prev[seq[k]] = token,
 // drafts[seq[k] · kDspMaxN + step] = token
 void dsp_pick(const float* exch, int K, const int* seq, int step, int* prev, int* drafts, cudaStream_t s);
-// P130 draft_chain (greedy, markov8's w2q / w2s): step `step` of the chain in one launch — the previous step's pick
+// P3103 draft_chain (greedy, markov8's w2q / w2s): step `step` of the chain in one launch — the previous step's pick
 // (k_pick's rule on its all-reduced exchange rows pex [2][pK][2], items' sequences pseq [pK]; step 0: pex = null, the
 // previous token is last[seq]) with CTA 0 writing that step's drafts, dsp_markov's sweep over this rank's half, and
 // dsp_argmax's candidate per item in ex [2][K][2] by the last CTA (cnt: this step's counter, 0 between launches;

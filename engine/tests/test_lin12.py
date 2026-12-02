@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_lin12.py — P098 lin12_prefill / P097 lm12_only (kernels/linear p098_lin12_prefill.cuh) on the checkpoint's
+"""test_lin12.py — P098 lin12_prefill / P771 lm12_only (kernels/linear p098_lin12_prefill.cuh) on the checkpoint's
 router (gate.weight ‖ gate.weight_1) and HCA compressor (linear_wkv ‖ linear_wgate) of layers 1–4 (rank 0), fp32 out:
 1. bitwise: the 12-bit-only Lin through P098's prefill kernel (both tiles) == the bf16 Lin's current prefill GEMM (P098
    off) at M = 1024 and 4096; lm_head (no K split) at M = 96
@@ -43,7 +43,7 @@ ok = True
 torch.manual_seed(0)
 print("[lin12] router / compressor: current (bf16 copy, P098 off) vs 12-bit only (P098, tile 128×128 · 128×64)")
 for tag, names in NAMES.items():
-    hb = [m.lin(names(i), 1) for i in LAY]  # as today: bf16 + P062's 12-bit copy
+    hb = [m.lin(names(i), 1) for i in LAY]  # as today: bf16 + P770's 12-bit copy
     hp = [m.lin(names(i), 2) for i in LAY]  # P098: the 12-bit copy only
     n, k, sp, hw, hk, nx = m.lin_info(hp[0])
     assert hw == 0 and hk == 1, "12-bit-only Lin still has a bf16 copy"
@@ -74,7 +74,7 @@ for tag, names in NAMES.items():
               f"[128×128 {tt[0]:.3f} · 128×64 {tt[1]:.3f}]")
     m.free_all()
 
-# lm_head (no K split, P097): R > 64 rows go through P098's kernel
+# lm_head (no K split, P771): R > 64 rows go through P098's kernel
 hb, hp = m.lin(["lm_head.weight"], 1), m.lin(["lm_head.weight"], 2)
 x = torch.randn(96, 4096, device="cuda").bfloat16()
 m.set_patch("lin12_prefill", False)

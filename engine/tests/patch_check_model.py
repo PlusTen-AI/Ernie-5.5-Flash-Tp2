@@ -3,13 +3,13 @@ prefill of slot 0 (--long one: one 16384-row step; chunks: four 4096-row steps).
   long   slot 0: 16384 positions (logits of 16 rows around the lane / part bounds)
   c1     slot 1: a 4096-row chunk (8 rows around the 1024-row lane bounds)
   c2     slot 1: a 3000-row chunk on top (8 rows around its lane bounds 768 / 1536 / 2240)
-  dec    slot 1: 12 greedy decode steps through step() (logits), then 4 through run() (greedy; P063 when on) → tokens
+  dec    slot 1: 12 greedy decode steps through step() (logits), then 4 through run() (greedy; P800 when on) → tokens
   r5     slot 1: one 5-row step, all logits · r16: slot 1 (10 rows) + slot 0 (6 rows) in one 16-row step, all logits
 and its own:
   w64    (--wide: 16 slots, 128 logit rows) slots 2 … 15 prefilled (600 + 211·s tokens each), then a verify-shaped step
          of 8 sequences × 8 rows (slots 0 … 7, all logits: B = 8 at block 7)
   w32    (--wide --w32) first the same over slots 0 … 3: 32 rows (B = 4; the later stages' positions move by 8)
-  w128   the same over all 16 slots: 128 rows (B = 16) — the mid-M decode kernels (P190 – P193, P200) and their bases
+  w128   the same over all 16 slots: 128 rows (B = 16) — the mid-M decode kernels (P2705 – P772, P1012) and their bases
   dsp    (--dspark) after dspark_init, slots 0 / 1 reset: one 2601-row step of both (1500 + 1101 rows: lanes, the last
          one odd; 10 logit rows around the lane / sequence bounds), then greedy drafts + confidences (depth 7) at both
          anchors — the draft's context rows of that step

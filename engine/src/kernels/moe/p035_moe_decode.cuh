@@ -1,4 +1,4 @@
-// p035_moe_decode.cuh — P035 moe_decode: the routed experts of a decode / verify call (M ≤ 8 rows) in two launches
+// p035_moe_decode.cuh — P2700 moe_decode: the routed experts of a decode / verify call (M ≤ 8 rows) in two launches
 // instead of six (k_plan ×2, k_scan, k_up, k_down, k_combine), included by moe.cu (uses its layouts and helpers).
 //   k_up35  : CTA (c, u) = union slot u's expert × inter dims [32c, 32c+32) (the base's k_up tile). Every CTA builds
 //             the union of the call's experts (ascending id) from ids itself; the expert's pairs (row, slot) in row
@@ -36,8 +36,8 @@ __device__ __forceinline__ uint32_t ld_nc8(const void* p) {
   asm volatile("ld.global.nc.u8 %0, [%1];" : "=r"(r) : "l"(p));
   return r;
 }
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
-__device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+using moe_common::pdl_trigger;  // PDL: kernels/moe_common/sync.cuh
+using moe_common::pdl_wait;
 
 // The union of the experts picked by the call's P = M·10 (row, slot) pairs: bitmap + prefix → slot of an expert.
 struct Sel {
@@ -97,7 +97,7 @@ __global__ void __launch_bounds__(128) k_up35(const uint2* __restrict__ W, const
   if (tid == 0) s_rows = 0, s_e = -1;
   sel_build(S, ids, P, id);
   if (u >= S.n) return;
-  pdl_launch();
+  pdl_trigger();
   if (tid < 16) {
     const int cnt = __popc(S.mask[tid]), k = u - S.pre[tid];
     if (k >= 0 && k < cnt) s_e = tid * 32 + int(__fns(S.mask[tid], 0, k + 1));

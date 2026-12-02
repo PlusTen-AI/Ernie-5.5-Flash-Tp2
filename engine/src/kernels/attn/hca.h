@@ -56,25 +56,25 @@ void vha_partial(const bf16* o, int D, const float* U, int M, float* zp, cudaStr
 void hca_vha_out(const bf16* o, const float* z, const float* V, const RowMeta* meta, const float* inv_freq, int M,
                  uint8_t* q, uint8_t* sc, cudaStream_t s);
 
-// ---- P042 hca_fuse (patches.def; model.cc calls these instead of the nine stages above when it is on) --------------
+// ---- P2201 hca_fuse (patches.def; model.cc calls these instead of the nine stages above when it is on) --------------
 // hca_pre: hca_kv_rows + the group-closing rows of hca_compress (the compressor state update moves to hca_post);
-// ws: scratch of ≥ M · 64 B (P044 at decode, P089 at prefill)
+// ws: scratch of ≥ M · 64 B (P2202 at decode, P2204 at prefill)
 void hca_pre(const bf16* kv, int ldkv, const float* ckv, const float* ape, const bf16* normw, const RowMeta* meta,
              const float* inv_freq, int M, uint8_t* rows, HcaCache c, float* ws, size_t ws_bytes, cudaStream_t s);
 // hca_attn_fused: hca_q_prep on the raw q (q is read, not written back) + hca_attn + vha_partial (zp [M, 16, 512])
 void hca_attn_fused(const bf16* q, const uint8_t* rows, const RowMeta* meta, HcaCache c, const float* sink,
                     const float* inv_freq, const float* U, int M, int max_keys, bf16* o, float* zp, float* ws,
                     size_t ws_bytes, cudaStream_t s);
-// P150 hca_attn_long (tests / tuning): ≤ G chunks per work item, rows of ≥ min_ch chunks (≤ 0: unchanged)
+// P2011 hca_attn_long (tests / tuning): ≤ G chunks per work item, rows of ≥ min_ch chunks (≤ 0: unchanged)
 void hca_attn_long_tune(int G, int min_ch);
 // hca_post: hca_vha_out + hca_ring_store + the state update of hca_compress (rows, ckv, ape as given to hca_pre)
 void hca_post(const bf16* o, const float* z, const float* V, const RowMeta* meta, const float* inv_freq,
               const uint8_t* rows, const float* ckv, const float* ape, int M, HcaCache c, uint8_t* q, uint8_t* sc,
               cudaStream_t s);
-// P100 a2a_attn: hca_post's ring store + state update alone (every row; the VHA part: hca_vha_out on the row owner)
+// P703 a2a_attn: hca_post's ring store + state update alone (every row; the VHA part: hca_vha_out on the row owner)
 void hca_post_state(const RowMeta* meta, const uint8_t* rows, const float* ckv, const float* ape, int M, HcaCache c,
                     cudaStream_t s);
-// P100: the row owner's VHA of all 64 heads: z = fl(zp + Σ_h Up[h]·op[h]) (the peer's partial by vha_partial's chain,
+// P703: the row owner's VHA of all 64 heads: z = fl(zp + Σ_h Up[h]·op[h]) (the peer's partial by vha_partial's chain,
 // added as the all-reduce adds), then hca_vha_out of this rank's heads (om, Vm → qm / sm) and the peer's (op, Vp → qp /
 // sp), z never stored; om / op [M, 32, 512], zp [M, 16, 512] (this rank's partial)
 void hca_vha_own(const bf16* om, const bf16* op, const float* zp, const float* Up, const float* Vm, const float* Vp,

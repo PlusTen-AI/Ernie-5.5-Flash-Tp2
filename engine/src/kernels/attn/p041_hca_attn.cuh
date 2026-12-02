@@ -1,4 +1,4 @@
-// p041_hca_attn.cuh — P041 hca_attn_tc (included by hca.cu): HCA attention with the base kernel's arithmetic, bit for
+// p041_hca_attn.cuh — P2000 hca_attn_tc (included by hca.cu): HCA attention with the base kernel's arithmetic, bit for
 // bit (k_attn + k_merge: same fixed chunks of 256 keys, same 32-key softmax tiles, same mma.sync m16n8k16 chains in
 // the same order, same merge order), restructured for speed:
 //   - one CTA = one query row × all 32 heads × a slice of DS output dims (M ≤ 8: DS = 64, 8 CTAs per row; else
@@ -10,7 +10,7 @@
 //   - the 32-key tiles' online-softmax statistics of a pass are computed by all threads at once (prefix max over
 //     tiles; the per-tile sum is the base's sequential sum, handed lane to lane);
 //   - P·V over the slice from dequantized V rows in shared memory;
-//   - optional fusions (P042): q_prep on load (q read raw, never written back) and vha_partial on the merged output.
+//   - optional fusions (P2201): q_prep on load (q read raw, never written back) and vha_partial on the merged output.
 // Helpers copied from attn_common.cuh (rope, KV row parts) so this file does not depend on its later changes.
 #pragma once
 

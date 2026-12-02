@@ -229,7 +229,7 @@ def encode(kw):
     return chat.encode_chat(chat.render(kw["messages"], normalize_tools(kw.get("tools")), thinking=True, level="high"))
 
 
-DRAFT_PATCHES = ("draft_lm8", "draft_lm4", "markov8", "markov_topk")
+DRAFT_PATCHES = ("draft_lm4", "markov8")
 
 
 def agree():
@@ -237,7 +237,7 @@ def agree():
     dflt = {p: E.patch_on(p) for p in DRAFT_PATCHES}
     for p in DRAFT_PATCHES:
         E.patch(p, False)
-    say("[agree] base draft (P080–P083 off)")
+    say("[agree] base draft (P801 / P3100 off)")
     agree_run("base")
     if any(dflt.values()):
         for p, v in dflt.items():
@@ -491,10 +491,9 @@ def curve():
 
 
 def variants():
-    """The draft patches (P080–P083) one by one: single stream, greedy, N=4, every prompt (tokens equal plain's by
+    """The draft patches (P801 / P3100) one by one: single stream, greedy, N=4, every prompt (tokens equal plain's by
     construction — greedy verification). The fastest set stays on for the later phases."""
-    cfgs = [("base", ()), ("lm8", ("draft_lm8",)), ("lm4", ("draft_lm4",)), ("markov8", ("markov8",)),
-            ("topk", ("markov_topk",)), ("lm4+markov8", ("draft_lm4", "markov8"))]
+    cfgs = [("base", ()), ("lm4", ("draft_lm4",)), ("markov8", ("markov8",)), ("lm4+markov8", ("draft_lm4", "markov8"))]
     best = None
     for tag, on in cfgs:
         for p in DRAFT_PATCHES:
@@ -637,7 +636,7 @@ def c4gate():
 
 
 # The ratio policy's cost table: ms of a round by verified drafts = the target step by rows (curve, measured on
-# rank 0: 1 … 8 rows) + the draft (P081 + P082, N = 7). Fixed numbers: both ranks must decide the same verify count.
+# rank 0: 1 … 8 rows) + the draft (P801 + P3100, N = 7). Fixed numbers: both ranks must decide the same verify count.
 CURVE_MS = [36.9, 40.9, 44.7, 48.0, 51.3, 56.2, 59.1, 61.1]
 DRAFT_MS = 5.3
 

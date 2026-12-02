@@ -1,4 +1,4 @@
-// p047_vha.cuh — P047 dsa_vha_fast: dsa_vha_gate (base: dsa.cu k_vha_gate), selected by patch::on(dsa_vha_fast).
+// p047_vha.cuh — P2203 dsa_vha_fast: dsa_vha_gate (base: dsa.cu k_vha_gate), selected by patch::on(dsa_vha_fast).
 // Included by dsa.cu inside its anonymous namespace.
 //
 // Bitwise contract — every output element is the base's: a = Σ_r V[h][r]·z[r][d] as the same fma chain over r = 0 …

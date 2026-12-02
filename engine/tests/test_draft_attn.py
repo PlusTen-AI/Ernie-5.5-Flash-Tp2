@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_draft_attn.py — P129 draft_attn on one GPU (node B): the fused draft-stage attention launch vs the base chain
+"""test_draft_attn.py — P3102 draft_attn on one GPU (node B): the fused draft-stage attention launch vs the base chain
 (hca_q_prep + hca_kv_rows + dsp_attn + vha_partial) on synthetic rows — o and the VHA partial z bit for bit, and µs per
 call (CUDA events, warm, back to back).
   tools/agent.sh draft --gpu python3 engine/tests/test_draft_attn.py"""
@@ -70,7 +70,7 @@ def case(M, P, slot=1, stage=1, reps=200):
 ok = all([case(7, 600), case(4, 600), case(1, 600), case(7, 20, slot=3, stage=2), case(15, 300)])
 print(f"[draft_attn] all bitwise: {'YES' if ok else 'NO'}")
 
-# P130: the greedy Markov chain of one sequence (no exchange on one GPU), base launches vs dsp_chain
+# P3103: the greedy Markov chain of one sequence (no exchange on one GPU), base launches vs dsp_chain
 Vh, V = 100608, 201216
 base = torch.randn(7, Vh, device=dev) * 4
 w1t = (torch.randn(V, 256, device=dev) * 0.5).to(torch.bfloat16)

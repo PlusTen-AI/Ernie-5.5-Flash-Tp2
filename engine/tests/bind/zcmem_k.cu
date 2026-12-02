@@ -1,4 +1,4 @@
-// zcmem_k.cu — kernels and allocation for tests/bind/zcmem.cpp (P176 feasibility: GPU access to cuMemCreate
+// zcmem_k.cu — kernels and allocation for tests/bind/zcmem.cpp (P707 feasibility: GPU access to cuMemCreate
 // HOST_NUMA memory — the NIC-registrable kind — against cudaMalloc memory: streaming read / write / copy, L2 reuse).
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -25,7 +25,7 @@ __global__ void k_copy(const uint4* __restrict__ s, uint4* d, size_t n) {
 }
 }  // namespace
 
-// kind 0: cudaMalloc · 1: cuMemCreate pinned on the host NUMA node, mapped for this GPU and the CPU (P132's region)
+// kind 0: cudaMalloc · 1: cuMemCreate pinned on the host NUMA node, mapped for this GPU and the CPU (zc_alloc's region)
 void* zc_alloc(int kind, size_t bytes, unsigned long long* handle, size_t* mapped) {
   if (kind == 0) {
     void* p = nullptr;

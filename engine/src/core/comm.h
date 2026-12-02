@@ -19,12 +19,12 @@
 // order on the GPU — the transport takes one call at a time — and both ranks must issue the same calls in the same
 // order. With the patch off, *_async runs the plain collective on s and returns −1 (join(−1) does nothing).
 //
-// P094 sp_resid — reduce_scatter_bf16: buf [world·n] bf16 (world partials of rows split in world parts): rank r's part
+// P261 sp_resid — reduce_scatter_bf16: buf [world·n] bf16 (world partials of rows split in world parts): rank r's part
 // [r·n, (r+1)·n) ends as the all-reduce would leave it (world 2: the same bf16(float(a) + float(b)) of the same two
 // values — RDMA: rdma_ar's add with the peer's half as the source; NCCL: an all-reduce of every part). World 2: the
 // peer's half is left as sent (this rank's partial); world > 2: the other parts are unspecified.
 //
-// P176 zc_a2a — zero-copy puts (rdma_ar.h): zc_alloc gives NIC-registered activation memory (nullptr without the RDMA
+// P707 zc_a2a — zero-copy puts (rdma_ar.h): zc_alloc gives NIC-registered activation memory (nullptr without the RDMA
 // transport or if either rank cannot register it: then the caller keeps cudaMalloc memory); put / put_async move byte
 // ranges of it straight into the peer's (ZcPut: dst as this rank's address of the same place) — the call's bytes land
 // where the equivalent all-gather would place them, with no staging copies. zc_ok: the transport can take these
@@ -57,7 +57,7 @@ class Comm {
   int rank() const { return rank_; }
   int world() const { return world_; }
   void all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s);                     // in place, sum
-  void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s);                 // P094 (above): n per part
+  void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s);                 // P261 (above): n per part
   void all_gather_bf16(const bf16* send, bf16* recv, size_t n_per_rank, cudaStream_t s);
   void all_reduce_f32(float* buf, size_t n, cudaStream_t s);
   void all_gather_f32(const float* send, float* recv, size_t n_per_rank, cudaStream_t s);  // recv = [rank0 | … ]
@@ -65,14 +65,13 @@ class Comm {
   // off + r·stride on every rank; 16-byte aligned). RDMA with P076, else NCCL (packed through a scratch buffer).
   void all_gather_rows(const AgPiece* p, int np, int M, cudaStream_t s);
   void barrier(cudaStream_t s);
-  void graph_seq(bool on) { if (rd_) rd_->graph_seq(on); }  // P382 (rdma_ar.h): around the step graph's capture
 
   // P075 (above)
   int all_reduce_bf16_async(bf16* buf, size_t n, cudaStream_t s);
   int all_reduce_f32_async(float* buf, size_t n, cudaStream_t s);
   int reduce_scatter_bf16_async(bf16* buf, size_t n, cudaStream_t s);
   int all_gather_rows_async(const AgPiece* p, int np, int M, cudaStream_t s);  // (RDMA: rdma_ar's bg path)
-  // P176 (above)
+  // P707 (above)
   void* zc_alloc(size_t bytes);
   bool zc_ok(const ZcPut* p, int np) const;
   bool zc_ready() const;  // puts possible now (RDMA, a region, the stream-memop path)

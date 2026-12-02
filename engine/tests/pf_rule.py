@@ -16,7 +16,7 @@ import os
 import re
 
 PF_RULE = (
-    "hca_attn_1p",  # P210: HCA prefill attention, one online softmax over a row's keys
+    "hca_attn_1p",  # P2014: HCA prefill attention, one online softmax over a row's keys
 )
 DEFS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "model", "patches.def")
 

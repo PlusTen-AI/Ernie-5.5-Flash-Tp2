@@ -33,8 +33,8 @@
 //     s + 3, the origin must have consumed s + 2, which needs this rank's relay of s + 2 the other way, posted after
 //     the relays of s + 1 (and so of s, same QP, in order) this way completed
 //   - sequence numbers live in device memory (the last finished call; the consuming kernel's last block advances it),
-//     so a captured graph's replays advance them by themselves (graph_seq is not needed); flags compare the low 32
-//     bits of seq for equality (a slot holds s − 3 or s), the high 32 bits carry n
+//     so a captured graph's replays advance them by themselves; flags compare the low 32 bits of seq for equality (a
+//     slot holds s − 3 or s), the high 32 bits carry n
 // Calls larger than the staging (max_elems) are split into several calls here.
 //
 // Settings (environment, XX_ = the engine's prefix): XX_RDMA_TIMEOUT_S=s — a GPU wait longer than s seconds traps

@@ -9,11 +9,11 @@ whole cache (one real DSA layer's W_UK / W_UV / sink / norms, rank 0's heads; ra
   3. attention: decode — both ranks' f32 partials merged (dsa_merge_lat) vs the whole cache's attention (bf16 ulps);
      prefill — bf16 partials + lse through W_UV, dsa_merge_v vs W_UV of the whole cache's attention
   4. every attention kernel's partials (patches off / on) and every select's records bitwise equal
-  5. P240 dsa_sel_rec: the records the prefill selects write themselves (+ dsa_cand's small-rows pass after P153) =
-     the local select + dsa_cand's, bitwise, and the same lists; P242 dsa_vha_q: the FP8 bytes / scales = act_quant's
+  5. P2107 dsa_sel_rec: the records the prefill selects write themselves (+ dsa_cand's small-rows pass after P2105) =
+     the local select + dsa_cand's, bitwise, and the same lists; P1018 dsa_vha_q: the FP8 bytes / scales = act_quant's
      (group 128, its arithmetic in torch) on dsa_vha_gate's bf16 output
 --prof: ms per call of the prefill selection stages at 2048-row lanes (@128K, and @0's mixed lane 4096 … 6143): local
-select + dsa_cand vs the select writing the records (P240), dsa_sel_merge, dsa_vha_gate vs P242 (warm, mean of 5)
+select + dsa_cand vs the select writing the records (P2107), dsa_sel_merge, dsa_vha_gate vs P1018 (warm, mean of 5)
 Rows: decode-sized and prefill-sized calls, rows with ≤ 2048 candidates mixed with selecting rows, several slots, and
 a long history (≥ 131072 local candidates: the long-context select)."""
 import argparse
@@ -167,7 +167,7 @@ def run_case(name, seqs, seed=0, prefill=False):
             cr = torch.zeros(M, dtype=torch.int32, device=dev)
             m.select(qf4, qs, wts, sm, *loc_c[r], int(sm[:, 0].max()), lr, cr, WS)
             m.cand(qf4, qs, wts, meta, *loc_c[r], lr, cd, r, False)
-            if on:  # 5. P240: the select writing the records (+ the small rows' dsa_cand after P153)
+            if on:  # 5. P2107: the select writing the records (+ the small rows' dsa_cand after P2105)
                 lq = torch.full((M, 2176), -1, dtype=torch.int32, device=dev)
                 cq = torch.zeros(M, dtype=torch.int32, device=dev)
                 cdq = torch.zeros(M, 2, 2048, 2, dtype=torch.int32, device=dev)
@@ -225,7 +225,7 @@ def run_case(name, seqs, seed=0, prefill=False):
         for j, i in enumerate(rows_rec):
             okc &= torch.equal(A["cd"][i, r, :K[j]], Bq["cd"][i, r, :K[j]])
     check(okc, "records (local select + dsa_cand): patches off = on")
-    if rec_q:  # 5. P240
+    if rec_q:  # 5. P2107
         okr = okl = True
         for r, code, lq, cq, cdq, lr, cr in rec_q:
             okl &= torch.equal(lq, lr) and torch.equal(cq, cr)
@@ -233,7 +233,7 @@ def run_case(name, seqs, seed=0, prefill=False):
                 K = min(nloc(pos[i] - 127, r), 2048)
                 okr &= torch.equal(cdq[i, r, :K], Bq["cd"][i, r, :K])
         codes = sorted(set(x[1] for x in rec_q))
-        check(okl and okr, f"P240 records written by the select (codes {codes}) = local select + dsa_cand, bitwise; "
+        check(okl and okr, f"P2107 records written by the select (codes {codes}) = local select + dsa_cand, bitwise; "
                            f"the same lists")
     okp = True
     for r in (0, 1):
@@ -284,7 +284,7 @@ def act_quant_ref(y):  # kernels/gemm/fp8.cu k_act_quant (group 128) in torch: e
 
 
 def vha_q_case():
-    print("[split] P242 dsa_vha_q: FP8 bytes vs act_quant of dsa_vha_gate", flush=True)
+    print("[split] P1018 dsa_vha_q: FP8 bytes vs act_quant of dsa_vha_gate", flush=True)
     g = torch.Generator(device=dev).manual_seed(11)
     V = torch.randn(32, 16, generator=g, device=dev) * 0.3
     ok = True
@@ -303,7 +303,7 @@ def vha_q_case():
         ok &= ran and torch.equal(q, qr) and torch.equal(qs, sr)
     m.patch("dsa_vha_q", False)
     ok &= not m.vha_gate_q(o, z, V, gate, q, qs)
-    check(ok, "P242: bytes and scales = act_quant(dsa_vha_gate) at M 17 / 64 / 2048 (patch off: not run)")
+    check(ok, "P1018: bytes and scales = act_quant(dsa_vha_gate) at M 17 / 64 / 2048 (patch off: not run)")
 
 
 def prof_case():
@@ -355,7 +355,7 @@ def prof_case():
         t_mg = tm(lambda: m.sel_merge(cd, meta, 0, lo, co, c2))
         t_sel, t_cand, t_rec = res[0]
         print(f"[prof] {nm} ({n} rows, rank 0): select {t_sel:.3f} + dsa_cand {t_cand:.3f} = {t_sel + t_cand:.3f} ms · "
-              f"P240 select with records {t_rec:.3f} ms · dsa_sel_merge {t_mg:.3f} ms", flush=True)
+              f"P2107 select with records {t_rec:.3f} ms · dsa_sel_merge {t_mg:.3f} ms", flush=True)
     n = 2048
     o = torch.randn(n, 8192, device=dev).bfloat16()
     z = torch.randn(n, 16, 256, device=dev)
@@ -365,7 +365,7 @@ def prof_case():
     q, qs = u8(n, 8192), u8(n, 64)
     t_v = tm(lambda: m.vha_gate(o, z, V, gate, y))
     t_q = tm(lambda: m.vha_gate_q(o, z, V, gate, q, qs))
-    print(f"[prof] {n} rows: dsa_vha_gate (P047) {t_v:.3f} ms (+ act_quant launch) · P242 dsa_vha_q {t_q:.3f} ms", flush=True)
+    print(f"[prof] {n} rows: dsa_vha_gate (P2203) {t_v:.3f} ms (+ act_quant launch) · P1018 dsa_vha_q {t_q:.3f} ms", flush=True)
 
 
 if a.prof:

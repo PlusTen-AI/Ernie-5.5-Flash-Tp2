@@ -74,7 +74,7 @@ void GraphCache::clear() {
   g_.clear();
 }
 
-size_t GraphCache::run(const std::vector<long>& key, int nparts, size_t cap, cudaStream_t s, Comm* comm,
+size_t GraphCache::run(const std::vector<long>& key, int nparts, size_t cap, cudaStream_t s,
                        const std::function<void()>& eager, const std::function<void(int)>& part) {
   auto it = std::find_if(g_.begin(), g_.end(), [&](const Ent& g) { return g.key == key; });
   if (it == g_.end()) {  // first time: eagerly
@@ -94,11 +94,9 @@ size_t GraphCache::run(const std::vector<long>& key, int nparts, size_t cap, cud
     for (int p = 0; p < nparts; p++) {
       cudaGraph_t g = nullptr;
       cudaGraphExec_t x = nullptr;
-      if (comm) comm->graph_seq(true);
       CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
       part(p);
       CUDA_CHECK(cudaStreamEndCapture(s, &g));
-      if (comm) comm->graph_seq(false);
       CUDA_CHECK(cudaGraphInstantiate(&x, g, 0));
       size_t n = 0;
       CUDA_CHECK(cudaGraphGetNodes(g, nullptr, &n));

@@ -1,5 +1,5 @@
-// p210_hca_attn_1p.cuh — P210 hca_attn_1p: prefill hca_attn_fused under the prefill rule (2026-11-28): its own
-// accumulation order, NOT P088 / P150 / P172's bits. Chosen in hca_attn_fused by the step's kind (step_prefill(),
+// p210_hca_attn_1p.cuh — P2014 hca_attn_1p: prefill hca_attn_fused under the prefill rule (2026-11-28): its own
+// accumulation order, NOT P2007 / P2011 / P2012's bits. Chosen in hca_attn_fused by the step's kind (step_prefill(),
 // core/step_kind.h) for EVERY prefill row (any M, any key count: a row's arithmetic must not depend on the call it
 // is in), never in decode / verify / draft steps. Included by hca.cu after p172 (uses p041::key_row, p088::ldsm4t,
 // p150::dq8 / ld2 / pol_last).
@@ -23,13 +23,13 @@
 //            h = 0 … 31 in order, fma from 0 (the base's VHA chain)
 // Deterministic, no atomics; a row's result depends on its own keys, q and the sink only.
 //
-// Scheduling (no effect on the bits) — HY4 P520's one-pass core adapted to the 584-byte FP8 rows:
+// Scheduling (no effect on the bits) — HY4 P2025's one-pass core adapted to the 584-byte FP8 rows:
 //   · persistent CTAs (one per SM), rows r = blockIdx.x + k · gridDim.x; 384 threads = 8 consumer warps (two
 //     warpgroups, setmaxnreg 184) + 4 producer warps (one warpgroup, setmaxnreg 136): 2 · 184 + 136 = 3 · 168, the
 //     launch allocation of an SM quarter's three warps;
 //   · producer warps: the CTA's tile stream across its rows (each row's tiles, then an end marker), 8 threads a key
 //     (64-byte runs), K rows gathered from L2 (evict_last) two items ahead in registers, dequantized exactly into a
-//     ring of 4 shared K buffers of 16 keys (bf16, 1040-byte rows) with full / empty mbarriers. The dequant is P150's
+//     ring of 4 shared K buffers of 16 keys (bf16, 1040-byte rows) with full / empty mbarriers. The dequant is P2011's
 //     dq8 integer fast path as straight-line code (dq8's branch made every word its own reconverging block: a serial
 //     chain, 2.9k cycles a put — the fill bound the loop) with a warp-uniform fallback to dq8 for a word it does not
 //     cover; at 104 registers the stages spilled right behind their loads (load latency exposed), so 136;
@@ -41,7 +41,7 @@
 //     prepped in registers; row end: every warp's final scale at once, then 4 passes (dims quarters) through a
 //     shared staging tile: o stored (32-byte runs), the VHA chains (2 dims × 4 ranks a thread), zp stored.
 // Shared memory 81.6 KB (the K ring 65 KB); global: no workspace.
-// Measured (one GPU, 2048 rows × 32 heads, median of 9, current = P088 / P172 by key count): ctx 0 / 131,072 /
+// Measured (one GPU, 2048 rows × 32 heads, median of 9, current = P2007 / P2012 by key count): ctx 0 / 131,072 /
 // 524,288: 1.068 / 4.481 / 16.40 → 0.957 / 3.297 / 10.81 ms (1.79× the bf16 MMA floor at 524,288; the tile loop is
 // consumer-bound there: the fill waits ~6 % of it).
 #pragma once
@@ -154,7 +154,7 @@ struct Producer {
     if (ti >= kNB) mb_wait(&S.empty[b], ((ti / kNB) - 1) & 1);
     if (s.n > 0) {
       bf16* dst = &S.k[b][pk][0];
-      // straight-line integer dequant (P150's dq8 fast path without its branch: independent chains); a word the fast
+      // straight-line integer dequant (P2011's dq8 fast path without its branch: independent chains); a word the fast
       // path does not cover (zero / subnormal / NaN code, scale out of range) marks the warp, which then rewrites its
       // words with dq8 itself (rare) — the stored values are dq8's either way
       uint32_t bad = 0;

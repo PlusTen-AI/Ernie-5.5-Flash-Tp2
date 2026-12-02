@@ -74,9 +74,8 @@ class PComm {
   virtual int reduce_scatter(bf16* buf, size_t n, cudaStream_t s, bool async) = 0;
   virtual int gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) = 0;
   virtual void join(int ticket, cudaStream_t s) = 0;
-  virtual Comm* comm() { return nullptr; }  // GraphCache: graph_seq around a part's capture
 };
-class CommP final : public PComm {  // the engine's: Comm (P075 tickets, P094 reduce-scatter, P076 row gathers)
+class CommP final : public PComm {  // the engine's: Comm (P075 tickets, P261 reduce-scatter, P076 row gathers)
  public:
   explicit CommP(Comm& c) : c_(c) {}
   int rank() const override { return c_.rank(); }
@@ -85,7 +84,6 @@ class CommP final : public PComm {  // the engine's: Comm (P075 tickets, P094 re
   int reduce_scatter(bf16* buf, size_t n, cudaStream_t s, bool async) override;
   int gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) override;
   void join(int t, cudaStream_t s) override { c_.join(t, s); }
-  Comm* comm() override { return &c_; }
 
  private:
   Comm& c_;

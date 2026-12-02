@@ -1,13 +1,13 @@
-// p092_attn_pf.cuh — P092 dsa_attn_pf: prefill dsa_attn = P071 (dsa_attn_ws, copied: its tile pipeline unchanged)
+// p092_attn_pf.cuh — P2008 dsa_attn_pf: prefill dsa_attn = P2005 (dsa_attn_ws, copied: its tile pipeline unchanged)
 // with the chunk partials kept in L2 and the row's merge reworked. Included by dsa.cu inside its anonymous namespace
-// after p071_dsa_ws.cuh, selected by patch::on(dsa_attn_pf) (P071's launches: M · chunks > SMs / 2).
+// after p071_dsa_ws.cuh, selected by patch::on(dsa_attn_pf) (P2005's launches: M · chunks > SMs / 2).
 //
-// Bitwise contract — P071's (= the base's): the same tiles, scores, online softmax, chunk partials, and the same merge
+// Bitwise contract — P2005's (= the base's): the same tiles, scores, online softmax, chunk partials, and the same merge
 // arithmetic (M = max(sink, m_c) in chunk order, den = Σ_c expf(m_c − M)·l_c in chunk order + expf(sink − M),
 // out = Σ_c expf(m_c − M)·o_c in chunk order / den, bf16). Only memory behaviour differs:
 //   · the 64 KB fp32 partial of each (row, 256-key chunk) is stored with an L2 evict_last hint: at long context the
-//     gathered MLA rows (> L2) pushed P071's partials to DRAM before the row's merge read them (and discarded them);
-//   · P071's last CTA of a row walked the partials with a run-time chunk loop (a few loads in flight, ~3 L2 round
+//     gathered MLA rows (> L2) pushed P2005's partials to DRAM before the row's merge read them (and discarded them);
+//   · P2005's last CTA of a row walked the partials with a run-time chunk loop (a few loads in flight, ~3 L2 round
 //     trips per 512 outputs, 8 times per row, on an SM it holds alone); here all ≤ 9 chunk partials of two 512-output
 //     passes are requested at once, before the weights are known (4 round trips per row instead of ~24), and the
 //     per-head m / l in one batch.
@@ -26,7 +26,7 @@ __device__ __forceinline__ void st_keep(float* a, float x, float y, uint64_t pol
 }
 
 constexpr int kSW = 8, kVW = 8, kThreads = 32 * (kSW + kVW);  // 512: score groups 0 / 1 (even / odd tiles), P·V
-constexpr int kCpc = 3;  // most chunks per CTA (P071's; 4 or 5 overflow L2 with the partials at long context)
+constexpr int kCpc = 3;  // most chunks per CTA (P2005's; 4 or 5 overflow L2 with the partials at long context)
 constexpr int NH = 32, TPC = kChunk / kKT, SL = 2 * NH + NH * kKvLora;
 // named barriers: P ready [2], K tile ready [2], P·V warps' own, running max / sum handed to the other score group [2]
 enum { kBarP = 1, kBarK = 3, kBarV = 5, kBarM = 6, kBarL = 8 };
@@ -68,7 +68,7 @@ __device__ __forceinline__ void bar_arrive(int id, int n) {
 
 // grid: n rows × ⌈nch / kCpc⌉ chunk groups (row-major); ws per (row, chunk) slab [m 32][l 32][o 32 × 512] fp32;
 // ctr per row (zero at launch, zero again after the merge)
-// EP (P110 dsa_attn_ep): each score warp publishes P / f before its tile sum (the base order of the sum kept)
+// EP (P2010 dsa_attn_ep): each score warp publishes P / f before its tile sum (the base order of the sum kept)
 template <bool EP>
 __global__ void __launch_bounds__(kThreads, 1)
     k_attn(const bf16* __restrict__ q, const int* __restrict__ list, const int* __restrict__ cnt,
@@ -90,7 +90,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   const int si = warp, vw = warp - kSW, vt = tid - 32 * kSW, u8 = vt & 7, k8 = vt >> 3;  // score / P·V index, thread
   float* wrow = ws + (size_t)ri * nch * SL;
 
-  // ---- P·V warps' K tile gather (P045 Raw: latent bytes 16·lane … of keys vw + 8i, k_pe unit u8 of key k8) ---------
+  // ---- P·V warps' K tile gather (P2002 Raw: latent bytes 16·lane … of keys vw + 8i, k_pe unit u8 of key k8) ---------
   uint4 rkv[4], rpe;
   float rsc[4];
   auto load = [&](int k0, const int* keys) {
@@ -376,7 +376,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   if (tid == 0) ctr[ri] = 0;
 }
 
-// P071's launches
+// P2005's launches
 inline bool wanted(int M, int max_keys, int nsm) { return 2 * M * std::max(1, (max_keys + kChunk - 1) / kChunk) > nsm; }
 template <bool EP = false>
 inline void run(const bf16* q576, const int* list, const int* cnt, const RowMeta* meta, DsaCache c, const float* sink,

@@ -1,4 +1,4 @@
-// p046_select.cuh — P046 dsa_select_fast: the indexer's logits and top-2048 of dsa_select (base: dsa.cu k_idx_logits +
+// p046_select.cuh — P2100 dsa_select_fast: the indexer's logits and top-2048 of dsa_select (base: dsa.cu k_idx_logits +
 // k_topk), selected by patch::on(dsa_select_fast). Included by dsa.cu inside its anonymous namespace.
 //
 // Bitwise contract — the selected key lists and counts are the base's: every logit is the base's float (per 16-head
@@ -26,8 +26,8 @@
 namespace p046 {
 
 constexpr int kBins = 2048;
-// P221 dsa_sel_v32: decode / verify steps (not prefill) of 17 … 64 rows: 1024-key splits, rpc 1 up to 32 rows (a CTA
-// a row × key split), rpc 8 above — instead of P091 / rpc 8 × 4096 keys (≥ 32 rows) or rpc 1 × 512 (17–31). Measured
+// P2106 dsa_sel_v32: decode / verify steps (not prefill) of 17 … 64 rows: 1024-key splits, rpc 1 up to 32 rows (a CTA
+// a row × key split), rpc 8 above — instead of P2101 / rpc 8 × 4096 keys (≥ 32 rows) or rpc 1 × 512 (17–31). Measured
 // (B, cold, ~9.6K candidates, 3 / 4 / 8 sequences × 8 rows): 0.100 / 0.211 / 0.215 → 0.082 / 0.101 / 0.162 ms. The same
 // logits and lists (rows a CTA and key splits only schedule the work; integer histograms)
 constexpr int kV32Min = 17, kV32Max = 64, kV32Kr = 1024;

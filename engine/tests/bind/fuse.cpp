@@ -1,8 +1,8 @@
-// Test binding for the decode-path fusions (tests/test_fuse.py): P060 f8_fuse_ops (kernels/gemm p030: norms / gates /
+// Test binding for the decode-path fusions (tests/test_fuse.py): P1005 f8_fuse_ops (kernels/gemm p030: norms / gates /
 // SiTU / sum inside the FP8 GEMM launches) against the separate kernels (kernels/glue), on real checkpoint weights —
 // the decode step's sequences of model.cc (HCA / DSA attention projections, MoE shared expert + fc2, dense FFN) run
 // base or fused, outputs returned for bitwise comparison, and timed back to back over several layers (cold weights);
-// P061 lin_pdl / P062 lin12 (kernels/linear): the router / compressor linears; P063 sparse_wire (kernels/sample P019):
+// P061 lin_pdl / P770 lin12 (kernels/linear): the router / compressor linears; P800 sparse_wire (kernels/sample P019):
 // the step's sampling from both vocab halves' candidates vs from the gathered full rows.
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
@@ -86,7 +86,7 @@ const Buf& bufs() {
 template <typename T = bf16>
 T* P(const torch::Tensor& t) { return reinterpret_cast<T*>(t.data_ptr()); }
 
-// P060 activation op on x for a GEMM over k inputs (quantized into the act buffers when M > 8)
+// P1005 activation op on x for a GEMM over k inputs (quantized into the act buffers when M > 8)
 e55::F8Act pro(int op, const bf16* x, int ldx, int k, const bf16* pw = nullptr, int pld = 0) {
   const Buf& b = bufs();
   return e55::f8_pro(op, x, ldx, pw, pld, P<uint8_t>(b.xq), P<uint8_t>(b.xs), k);

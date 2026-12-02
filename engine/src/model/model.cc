@@ -104,10 +104,10 @@ std::vector<float> inv_yarn(float theta, float factor, double orig, double bfast
 }
 }  // namespace
 
-// P078 tp_split: rows [r0, r0 + n) of an uploaded weight as a weight of its own — a view: the same tiles in device
+// P700 tp_split: rows [r0, r0 + n) of an uploaded weight as a weight of its own — a view: the same tiles in device
 // memory and the same K split, so each output is the same chain of MMAs and sums as from the whole weight. Tile
 // layouts: F8Lin [tile16][k/32][512 B] + UE8M0 [tile16][k/128] (fp8.h); bf16 Lin [tile16][k/32][1024 B] (linear.cu)
-// and its P013 / P062 12-bit copy [tile16][k/32][768 B] + a base byte per row + per-tile offsets into one exception
+// and its P013 / P770 12-bit copy [tile16][k/32][768 B] + a base byte per row + per-tile offsets into one exception
 // list (p013_pack12.cuh; the list itself is shared). r0 and n are multiples of the 64-row CTA tile of both kernels.
 F8Lin f8_rows(const F8Lin& L, int r0, int n) {
   if (r0 % 64 || n % 64 || r0 + n > L.n || L.groups != 1) qlog::fail("model", "f8_rows %d+%d of %d", r0, n, L.n);
@@ -126,7 +126,7 @@ Lin lin_rows(const Lin& L, int r0, int n) {
   return v;
 }
 
-// P062 lin_pack12_rc / P098 lin12_prefill: the router's and the HCA compressor's copies (the draft's routers too) —
+// P770 lin_pack12_rc / P098 lin12_prefill: the router's and the HCA compressor's copies (the draft's routers too) —
 // none, the bf16 one + the 12-bit one, or (P098) the 12-bit one alone
 int pack12_rc() {
   if (!patch::on(patch::lin_pack12_rc)) return kPack12None;
@@ -134,8 +134,8 @@ int pack12_rc() {
 }
 
 namespace {
-// P078: steps of up to kSplit078 rows read the halves (+ one all-gather per split point); larger steps the whole
-// weights (no gathers). P191 tp_split64: up to kSplitMaxRows (verify / draft steps of 3–8 sequences) — the same views
+// P700: steps of up to kSplit078 rows read the halves (+ one all-gather per split point); larger steps the whole
+// weights (no gathers). P701 tp_split64: up to kSplitMaxRows (verify / draft steps of 3–8 sequences) — the same views
 // and gathers on more rows, same bits. Scratch per row for the halves: kSplitRowBytes (sp_: kSplitMaxRows rows, the
 // layout strides below are by kSplitMaxRows whichever rows a step has).
 constexpr int kSplit078 = 16, kSplitMaxRows = 64, kSplitRowBytes = 16384;
@@ -154,10 +154,10 @@ T* at(T* p, int o, size_t w) {
 // P075 ar_lanes: steps of at least kLaneMinRows rows run in lanes — each part in ≤ kPartLanes lanes of ≥ kLaneRows
 // rows (E55_LANES=n: n per part), equal sizes in multiples of 64 rows; steps above kMaxAttn rows always take lanes.
 constexpr int kMaxCall = 8192, kMaxAttn = 4096, kLaneMinRows = 1024, kLaneRows = 512, kPartLanes = 4;
-constexpr int kA2aAhead = 1 << 20;  // P101: attention fronts ahead of the halves (all; measured: see patches.def)
-constexpr int kSpLate = 2;          // P102: lanes whose shared expert runs after the experts
-constexpr int kZcRowBytes = 32768;  // P176: zr_ rows (HCA o rows; DSA's 16 KiB rows use the same row offsets)
-// P136 sp_shared: where lane k of a part runs its shared expert — a letter a lane, the last one repeated (f: right after
+constexpr int kA2aAhead = 1 << 20;  // P704: attention fronts ahead of the halves (all; measured: see patches.def)
+constexpr int kSpLate = 2;          // P705: lanes whose shared expert runs after the experts
+constexpr int kZcRowBytes = 32768;  // P707: zr_ rows (HCA o rows; DSA's 16 KiB rows use the same row offsets)
+// P706 sp_shared: where lane k of a part runs its shared expert — a letter a lane, the last one repeated (f: right after
 // its FFN front, b: before the experts — cover for the last lanes' FFN gathers the experts join —, a: after them — cover
 // for the latent reduce-scatters the next layer's tails join); E55_SPS overrides (measured: see patches.def)
 constexpr const char* kSps = "bbaa";
@@ -221,18 +221,15 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   auto t0 = std::chrono::steady_clock::now();
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
-  CUDA_CHECK(cudaStreamCreateWithFlags(&s2_, cudaStreamNonBlocking));  // P074 hca_side
-  CUDA_CHECK(cudaEventCreateWithFlags(&ev_in_, cudaEventDisableTiming));
-  CUDA_CHECK(cudaEventCreateWithFlags(&ev_ck_, cudaEventDisableTiming));
   w_ = std::make_unique<Weights>(c.model_dir, c.table, c.rank);
   comm_ = std::make_unique<Comm>(c.rank, c.head_ip, c.port);
   const Weights& W = *w_;
   const int r = c.rank;
   int n_hca = 0, n_dsa = 0;
-  // P100 a2a_attn (fixed at load): the peer's slices of the attention's output side through a Weights view of the peer
+  // P703 a2a_attn (fixed at load): the peer's slices of the attention's output side through a Weights view of the peer
   // rank — the same bytes, shapes and K splits as the peer's own uploads
   a2a_w_ = patch::on(patch::a2a_attn);
-  shw_ = patch::on(patch::sp_shared);  // P136 (fixed at load): the peer's shared-expert halves through the same view
+  shw_ = patch::on(patch::sp_shared);  // P706 (fixed at load): the peer's shared-expert halves through the same view
   // (also the position split's prefill: the peer's q_b rows and kv_b heads, its sinks)
   std::unique_ptr<Weights> Wp = std::make_unique<Weights>(c.model_dir, c.table, 1 - r);
   for (int L = 0; L < kLayers; L++) {
@@ -251,7 +248,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
       h.oproj = f8_upload(W, {a + "o_proj"});
       h.comp = lin_upload(W, {a + "core_attention.compressor.linear_wkv.weight",
                               a + "core_attention.compressor.linear_wgate.weight"},
-                          pack12_rc());  // P062: + the 12-bit decode copy (P098: only that)
+                          pack12_rc());  // P770: + the 12-bit decode copy (P098: only that)
       h.qn = up_bf16(W, a + "q_layernorm.weight");
       h.kvn = up_bf16(W, a + "kv_layernorm.weight");
       h.cnw = up_bf16(W, a + "core_attention.compressor.norm.weight");
@@ -259,9 +256,9 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
       h.sink = up_f32(W, a + "core_attention.attn_sink");
       h.U = up_vha(W, a + "vha_postmix_U", r);
       h.V = up_vha(W, a + "vha_postmix_V", r);
-      h.qv = f8_rows(h.qkv, 0, kQLora), h.kvh = f8_rows(h.qkv, kQLora + r * 256, 256);  // P078 views
+      h.qv = f8_rows(h.qkv, 0, kQLora), h.kvh = f8_rows(h.qkv, kQLora + r * 256, 256);  // P700 views
       h.cvh = lin_rows(h.comp, r * 256, 256), h.cgh = lin_rows(h.comp, 512 + r * 256, 256);
-      if (a2a_w_) {  // P100: + gate 4 MiB, wo_a 16 MiB, o_proj 16 MiB
+      if (a2a_w_) {  // P703: + gate 4 MiB, wo_a 16 MiB, o_proj 16 MiB
         A2aW x;
         x.gate = f8_upload(*Wp, {a + "gate_proj"});
         x.woa = f8_upload(*Wp, {a + "linear_o_group_proj"}, 4);
@@ -286,7 +283,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
       d.sink = up_f32(W, a + "core_attention.softmax_offset");
       d.U = up_vha(W, a + "vha_postmix_U", r);
       d.V = up_vha(W, a + "vha_postmix_V", r);
-      if (a2a_w_) {  // P100: + gate 8 MiB, o_proj 32 MiB
+      if (a2a_w_) {  // P703: + gate 8 MiB, o_proj 32 MiB
         A2aW x;
         x.gate = f8_upload(*Wp, {a + "gate_proj"});
         x.oproj = f8_upload(*Wp, {a + "o_proj"});
@@ -294,14 +291,14 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
         a2d_.push_back(x);
       }
       // kv_b_proj (a rank's 32 heads × (192 k_nope + 256 v) rows × 512): W_UKᵀ [32][512][192], W_UV [32][256][512] —
-      // this rank's heads (and P073's e4m3 bytes, scales), the peer's (bf16 only: the split prefill's other head group)
+      // this rank's heads (and P2006's e4m3 bytes, scales), the peer's (bf16 only: the split prefill's other head group)
       auto kvb = [&](const Weights& X, bf16*& wuk, bf16*& wuv, uint8_t** wuk8, uint8_t** wuv8, float** kvs) {
         std::vector<int64_t> sh, ss;
         auto wb = X.slice(a + "kv_b_proj.weight", &sh);
         auto sc = as_f32(X, a + "kv_b_proj.weight_scale_inv", &ss);
         if (sh[0] != 32 * 448 || sh[1] != kKvLora) qlog::fail("model", "kv_b_proj shape");
         std::vector<uint16_t> uk(size_t(32) * 512 * 192), uv(size_t(32) * 256 * 512);
-        std::vector<uint8_t> uk8(uk.size()), uv8(uv.size());  // P073: the same elements as e4m3 bytes
+        std::vector<uint8_t> uk8(uk.size()), uv8(uv.size());  // P2006: the same elements as e4m3 bytes
         for (int h = 0; h < 32; h++)
           for (int i = 0; i < 448; i++)
             for (int k = 0; k < 512; k++) {
@@ -340,7 +337,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
       f.down = f8_upload(W, {p + "mlp.down_proj"});
     } else {
       const std::string m = p + "block_sparse_moe.";
-      f.router = lin_upload(W, {m + "gate.weight", m + "gate.weight_1"}, pack12_rc());  // P062 / P098
+      f.router = lin_upload(W, {m + "gate.weight", m + "gate.weight_1"}, pack12_rc());  // P770 / P098
       f.bias = up_f32(W, m + "e_score_correction_bias");
       f.rscale = up_f32(W, m + "gate.routed_scaling_factor_param");
       f.fc1 = f8_upload(W, {m + "fc1_latent_proj"});
@@ -348,12 +345,12 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
       f.lnorm = up_bf16(W, m + "latent_norm.weight");
       f.gu = f8_upload(W, {m + "shared_experts.w1", m + "shared_experts.w3"});
       f.down = f8_upload(W, {m + "shared_experts.w2"});
-      if (shw_) {  // P136: + gate/up 8 MiB, down 4 MiB
+      if (shw_) {  // P706: + gate/up 8 MiB, down 4 MiB
         f.gup = f8_upload(*Wp, {m + "shared_experts.w1", m + "shared_experts.w3"});
         f.downp = f8_upload(*Wp, {m + "shared_experts.w2"});
       }
       f.ex = moe_upload(W, L);
-      f.r0h = lin_rows(f.router, r * 256, 256), f.r1h = lin_rows(f.router, 512 + r * 256, 256);  // P078 views
+      f.r0h = lin_rows(f.router, r * 256, 256), f.r1h = lin_rows(f.router, 512 + r * 256, 256);  // P700 views
       f.fc1h = f8_rows(f.fc1, r * 1024, 1024), f.fc2h = f8_rows(f.fc2, r * 2048, 2048);
     }
     L_.push_back(std::move(l));
@@ -363,7 +360,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   }
   head_ = hc_head_upload(W);
   emb_half_ = patch::on(patch::embed_split);
-  if (emb_half_) {  // P095 embed_split: rows rank·kVocabHalf … of the table (embed() exchanges the embedded rows)
+  if (emb_half_) {  // P702 embed_split: rows rank·kVocabHalf … of the table (embed() exchanges the embedded rows)
     auto b = W.slice("model.embed_tokens.weight");
     const size_t hb = size_t(kVocabHalf) * kHidden * 2;
     if (b.size() != 2 * hb) qlog::fail("model", "embed_tokens: %zu bytes", b.size());
@@ -373,8 +370,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     embed_ = up_bf16(W, "model.embed_tokens.weight");
   }
   final_norm_ = up_bf16(W, "model.norm.weight");
-  // P013: lm_head's 12-bit copy for the decode kernel; P097 lm12_only: that copy alone (every lm_head read goes
-  // through it: the target's R ≤ logit_rows rows, the draft's base logits with P080 / P081 off)
+  // P013: lm_head's 12-bit copy for the decode kernel; P771 lm12_only: that copy alone (every lm_head read goes
+  // through it: the target's R ≤ logit_rows rows, the draft's base logits with P801 off)
   lm_ = lin_upload(W, {"lm_head.weight"}, patch::on(patch::lm12_only) ? kPack12Only : kPack12Both);
   {
     auto rr = as_f32(W, "model.lm_head.multimax_ranges"), tt = as_f32(W, "model.lm_head.multimax_ts");
@@ -457,7 +454,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   t4_ = dmalloc<bf16>(MR * 8192);
   q_ = dmalloc<bf16>(MR * 16384);
   o_ = dmalloc<bf16>(MR * 16384);
-  if (patch::on(patch::zc_a2a) && comm_->rdma()) {  // P176 (fixed at load): the o exchange's registered receive rows —
+  if (patch::on(patch::zc_a2a) && comm_->rdma()) {  // P707 (fixed at load): the o exchange's registered receive rows —
     // the own halves of every lane (≤ ⌈M/2⌉ + one row a lane; ≤ 16 lanes per 8192-row part)
     zr_rows_ = MR / 2 + 16 * ((MR + kMaxCall - 1) / kMaxCall) + 16;
     // (+ 256 B a row after them: the DSA prefill exchange's lse rows)
@@ -474,7 +471,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   zp_ = dmalloc<float>(MR * kVhaRank * 512);
   lgr_ = dmalloc<float>(MR * 1024);
   part_ = dmalloc<float>(MR * 6144);
-  {  // P094 sp_resid: in part_'s upper half (the MoE partials take its lower half, [MR, 6144] bf16, in both layouts)
+  {  // P261 sp_resid: in part_'s upper half (the MoE partials take its lower half, [MR, 6144] bf16, in both layouts)
     uint8_t* u = reinterpret_cast<uint8_t*>(part_) + MR * 12288;
     spq_ = reinterpret_cast<bf16*>(u), u += MR * 3200;
     spxq_ = u, u += MR * kHidden;
@@ -524,7 +521,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   aws_bytes_ = size_t(1) << 30;
   aws_ = dmalloc<float>(aws_bytes_ / 4);
   moe_ = moe_scratch(std::min(c.max_rows, kMaxCall));
-  sp_ = dmalloc<uint8_t>(size_t(kSplitMaxRows) * kSplitRowBytes);  // P078 / P191 halves (1 MiB)
+  sp_ = dmalloc<uint8_t>(size_t(kSplitMaxRows) * kSplitRowBytes);  // P700 / P701 halves (1 MiB)
   malloc_trim(0);  // the loaders' freed host buffers back to the system (GB10: CUDA allocates from free pages)
   CUDA_CHECK(cudaDeviceSynchronize());
   size_t fr, tot;
@@ -540,10 +537,9 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
 }
 
 // Everything the engine allocated goes back (tests/mem_report.py: "after close" ≈ "before init"): the draft, the layers'
-// weights (P078 views are not owned), caches, activations, workspaces, taps, then the transports and the streams.
+// weights (P700 views are not owned), caches, activations, workspaces, taps, then the transports and the streams.
 Engine::~Engine() {
   if (s_) cudaStreamSynchronize(s_);
-  if (s2_) cudaStreamSynchronize(s2_);
   comm_.reset();  // waits for its stream; RDMA proxy, QPs, pinned staging, NCCL
   dsp_.reset();
   for (auto& l : L_) {
@@ -563,7 +559,7 @@ Engine::~Engine() {
     moe_free(f.ex), f.ex = nullptr;
   }
   L_.clear();
-  for (auto* v : {&a2h_, &a2d_})  // P100
+  for (auto* v : {&a2h_, &a2d_})  // P703
     for (auto& x : *v) f8_free(x.gate), f8_free(x.woa), f8_free(x.oproj), dfree(x.U, x.V);
   a2h_.clear(), a2d_.clear();
   dfree(head_.fn, head_.sb);
@@ -587,9 +583,6 @@ Engine::~Engine() {
   set_taps({});
   moe_scratch_free(moe_), moe_ = nullptr;
   w_.reset();
-  if (s2_) cudaStreamDestroy(s2_);
-  if (ev_in_) cudaEventDestroy(ev_in_);
-  if (ev_ck_) cudaEventDestroy(ev_ck_);
   if (s_) cudaStreamDestroy(s_);
   malloc_trim(0);
 }
@@ -633,7 +626,6 @@ void Engine::reset(int slot) {
   hist_.at(slot) = 0;
   if (!pool_ || (!kv_cover_[slot] && !ckpt_held(slot))) return;
   CUDA_CHECK(cudaStreamSynchronize(s_));  // no queued kernel still uses the chunks unmapped below
-  CUDA_CHECK(cudaStreamSynchronize(s2_));
   for (auto& a : kv_arr_[slot]) pool_->shrink(a.id, 0);
   kv_cover_[slot] = 0;
   if (!ck_.empty())  // P146: the slot's checkpoints go with its caches
@@ -750,7 +742,6 @@ void Engine::ckpt_restore(int slot, int k) {
   ckpt_move(slot, q, static_cast<uint8_t*>(pool_->ptr(e.id)), false);
   hist_[slot] = int(q);
   CUDA_CHECK(cudaStreamSynchronize(s_));  // no queued kernel still uses the chunks unmapped below
-  CUDA_CHECK(cudaStreamSynchronize(s2_));
   for (auto& x : ck_[slot])  // the slot rewrites its rows from q on
     if (x.pos > q) pool_->shrink(x.id, 0), x.pos = -1;
   for (auto& a : kv_arr_[slot]) pool_->shrink(a.id, kv_bytes(a.kind, q));
@@ -842,7 +833,7 @@ size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
 
 F8Act Engine::act(const bf16* x, int ldx, int M, int k, int group) {
   F8Act a{xq_, xs_, k};
-  if (group == 128 && f8_defer_act(M)) {  // P032 f8_fuse_act: the decode GEMMs quantize x themselves (x stays intact
+  if (group == 128 && f8_defer_act(M)) {  // P1002 f8_fuse_act: the decode GEMMs quantize x themselves (x stays intact
     a.x = x, a.ldx = ldx;                 // until the last GEMM that reads this activation)
     return a;
   }
@@ -852,8 +843,8 @@ F8Act Engine::act(const bf16* x, int ldx, int M, int k, int group) {
 
 // ---- attention: HCA -------------------------------------------------------------------------------------------------
 // _a: x → q / kv / compressor → attention → VHA z partial (all-reduced); _b: z → wo_a → o_proj partial (all-reduced).
-// Patches inside, per call on the lane's M rows: P078 tp_split (M ≤ 16: kv + compressor as column halves, gathered),
-// P060 f8_fuse_ops (q / kv norms, σ, z ⊙ gate inside the GEMM launches), P042 hca_fuse (the 3-launch HCA chain).
+// Patches inside, per call on the lane's M rows: P700 tp_split (M ≤ 16: kv + compressor as column halves, gathered),
+// P1005 f8_fuse_ops (q / kv norms, σ, z ⊙ gate inside the GEMM launches), P2201 hca_fuse (the 3-launch HCA chain).
 
 int Engine::attn_hca_a(Layer& l, int il, const Lane& ln, bool async) {
   auto& h = l.h;
@@ -863,37 +854,19 @@ int Engine::attn_hca_a(Layer& l, int il, const Lane& ln, bool async) {
   bf16 *t4 = at(t4_, o, kHeadDim), *q = at(q_, o, 16384), *ob = at(o_, o, 16384);
   float *zp = at(zp_, o, size_t(kVhaRank) * kHeadDim), *ckv = at(ckv_, o, 1024);
   uint8_t* rows = at(rows_, o, kKvRowBytes);
-  // P094 sp_resid: q_down + kv (t1) and the compressor (ckv) of the lane's rows are there already (attn_front)
+  // P261 sp_resid: q_down + kv (t1) and the compressor (ckv) of the lane's rows are there already (attn_front)
   F8Act xa{};
   if (!sp_on_) {
     xa = act(inp, kHidden, M, kHidden, 128);
     chk(s_, "act", __LINE__);
   }
   const bool tps = split_rows(M) && patch::on(patch::hca_fuse);
-  // P074 hca_side (decode: one lane, P042 path): the compressor projection runs on s2_ beside the q / kv GEMMs and
-  // norms; s_ waits for it (event) right before its rows are first read — the P078 gather, else hca_pre
-  const bool side = M <= 16 && !async && !g_sync && patch::on(patch::hca_side) && patch::on(patch::hca_fuse);
-  if (side) {
-    CUDA_CHECK(cudaEventRecord(ev_in_, s_));
-    CUDA_CHECK(cudaStreamWaitEvent(s2_, ev_in_, 0));
-  }
-  if (tps) {  // P078: q_down whole; kv and the compressor as this rank's column halves, gathered in one call
+  if (tps) {  // P700: q_down whole; kv and the compressor as this rank's column halves, gathered in one call
     bf16* kvh = reinterpret_cast<bf16*>(sp_);
     float *ckh = reinterpret_cast<float*>(sp_ + size_t(kSplitMaxRows) * 512), *cgh = ckh + size_t(kSplitMaxRows) * 256;
-    if (side) {  // P074
-      if (patch::on(patch::lin_pair)) {  // P114: both halves in one launch
-        lin_forward_f32_pair(h.cvh, h.cgh, inp, ckh, cgh, M, s2_);
-      } else {
-        lin_forward_f32(h.cvh, inp, ckh, M, s2_);
-        lin_forward_f32(h.cgh, inp, cgh, M, s2_);
-      }
-      CUDA_CHECK(cudaEventRecord(ev_ck_, s2_));
-    }
     f8_forward_multi({{&h.qv, t1, 1536}, {&h.kvh, kvh, 256}}, xa, M, fws_, s_);
     chk(s_, "f8_forward", __LINE__);
-    if (side) {
-      CUDA_CHECK(cudaStreamWaitEvent(s_, ev_ck_, 0));
-    } else if (patch::on(patch::lin_pair)) {  // P114: both halves in one launch
+    if (patch::on(patch::lin_pair)) {  // P114: both halves in one launch
       lin_forward_f32_pair(h.cvh, h.cgh, inp, ckh, cgh, M, s_);
     } else {
       lin_forward_f32(h.cvh, inp, ckh, M, s_);
@@ -906,19 +879,15 @@ int Engine::attn_hca_a(Layer& l, int il, const Lane& ln, bool async) {
     comm_->all_gather_rows(pc, 3, M, s_);
     chk(s_, "comm_->all_gather_rows", __LINE__);
   } else {
-    if (side) {  // P074
-      lin_forward_f32(h.comp, inp, ckv, M, s2_);
-      CUDA_CHECK(cudaEventRecord(ev_ck_, s2_));
-    }
     if (!sp_on_) f8_forward(h.qkv, xa, M, t1, 1536, fws_, s_);
     chk(s_, "f8_forward", __LINE__);
   }
-  // P060 f8_fuse_ops: q_norm as q_up + gate's activation op, kv_norm as its side RMSNorm, σ as gate's epilogue (later:
+  // P1005 f8_fuse_ops: q_norm as q_up + gate's activation op, kv_norm as its side RMSNorm, σ as gate's epilogue (later:
   // z ⊙ gate as o_proj's activation op) — the misc kernels' bits, without their launches
   const bool fz = f8_fuse_ok(M);
   if (fz) {
     const F8Aux kv{t1 + kQLora, 1536, h.kvn, kHeadDim, t4, kHeadDim};
-    if (a2a_on_)  // P100: the gate on the row owner (attn_own)
+    if (a2a_on_)  // P703: the gate on the row owner (attn_own)
       f8_forward_multi({{&h.qup, q, 16384}}, f8_pro(kProRms, t1, 1536, h.qn, 0, xq_, xs_, kQLora), M, fws_, s_, &kv);
     else
       f8_forward_multi({{&h.qup, q, 16384}, {&h.gate, t3, 4096, kEpiSigmoid}},
@@ -931,10 +900,10 @@ int Engine::attn_hca_a(Layer& l, int il, const Lane& ln, bool async) {
     chk(s_, "rmsnorm", __LINE__);
     F8Act qa = act(t2, kQLora, M, kQLora, 128);
     chk(s_, "act", __LINE__);
-    f8_forward_multi({{&h.qup, q, 16384}, {&h.gate, t3, 4096}}, qa, M, fws_, s_);  // P034: one launch at decode
+    f8_forward_multi({{&h.qup, q, 16384}, {&h.gate, t3, 4096}}, qa, M, fws_, s_);  // P1004: one launch at decode
     chk(s_, "f8_forward", __LINE__);
   }
-  // P042 hca_fuse: q_prep happens inside the attention (q_ read raw); kv_rows + compress → hca_pre; the compressor
+  // P2201 hca_fuse: q_prep happens inside the attention (q_ read raw); kv_rows + compress → hca_pre; the compressor
   // state update and the ring store move after the attention into hca_post (with vha_out); vha_partial is fused.
   // Lanes (hca.h row contract): every pointer here is advanced to the lane's first row o, and the lane's RowMeta carry
   // r0 − o (step(): d_meta_), so the step's keys — the window rows in rows_, a closing group's compressor rows in
@@ -949,8 +918,7 @@ int Engine::attn_hca_a(Layer& l, int il, const Lane& ln, bool async) {
     chk(s_, "sigmoid_inplace", __LINE__);
   }
   if (fuse) {
-    if (side && !tps) CUDA_CHECK(cudaStreamWaitEvent(s_, ev_ck_, 0));  // P074: the compressor rows from s2_
-    else if (!tps && !sp_on_) lin_forward_f32(h.comp, inp, ckv, M, s_);  // (P078 / P094: gathered above)
+    if (!tps && !sp_on_) lin_forward_f32(h.comp, inp, ckv, M, s_);  // (P700 / P261: gathered above)
     chk(s_, "lin_forward_f32", __LINE__);
     if (verify_) dsp_stash(il, o, M);  // DSpark verify: the compressor projections, for a rejected group close
     hca_pre(t4, kHeadDim, ckv, h.ape, h.cnw, meta, inv_hca_, M, rows, hc_[il], aws_, aws_bytes_, s_);
@@ -958,7 +926,7 @@ int Engine::attn_hca_a(Layer& l, int il, const Lane& ln, bool async) {
     hca_attn_fused(q, rows, meta, hc_[il], h.sink, inv_hca_, h.U, M, ln.max_hca, ob, zp, aws_, aws_bytes_, s_);
     chk(s_, "hca_attn_fused", __LINE__);
   } else {
-    if (async) qlog::fail("model", "P075 ar_lanes needs P042 hca_fuse");
+    if (async) qlog::fail("model", "P075 ar_lanes needs P2201 hca_fuse");
     hca_kv_rows(t4, kHeadDim, meta, inv_hca_, M, rows, s_);
     chk(s_, "hca_kv_rows", __LINE__);
     lin_forward_f32(h.comp, inp, ckv, M, s_);
@@ -973,7 +941,7 @@ int Engine::attn_hca_a(Layer& l, int il, const Lane& ln, bool async) {
     vha_partial(ob, kHeadDim, h.U, M, zp, s_);
     chk(s_, "vha_partial", __LINE__);
   }
-  if (a2a_on_) {  // P100: o of the peer's rows to the peer, the peer's heads of this rank's rows into q_ (dead now)
+  if (a2a_on_) {  // P703: o of the peer's rows to the peer, the peer's heads of this rank's rows into q_ (dead now)
     const int t = a2a(o_, q_, 16384 * 2, ln, async);
     chk(s_, "comm_->all_gather_rows", __LINE__);
     return t;
@@ -1002,13 +970,13 @@ int Engine::attn_hca_b(Layer& l, int il, const Lane& ln, bool async) {
   }
   F8Act ga{oq_, os_, 4096};
   if (f8_fuse_ok(M) && f8_epi_fused(h.woa, M, kEpiMulQ128, fws_)) {
-    // P104 f8_tile_epi: z ⊙ gate quantized as o_proj's FP8 activation in wo_a's store (z itself not written)
+    // P1008 f8_tile_epi: z ⊙ gate quantized as o_proj's FP8 activation in wo_a's store (z itself not written)
     f8_forward_out({&h.woa, nullptr, 4096, kEpiMulQ128, t3, 4096, xq_, xs_}, ga, M, fws_, s_, long(M) * 4096,
                    long(M) * 32);
     chk(s_, "f8_forward", __LINE__);
     f8_forward(h.oproj, F8Act{xq_, xs_, 4096}, M, aout, kHidden, fws_, s_);
     chk(s_, "f8_forward", __LINE__);
-  } else if (f8_fuse_ok(M)) {  // P060: z ⊙ gate as o_proj's activation op
+  } else if (f8_fuse_ok(M)) {  // P1005: z ⊙ gate as o_proj's activation op
     f8_forward(h.woa, ga, M, t4, 4096, fws_, s_, long(M) * 4096, long(M) * 32);
     chk(s_, "f8_forward", __LINE__);
     f8_forward_out({&h.oproj, aout, kHidden}, f8_pro(kProMul, t4, 4096, t3, 4096, xq_, xs_, 4096), M, fws_, s_);
@@ -1024,7 +992,7 @@ int Engine::attn_hca_b(Layer& l, int il, const Lane& ln, bool async) {
     chk(s_, "f8_forward", __LINE__);
   }
   int t = -1;
-  if (sp_on_) t = sp_rs(aout, size_t((M + 1) / 2) * kHidden, async);  // P094: each rank's rows of the sum
+  if (sp_on_) t = sp_rs(aout, size_t((M + 1) / 2) * kHidden, async);  // P261: each rank's rows of the sum
   else if (async) t = comm_->all_reduce_bf16_async(aout, size_t(M) * kHidden, s_);
   else comm_->all_reduce_bf16(aout, size_t(M) * kHidden, s_);
   chk(s_, "comm_->all_reduce_bf16", __LINE__);
@@ -1033,7 +1001,7 @@ int Engine::attn_hca_b(Layer& l, int il, const Lane& ln, bool async) {
 
 // ---- attention: DSA -------------------------------------------------------------------------------------------------
 // _a: x → q / kv / indexer → top-2048 select → MLA attention → VHA z partial (all-reduced); _b: z → gate → o_proj
-// partial (all-reduced). P060 inside (q_a / kv_a norms, σ), per call on the lane's M rows.
+// partial (all-reduced). P1005 inside (q_a / kv_a norms, σ), per call on the lane's M rows.
 
 // The DSA attention under the position split (dsa.h; design.md "TP = 2"). Each rank holds the MLA / indexer rows of its
 // positions (256-token pages alternate), selects over them and attends with all 64 heads over its share of the keys;
@@ -1047,7 +1015,7 @@ int Engine::attn_hca_b(Layer& l, int il, const Lane& ln, bool async) {
 //              then W_UV, VHA and o_proj as before (2 more collectives a layer)
 //   prefill    (prefill chunks; the prefill rule, gate --pf) q of all 64 heads from q_b whole (d.qbp) and W_UK of both
 //              groups; the partials (o / l bf16, lse) through W_UV of both groups → V [rows, 64 × 256] (in q_'s rows);
-//              P100 lanes: the peer's rows of V + lse to their owner (a2a_dsa), merged there in V space (attn_own);
+//              P703 lanes: the peer's rows of V + lse to their owner (a2a_dsa), merged there in V space (attn_own);
 //              otherwise the peer's 32 heads of every row to the peer, dsa_merge_v of this rank's heads, then as before
 int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async, int phase, int* sel_t, int par) {
   auto& d = l.d;
@@ -1058,9 +1026,9 @@ int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async, int phase, 
   if (M > (par < 0 ? cand_rows_ : cand_rows_ / 2))
     qlog::fail("dsa", "%d rows a call (selection records: %d)", M, par < 0 ? cand_rows_ : cand_rows_ / 2);
   if (phase && !pf) qlog::fail("dsa", "attn_dsa_a phases: prefill only");
-  // the selection records of this call's rows (P241: half `par` of dcand_, lanes alternating)
+  // the selection records of this call's rows (P4101: half `par` of dcand_, lanes alternating)
   DsaCand* cand = par < 0 ? dcand_ : dcand_ + size_t(par) * (cand_rows_ / 2) * 2 * kIdxTop;
-  // (P094 sp_resid: q_a ‖ kv_a gathered into spq_ — t1_ holds the earlier lanes' q576 then — and the indexer's k ‖
+  // (P261 sp_resid: q_a ‖ kv_a gathered into spq_ — t1_ holds the earlier lanes' q576 then — and the indexer's k ‖
   // weights into kw, both by attn_front)
   bf16 *inp = at(inp_, o, kHidden), *t1 = at(sp_on_ ? spq_ : t1_, o, 1600), *t2 = at(t2_, o, kQLora);
   bf16* t3 = at(t3_, o, 8192);
@@ -1080,13 +1048,13 @@ int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async, int phase, 
       f8_forward(d.qkv, xa, M, t1, 1600, fws_, s_);
       chk(s_, "f8_forward", __LINE__);
     }
-    if (f8_fuse_ok(M)) {  // P060 f8_fuse_ops: q_a norm as the activation op, kv_a norm as the side RMSNorm, σ as
+    if (f8_fuse_ok(M)) {  // P1005 f8_fuse_ops: q_a norm as the activation op, kv_a norm as the side RMSNorm, σ as
                           // gate's epilogue
       const F8Aux kv{t1 + kQLora, 1600, d.kvan, kKvLora, t4, kKvLora};
       const F8Act qa = f8_pro(kProRms, t1, 1600, d.qan, 0, xq_, xs_, kQLora);
       if (pf) {
         f8_forward_multi({{&d.qb, qown, 16384}, {&d.qbp, qpeer, 16384}, {&d.iq, qi, 16384}}, qa, M, fws_, s_, &kv);
-        if (!a2a_on_)  // (P100: the gate on the row owner, attn_own)
+        if (!a2a_on_)  // (P703: the gate on the row owner, attn_own)
           f8_forward_multi({{&d.gate, t3, 8192, kEpiSigmoid}}, f8_pro(kProRms, t1, 1600, d.qan, 0, xq_, xs_, kQLora), M,
                            fws_, s_);
       } else if (a2a_on_) {
@@ -1102,7 +1070,7 @@ int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async, int phase, 
       chk(s_, "rmsnorm", __LINE__);
       F8Act qa = act(t2, kQLora, M, kQLora, 128);
       chk(s_, "act", __LINE__);
-      // q_b, gate, indexer q [M, 64, 128] — P034: one launch at decode
+      // q_b, gate, indexer q [M, 64, 128] — P1004: one launch at decode
       if (pf) {
         f8_forward_multi({{&d.qb, qown, 16384}, {&d.qbp, qpeer, 16384}, {&d.iq, qi, 16384}}, qa, M, fws_, s_);
         f8_forward_multi({{&d.gate, t3, 8192}}, qa, M, fws_, s_);
@@ -1116,12 +1084,12 @@ int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async, int phase, 
     if (!sp_on_) lin_forward(d.ikw, inp, kw, M, s_);  // indexer k ‖ weights [M, 192]
     dsa_mla_rows(t4, kKvLora, t1 + 1536, 1600, meta, inv_dsa_, M, dc, s_);  // (this rank's positions)
     chk(s_, "dsa_mla_rows", __LINE__);
-    dsa_idx_prep(kw, qi, d.knw, d.knb, meta, inv_dsa_, M, dc, qf4, qs, wts, s_, true, 16384);
+    dsa_idx_prep(kw, qi, d.knw, d.knb, meta, inv_dsa_, M, dc, qf4, qs, wts, s_, 16384);
     chk(s_, "dsa_idx_prep", __LINE__);
     // this rank's top kIdxTop of its own candidates (the select on its local rows) and their logits → dcand_[row][rank]
     if (sel_any) {
       const int smax = dsa_nloc(ln.max_pos - kWindow + 1, r) + kWindow - 1;
-      // (P240 dsa_sel_rec: the prefill selects write the records themselves — 1: all, 2: the rows that select)
+      // (P2107 dsa_sel_rec: the prefill selects write the records themselves — 1: all, 2: the rows that select)
       const int rec = dsa_select(qf4, qs, wts, d_smeta_ + o, dc, M, smax, list, cnt, aws_, aws_bytes_, s_, cand, meta);
       chk(s_, "dsa_select", __LINE__);
       if (rec != 1) {
@@ -1142,7 +1110,7 @@ int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async, int phase, 
     const bf16* qg = pf ? q + g * 8192 : q;
     dsa_q_pe(qg, meta, inv_dsa_, M, dst, s_, ldq);
     chk(s_, "dsa_q_pe", __LINE__);
-    if (g != r || !dsa_bmm_f8(qg, ldq, 256, d.wuk8, d.kvs, 0, 32, kKvLora, kMlaNope, M, dst, 32 * 576, 576, s_))  // P073
+    if (g != r || !dsa_bmm_f8(qg, ldq, 256, d.wuk8, d.kvs, 0, 32, kKvLora, kMlaNope, M, dst, 32 * 576, 576, s_))  // P2006
       dsa_bmm(qg, ldq, 256, g == r ? d.wuk : d.wukp, 32, kKvLora, kMlaNope, M, dst, 32 * 576, 576, s_);
     chk(s_, "dsa_bmm", __LINE__);
   };
@@ -1166,10 +1134,10 @@ int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async, int phase, 
     chk(s_, "comm_->all_gather_rows", __LINE__);
     dsa_merge_lat(r ? pr : pa, r ? pa : pr, cnt2, d.sink, M, olat, s_);
     chk(s_, "dsa_merge_lat", __LINE__);
-    if (!dsa_bmm_f8(olat, 32 * 512, 512, d.wuv8, d.kvs, 1, 32, kMlaV, kKvLora, M, q, 8192, 256, s_))  // P073
+    if (!dsa_bmm_f8(olat, 32 * 512, 512, d.wuv8, d.kvs, 1, 32, kMlaV, kKvLora, M, q, 8192, 256, s_))  // P2006
       dsa_bmm(olat, 32 * 512, 512, d.wuv, 32, kMlaV, kKvLora, M, q, 8192, 256, s_);
     chk(s_, "dsa_bmm", __LINE__);
-    if (a2a_on_) {  // P100: o (q_) of the peer's rows to the peer, the peer's heads of this rank's rows into q_'s upper half
+    if (a2a_on_) {  // P703: o (q_) of the peer's rows to the peer, the peer's heads of this rank's rows into q_'s upper half
       const int t = a2a(q_, q_ + size_t(c_.max_rows) * 8192, 8192 * 2, ln, async);
       chk(s_, "comm_->all_gather_rows", __LINE__);
       return t;
@@ -1178,7 +1146,7 @@ int Engine::attn_dsa_a(Layer& l, int id, const Lane& ln, bool async, int phase, 
     chk(s_, "vha_partial", __LINE__);
   } else {  // ---- prefill rows: both head groups here, V = W_UV of each group's partial in q's columns of the group
     int tc = -1;
-    if (phase != 2 && sel_any) {  // (under the first group's q_side; P241: under the previous lane's attention)
+    if (phase != 2 && sel_any) {  // (under the first group's q_side; P4101: under the previous lane's attention)
       tc = async ? comm_->all_gather_rows_async(&pk, 1, M, s_) : (comm_->all_gather_rows(&pk, 1, M, s_), -1);
       chk(s_, "comm_->all_gather_rows", __LINE__);
     }
@@ -1236,7 +1204,7 @@ int Engine::attn_dsa_b(Layer& l, int id, const Lane& ln, bool async) {
   bf16* aout = at(aout_, o, kHidden);
   const float* zp = at(zp_, o, size_t(kVhaRank) * kMlaV);
   F8Act ya{xq_, xs_, 8192};
-  if (!pf || !dsa_vha_gate_q(q, zp, d.V, t3, M, xq_, xs_, s_, 16384)) {  // (P242 dsa_vha_q: prefill, M > 16)
+  if (!pf || !dsa_vha_gate_q(q, zp, d.V, t3, M, xq_, xs_, s_, 16384)) {  // (P1018 dsa_vha_q: prefill, M > 16)
     dsa_vha_gate(q, zp, d.V, t3, M, t2, s_, pf ? 16384 : 0);
     chk(s_, "dsa_vha_gate", __LINE__);
     ya = act(t2, 8192, M, 8192, 128);
@@ -1245,7 +1213,7 @@ int Engine::attn_dsa_b(Layer& l, int id, const Lane& ln, bool async) {
   f8_forward(d.oproj, ya, M, aout, kHidden, fws_, s_);
   chk(s_, "f8_forward", __LINE__);
   int t = -1;
-  if (sp_on_) t = sp_rs(aout, size_t((M + 1) / 2) * kHidden, async);  // P094
+  if (sp_on_) t = sp_rs(aout, size_t((M + 1) / 2) * kHidden, async);  // P261
   else if (async) t = comm_->all_reduce_bf16_async(aout, size_t(M) * kHidden, s_);
   else comm_->all_reduce_bf16(aout, size_t(M) * kHidden, s_);
   chk(s_, "comm_->all_reduce_bf16", __LINE__);
@@ -1254,8 +1222,8 @@ int Engine::attn_dsa_b(Layer& l, int id, const Lane& ln, bool async) {
 
 // ---- FFN ------------------------------------------------------------------------------------------------------------
 // ffn_a: router → routing, fc1 (latent) + shared gate/up, experts, shared down → all-reduce(s); ffn_b (per lane, after
-// the all-reduce): latent_norm → fc2, + shared. Per call on the part's / lane's M rows: P078 tp_split (M ≤ 16: router,
-// fc1, fc2 as column halves, gathered), P060 f8_fuse_ops (the latent's MXFP8 copy, SiTU, latent_norm, + shared inside
+// the all-reduce): latent_norm → fc2, + shared. Per call on the part's / lane's M rows: P700 tp_split (M ≤ 16: router,
+// fc1, fc2 as column halves, gathered), P1005 f8_fuse_ops (the latent's MXFP8 copy, SiTU, latent_norm, + shared inside
 // the GEMM launches).
 
 // the MoE's all-reduced partials (bf16 inside the fp32 buffer part_): one lane — rows of [latent 2048 ‖ shared 4096]
@@ -1289,11 +1257,11 @@ void Engine::ffn_a(Layer& l, const Lane& pt, const Lane* ln, int nl, bool lanes,
     for (int k = 0; k < nl; k++) tl[k] = ar(at(fout_, ln[k].o, kHidden), size_t(ln[k].n) * kHidden);
     return;
   }
-  // P060 f8_fuse_ops: the latent's MXFP8 copy as fc1's epilogue, SiTU as the shared down's activation op (ffn_b:
+  // P1005 f8_fuse_ops: the latent's MXFP8 copy as fc1's epilogue, SiTU as the shared down's activation op (ffn_b:
   // latent_norm as fc2's and + shared as its epilogue)
   const bool fz = f8_fuse_ok(M);
-  const bool fused = moe_fused_ok(M);  // P066: routing + (the latent's MXFP8) + experts + combine in one launch below
-  if (split_rows(M)) {  // P078: router and fc1 as this rank's column halves, gathered in one call, then the routing
+  const bool fused = moe_fused_ok(M);  // P2703: routing + (the latent's MXFP8) + experts + combine in one launch below
+  if (split_rows(M)) {  // P700: router and fc1 as this rank's column halves, gathered in one call, then the routing
     float *r0h = reinterpret_cast<float*>(sp_), *r1h = r0h + size_t(kSplitMaxRows) * 256;
     bf16* lath = reinterpret_cast<bf16*>(r1h + size_t(kSplitMaxRows) * 256);
     if (patch::on(patch::lin_pair)) {  // P114: both halves in one launch
@@ -1305,7 +1273,7 @@ void Engine::ffn_a(Layer& l, const Lane& pt, const Lane* ln, int nl, bool lanes,
     chk(s_, "lin_forward_f32", __LINE__);
     F8Act xa = act(inp, kHidden, M, kHidden, 128);
     chk(s_, "act", __LINE__);
-    if (fz) {  // + P060: the half's MXFP8 copy (groups of 32 inside the half: the whole row's bytes) is what is gathered
+    if (fz) {  // + P1005: the half's MXFP8 copy (groups of 32 inside the half: the whole row's bytes) is what is gathered
       uint8_t *lqh = reinterpret_cast<uint8_t*>(lath + size_t(kSplitMaxRows) * 1024), *lsh = lqh + kSplitMaxRows * 1024;
       f8_forward_multi({{&f.fc1h, lath, 1024, kEpiQ32, nullptr, 0, lqh, lsh}, {&f.gu, t1, 2048}}, xa, M, fws_, s_);
       chk(s_, "f8_forward", __LINE__);
@@ -1313,7 +1281,7 @@ void Engine::ffn_a(Layer& l, const Lane& pt, const Lane* ln, int nl, bool lanes,
                              {lqh, lq, 1024, kLatent, 0, 1024, 1024}, {lsh, ls, 32, kLatent / 32, 0, 32, 32}};
       comm_->all_gather_rows(pc, 4, M, s_);
     } else {
-      f8_forward_multi({{&f.fc1h, lath, 1024}, {&f.gu, t1, 2048}}, xa, M, fws_, s_);  // P034: one launch
+      f8_forward_multi({{&f.fc1h, lath, 1024}, {&f.gu, t1, 2048}}, xa, M, fws_, s_);  // P1004: one launch
       chk(s_, "f8_forward", __LINE__);
       const AgPiece pc[3] = {{r0h, lgr, 1024, 4096, 0, 1024, 1024}, {r1h, lgr, 1024, 4096, 2048, 1024, 1024},
                              {lath, t2, 2048, kLatent * 2, 0, 2048, 2048}};
@@ -1334,10 +1302,10 @@ void Engine::ffn_a(Layer& l, const Lane& pt, const Lane* ln, int nl, bool lanes,
     F8Act xa = act(inp, kHidden, M, kHidden, 128);
     chk(s_, "act", __LINE__);
     if (fz) f8_forward_multi({{&f.fc1, t2, kLatent, kEpiQ32, nullptr, 0, lq, ls}, {&f.gu, t1, 2048}}, xa, M, fws_, s_);
-    else f8_forward_multi({{&f.fc1, t2, kLatent}, {&f.gu, t1, 2048}}, xa, M, fws_, s_);  // P034: one launch at decode
+    else f8_forward_multi({{&f.fc1, t2, kLatent}, {&f.gu, t1, 2048}}, xa, M, fws_, s_);  // P1004: one launch at decode
     chk(s_, "f8_forward", __LINE__);
   }
-  if (!fz && !fused) {  // (P066 quantizes the bf16 latent itself)
+  if (!fz && !fused) {  // (P2703 quantizes the bf16 latent itself)
     act_quant(t2, kLatent, M, kLatent, 32, F8Act{lq, ls, kLatent}, s_);
     chk(s_, "act_quant", __LINE__);
   }
@@ -1365,7 +1333,7 @@ void Engine::ffn_a(Layer& l, const Lane& pt, const Lane* ln, int nl, bool lanes,
     shared();
     *tsh = ar(ps, size_t(M) * kHidden);
   }
-  if (fused)  // the latent as fc1's MXFP8 copy (P060) or bf16 (quantized inside, act_quant's arithmetic)
+  if (fused)  // the latent as fc1's MXFP8 copy (P1005) or bf16 (quantized inside, act_quant's arithmetic)
     moe_fused(f.ex, moe_, lgr, f.bias, f.rscale, fz ? nullptr : t2, kLatent, fz ? lq : nullptr, fz ? ls : nullptr, M, ids,
               mw, pl, ldl, s_);
   else
@@ -1389,7 +1357,7 @@ void Engine::ffn_b(Layer& l, const Lane& ln, bool lanes) {
   ffn_bufs(lanes, pl, ldl, ps, lds);
   pl = at(pl, o, ldl), ps = at(ps, o, lds);
   bf16 *t2 = at(t2_, o, kLatent), *t4 = at(t4_, o, kHidden), *fout = at(fout_, o, kHidden);
-  const bool fz = f8_fuse_ok(M);  // P060: latent_norm as fc2's activation op, + shared as its epilogue
+  const bool fz = f8_fuse_ok(M);  // P1005: latent_norm as fc2's activation op, + shared as its epilogue
   const F8Act rn = f8_pro(kProRms, pl, ldl, f.lnorm, 0, xq_, xs_, kLatent);
   F8Act ra{};
   if (!fz) {
@@ -1398,7 +1366,7 @@ void Engine::ffn_b(Layer& l, const Lane& ln, bool lanes) {
     ra = act(t2, kLatent, M, kLatent, 128);
     chk(s_, "act", __LINE__);
   }
-  if (split_rows(M)) {  // P078: this rank's half of fc2's outputs and of the sum with the shared expert, gathered
+  if (split_rows(M)) {  // P700: this rank's half of fc2's outputs and of the sum with the shared expert, gathered
     bf16 *yh = reinterpret_cast<bf16*>(sp_), *fh = yh + size_t(kSplitMaxRows) * 2048;
     const bf16* sh = ps + c_.rank * 2048;
     if (fz) {
@@ -1426,7 +1394,7 @@ void Engine::ffn_b(Layer& l, const Lane& ln, bool lanes) {
   }
 }
 
-// ---- P094 sp_resid: sequence-parallel residual (prefill lanes) -----------------------------------------------------
+// ---- P261 sp_resid: sequence-parallel residual (prefill lanes) -----------------------------------------------------
 // Each lane's rows are split in halves of h = ⌈n/2⌉ rows: rank r owns [o + r·h, o + r·h + h) — its rows of the residual
 // R, the mHC post / pre, and the per-row work both ranks did for every row: the attention's q_down + kv (HCA) / q_a +
 // kv_a (DSA) and the compressor / the indexer's k ‖ weights; the FFN's FP8 input copy, router + routing, fc1 and the
@@ -1510,7 +1478,7 @@ int Engine::ffn_front(Layer& l, const Lane& ln, bool async) {
     chk(s_, "moe_route", __LINE__);
     bf16* t2 = at(t2_, o, kLatent);
     uint8_t *lq = at(qf4_, o, kLatent), *ls = at(qs_, o, kLatent / 32);
-    if (f8_fuse_ok(M)) {  // P060: the latent's MXFP8 copy as fc1's epilogue
+    if (f8_fuse_ok(M)) {  // P1005: the latent's MXFP8 copy as fc1's epilogue
       f8_forward_out({&f.fc1, t2, kLatent, kEpiQ32, nullptr, 0, lq, ls}, xa, M, fws_, s_);
       chk(s_, "f8_forward", __LINE__);
     } else {
@@ -1525,7 +1493,7 @@ int Engine::ffn_front(Layer& l, const Lane& ln, bool async) {
     CUDA_CHECK(cudaMemcpy2DAsync(rt + 40, 80, mw, kTopK * 4, kTopK * 4, M, cudaMemcpyDeviceToDevice, s_));
     pc[2] = sp_piece(qf4_, ln, kLatent), pc[3] = sp_piece(qs_, ln, kLatent / 32), pc[4] = sp_piece(sprt_, ln, 80);
     np = 5;
-    if (shs_on_) pc[0] = pc[2], pc[1] = pc[3], pc[2] = pc[4], np = 3;  // P136: the shared expert reads this rank's rows
+    if (shs_on_) pc[0] = pc[2], pc[1] = pc[3], pc[2] = pc[4], np = 3;  // P706: the shared expert reads this rank's rows
   }
   const int t = sp_gather(pc, np, ln, async);
   chk(s_, "comm_->all_gather_rows", __LINE__);
@@ -1552,18 +1520,18 @@ void Engine::ffn_tp(Layer& l, const Lane& pt, const Lane* ln, int nl, bool async
   bf16 *pl, *ps;
   int ldl, lds;
   ffn_bufs(true, pl, ldl, ps, lds);
-  // P102 sp_late_shared: the last `late` lanes' shared experts after the experts — the latent reduce-scatters, issued
+  // P705 sp_late_shared: the last `late` lanes' shared experts after the experts — the latent reduce-scatters, issued
   // right after the experts, then move under them (the next layer's first tail waits for its lane's latent otherwise)
   const int late = [&] {
     const char* e = std::getenv("E55_SP_LATE");
     return std::min(nl, std::max(0, e ? std::atoi(e) : patch::on(patch::sp_late_shared) ? kSpLate : 0));
   }();
   auto shared = [&](int k) {
-    if (shs_on_) return ffn_shared(l, ln[k]);  // P136: no reduce-scatter (tsh[k] stays −1)
+    if (shs_on_) return ffn_shared(l, ln[k]);  // P706: no reduce-scatter (tsh[k] stays −1)
     const Lane& x = ln[k];
     const F8Act xa{at(spxq_, x.o, kHidden), at(spxs_, x.o, kHidden / 128), kHidden};
     bf16 *t1 = at(t1_, x.o, 2048), *t3 = at(t3_, x.o, 1024), *pk = at(ps, x.o, lds);
-    if (fz && f8_epi_fused(f.gu, x.n, kEpiSituQ128, fws_)) {  // P134: SiTU + down's FP8 activation in gate/up's store
+    if (fz && f8_epi_fused(f.gu, x.n, kEpiSituQ128, fws_)) {  // P1011: SiTU + down's FP8 activation in gate/up's store
       f8_forward_out({&f.gu, nullptr, 1024, kEpiSituQ128, nullptr, 0, xq_, xs_}, xa, x.n, fws_, s_);
       chk(s_, "f8_forward", __LINE__);
       f8_forward(f.down, F8Act{xq_, xs_, 1024}, x.n, pk, lds, fws_, s_);
@@ -1604,7 +1572,7 @@ void Engine::ffn_tp(Layer& l, const Lane& pt, const Lane* ln, int nl, bool async
     if (shs_on_ ? sps_at(k) == 'a' : k >= nl - late) shared(k);
 }
 
-// P136 sp_shared: the shared expert of this rank's rows of lane ln with both intermediate halves — gate/up of this
+// P706 sp_shared: the shared expert of this rank's rows of lane ln with both intermediate halves — gate/up of this
 // rank's rows and of the peer's (one activation: act()'s bytes of these rows, spxq_), each half's down as that rank's
 // GEMM makes it (bf16: the reduce-scatter's operands, row by row — the GEMMs are batch-invariant), the peer's half's
 // down adding this rank's partial in its epilogue (kEpiAdd bf16(h + e) = the reduce-scatter's bf16(a + b)) → the rows of
@@ -1626,7 +1594,7 @@ void Engine::ffn_shared(Layer& l, const Lane& ln) {
   chk(s_, "f8_forward", __LINE__);
 }
 
-// ---- P100 a2a_attn: the attention's output side on the row owner -------------------------------------------------
+// ---- P703 a2a_attn: the attention's output side on the row owner -------------------------------------------------
 // The attention core stays heads-split on every row of the lane; its output o (this rank's 32 heads) goes to each row's
 // owner (sp_own), which then has all 64 heads of its rows and runs, for them only, what both ranks ran for every row:
 // z = the two ranks' VHA partials (this rank's as its kernel made it, the peer's by the same chain) added as the
@@ -1638,7 +1606,7 @@ int Engine::a2a(const void* send, void* recv, int w, const Lane& ln, bool async)
   const int h = (ln.n + 1) / 2, r = c_.rank;
   const char* sr = static_cast<const char*>(send) + size_t(ln.o + (1 - r) * h) * w;  // the peer's half: sent
   char* rv = static_cast<char*>(recv) + size_t(ln.o + r * h) * w;                     // this rank's half: received
-  if (zr_on_) {  // P176: the peer's half (staged from send) straight into the peer's receive rows of this lane — the
+  if (zr_on_) {  // P707: the peer's half (staged from send) straight into the peer's receive rows of this lane — the
     // same offset in its zr_ as here (a2a_rx: both ranks count the lanes' own halves alike); this rank's half arrives
     // the same way at a2a_rx(ln) here (attn_own reads it from there)
     const ZcPut x{sr, zr_ + a2a_rx(ln) * kZcRowBytes, size_t(h) * w};
@@ -1660,7 +1628,7 @@ int Engine::a2a_dsa(const bf16* V, const float* lse, const Lane& ln, bool async)
   constexpr int kV = 16384 * 2, kL = 64 * 4;  // a row's V (64 heads × 256 bf16) · its lse (64 fp32)
   const char* sv = reinterpret_cast<const char*>(V) + size_t(1 - r) * h * kV;  // the peer's half: sent
   const char* sl = reinterpret_cast<const char*>(lse) + size_t(1 - r) * h * kL;
-  if (zr_on_) {  // P176: straight into the peer's receive rows (attn_own reads this rank's from zr_ / zr_lse_)
+  if (zr_on_) {  // P707: straight into the peer's receive rows (attn_own reads this rank's from zr_ / zr_lse_)
     const size_t x = a2a_rx(ln);
     const ZcPut pu[2] = {{sv, zr_ + x * kZcRowBytes, size_t(h) * kV}, {sl, zr_lse_ + x * 64, size_t(h) * kL}};
     if (async) return comm_->put_async(pu, 2, s_);
@@ -1684,7 +1652,7 @@ size_t Engine::a2a_rx(const Lane& ln) const {
   return c;
 }
 
-// P101 a2a_sched: the gates of this rank's rows of lane ln (both halves, σ) into g [rows][2 · half] (HCA half 4096, DSA
+// P704 a2a_sched: the gates of this rank's rows of lane ln (both halves, σ) into g [rows][2 · half] (HCA half 4096, DSA
 // 8192): their inputs are this rank's own rows (q_lora / q_a, no exchange), so they run before the exchanges' joins
 void Engine::attn_gate(Layer& l, int i, const Lane& ln, bf16* g) {
   const Lane me = sp_own(ln);
@@ -1708,12 +1676,12 @@ void Engine::attn_own(Layer& l, int i, const Lane& ln, bf16* g) {
   if (!l.dsa) {
     auto& h = l.h;
     const A2aW& p = a2h_.at(i);
-    if (!g)  // (P101: run for every lane before the joins)
+    if (!g)  // (P704: run for every lane before the joins)
       hca_post_state(d_meta_ + ln.o, at(rows_, ln.o, kKvRowBytes), at(ckv_, ln.o, 1024), h.ape, ln.n, hc_[i], s_);
     chk(s_, "hca_post", __LINE__);
     const float* zp = at(zp_, o, size_t(kVhaRank) * kHeadDim);
     const bf16 *om = at(o_, o, 16384), *op = at(q_, o, 16384);  // o of this rank's heads · of the peer's (received)
-    if (zr_on_) op = reinterpret_cast<const bf16*>(zr_ + a2a_rx(ln) * kZcRowBytes);  // (P176)
+    if (zr_on_) op = reinterpret_cast<const bf16*>(zr_ + a2a_rx(ln) * kZcRowBytes);  // (P707)
     uint8_t *qm = oq_, *qp = oq_ + size_t(4) * M * 4096, *sm = os_, *sq = os_ + size_t(4) * M * 32;
     hca_vha_own(om, op, zp, p.U, h.V, p.V, meta, inv_hca_, M, qm, sm, qp, sq, s_);  // z, VHA out of all 64 heads
     chk(s_, "hca_vha_out", __LINE__);
@@ -1721,10 +1689,10 @@ void Engine::attn_own(Layer& l, int i, const Lane& ln, bf16* g) {
     f8_forward(h.woa, F8Act{qm, sm, 4096}, M, t4m, 4096, fws_, s_, long(M) * 4096, long(M) * 32);
     f8_forward(p.woa, F8Act{qp, sq, 4096}, M, t4p, 4096, fws_, s_, long(M) * 4096, long(M) * 32);
     chk(s_, "f8_forward", __LINE__);
-    // the gates of these rows: q_norm + quantization (attn_hca_a's prologue, per row), each half with σ (P101: given)
+    // the gates of these rows: q_norm + quantization (attn_hca_a's prologue, per row), each half with σ (P704: given)
     if (!g) attn_gate(l, i, ln, g = t3_);
     bf16 *gm = g, *gp = g + size_t(M) * 4096;
-    // o_proj: this rank's K half → bf16 partial; the peer's K half + that partial (P060 kEpiAdd: bf16(h + e))
+    // o_proj: this rank's K half → bf16 partial; the peer's K half + that partial (P1005 kEpiAdd: bf16(h + e))
     f8_forward_out({&h.oproj, pm, kHidden}, f8_pro(kProMul, t4m, 4096, gm, 4096, xq_, xs_, 4096), M, fws_, s_);
     f8_forward_out({&p.oproj, aout, kHidden, kEpiAdd, pm, kHidden}, f8_pro(kProMul, t4p, 4096, gp, 4096, xq_, xs_, 4096),
                    M, fws_, s_);
@@ -1747,14 +1715,14 @@ void Engine::attn_own(Layer& l, int i, const Lane& ln, bf16* g) {
     chk(s_, "dsa_merge_v", __LINE__);
     om = vo + r * 8192, op = vo + (1 - r) * 8192, ldo = 16384;
   } else if (zr_on_) {
-    op = reinterpret_cast<const bf16*>(zr_ + a2a_rx(ln) * kZcRowBytes);  // (P176)
+    op = reinterpret_cast<const bf16*>(zr_ + a2a_rx(ln) * kZcRowBytes);  // (P707)
   }
   vha_z(op, p.U, om, d.U, nullptr, kMlaV, M, z, s_, ldo);  // both partials (this rank's: vha_partial's chain)
   chk(s_, "vha_z", __LINE__);
   if (!g) attn_gate(l, i, ln, g = t3_);
   bf16 *gm = g, *gp = g + size_t(M) * 8192, *ym = t2_, *yp = t2_ + size_t(M) * 8192, *pm = t4_;
   uint8_t *qa = oq_, *qb = oq_ + size_t(M) * 8192, *sa = os_, *sb = os_ + size_t(M) * 64;
-  if (dsa_vha_gate_q(om, z, d.V, gm, M, qa, sa, s_, ldo)) {  // P242 dsa_vha_q: o_proj's FP8 input written directly
+  if (dsa_vha_gate_q(om, z, d.V, gm, M, qa, sa, s_, ldo)) {  // P1018 dsa_vha_q: o_proj's FP8 input written directly
     dsa_vha_gate_q(op, z, p.V, gp, M, qb, sb, s_, ldo);
     chk(s_, "dsa_vha_gate", __LINE__);
     f8_forward(d.oproj, F8Act{qa, sa, 8192}, M, pm, kHidden, fws_, s_);
@@ -1772,7 +1740,7 @@ void Engine::attn_own(Layer& l, int i, const Lane& ln, bf16* g) {
   chk(s_, "f8_forward", __LINE__);
 }
 
-// P094: rows whose bytes only their owner has (the others' are stale) → right on both ranks: all-gathered side by side
+// P261: rows whose bytes only their owner has (the others' are stale) → right on both ranks: all-gathered side by side
 // into q_ (free at the step's end), then each row taken from its owner
 void Engine::sp_rows(void* buf, long ld, int w, const int* own, int n) {
   if (n <= 0) return;
@@ -1784,7 +1752,7 @@ void Engine::sp_rows(void* buf, long ld, int w, const int* own, int n) {
 
 void Engine::embed(int M) {
   if (!emb_half_) return embed4(embed_, d_ids_, M, R_, s_);
-  // P095 embed_split: streams 2 / 3 of each row of R_ take the row as rank 0 / 1 embeds it (its half's tokens; the
+  // P702 embed_split: streams 2 / 3 of each row of R_ take the row as rank 0 / 1 embeds it (its half's tokens; the
   // rest stale), exchanged in place, then the owner's copy into all four streams
   bf16 *E = R_ + 2 * kHidden, *mine = E + c_.rank * kHidden;
   embed_half(embed_, d_ids_, M, c_.rank * kVocabHalf, kVocabHalf, mine, kHcDim, s_);
@@ -1885,22 +1853,22 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     qlog::fail("step", "%d rows > %d per call: taps / the unfused HCA path take one call", M, kMaxAttn);
   std::vector<int> lb{0, M}, parts{0, 1};  // lane bounds, each part's first lane (one lane: every row)
   if (lanes) lane_bounds(M, async && M >= kLaneMinRows, lb, parts);
-  // P094 sp_resid (lanes): rows split between the ranks within each lane (an odd last lane needs the scratch row M)
+  // P261 sp_resid (lanes): rows split between the ranks within each lane (an odd last lane needs the scratch row M)
   const bool sp = lanes && patch::on(patch::sp_resid) && patch::on(patch::hca_fuse) && (M % 2 == 0 || M < c_.max_rows);
   sp_on_ = sp;
   if (sp) sp_lb_ = lb;
-  // P100 a2a_attn (SP lanes, P060's fused activations; weights loaded at start)
+  // P703 a2a_attn (SP lanes, P1005's fused activations; weights loaded at start)
   a2a_on_ = sp && a2a_w_ && patch::on(patch::a2a_attn) && f8_fuse_ok(1);
-  // P136 sp_shared (SP lanes, P060's fused activations; weights loaded at start)
+  // P706 sp_shared (SP lanes, P1005's fused activations; weights loaded at start)
   shs_on_ = sp && shw_ && patch::on(patch::sp_shared) && f8_fuse_ok(1);
-  // P176 zc_a2a: this step's o exchanges as puts into the peer's registered receive rows (both ranks decide alike)
+  // P707 zc_a2a: this step's o exchanges as puts into the peer's registered receive rows (both ranks decide alike)
   zr_on_ = a2a_on_ && zr_ && patch::on(patch::zc_a2a) && comm_->zc_ready();
   if (zr_on_) {
     size_t own = 0;
     for (int k = 0; k + 1 < int(lb.size()); k++) own += size_t(lb[k + 1] - lb[k] + 1) / 2;
     zr_on_ = own <= zr_rows_;
   }
-  // P101 a2a_sched: the attention fronts run `ahead` lanes ahead of the attention halves (P100 alone: all of them);
+  // P704 a2a_sched: the attention fronts run `ahead` lanes ahead of the attention halves (P703 alone: all of them);
   // every lane's gates and ring / state writes before the first exchange join (E55_A2A_AHEAD=n: n lanes ahead)
   const bool sched = a2a_on_ && patch::on(patch::a2a_sched);
   const int ahead = [&] {
@@ -1920,7 +1888,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     CUDA_CHECK(cudaMemcpyAsync(d_smeta_, smeta_.data(), M * sizeof(RowMeta), cudaMemcpyHostToDevice, s_));
   }
   CUDA_CHECK(cudaMemcpyAsync(d_rows_, lrows.data(), R * 4, cudaMemcpyHostToDevice, s_));
-  if (sp) {  // P094: the owner of each logit row
+  if (sp) {  // P261: the owner of each logit row
     std::vector<int> own(R);
     for (int j = 0; j < R; j++) own[j] = sp_owner(lrows[j]);
     CUDA_CHECK(cudaMemcpyAsync(d_own_, own.data(), R * 4, cudaMemcpyHostToDevice, s_));
@@ -1976,7 +1944,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       if (dsp_) dsp_after_layer(L, M);  // DSpark: the stream mean of R_ after layers 40, 41, 42
     }
   } else if (sp) {
-    // P094 sp_resid: lanes as P075, each rank doing the per-row work for its half of every lane (sp_own). Per layer:
+    // P261 sp_resid: lanes as P075, each rank doing the per-row work for its half of every lane (sp_own). Per layer:
     // lane by lane [the previous FFN's tail (reduce-scatters joined, fc2 + shared, post + pre) → the attention's
     // replicated projections → their all-gather], each lane's attention up to the VHA z all-reduce running one lane
     // behind (its z all-reduce starts early: the attention phase is bound by the serial z all-reduces — all fronts
@@ -1992,7 +1960,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       for (int k = parts[q]; k < parts[q + 1]; k++) part_first[k] = parts[q];
     }
     std::vector<int> tg(NL, -1), tz(NL, -1), to(NL, -1), tf(NL, -1), tsh(NL, -1), tl(NL, -1), ts(NL, -1);
-    // P241 dsa_sel_ahead (P100 lanes, prefill, ≥ 2 lanes of ≤ cand_rows_ / 2 rows): a DSA layer's lane j + 1 runs its
+    // P4101 dsa_sel_ahead (P703 lanes, prefill, ≥ 2 lanes of ≤ cand_rows_ / 2 rows): a DSA layer's lane j + 1 runs its
     // projections and selection (and starts its records' exchange) before lane j's attention, the lanes' records in
     // alternating halves of dcand_ — the exchange under lane j's attention instead of under one W_UK group
     bool sel_ahead = a2a_on_ && step_prefill() && NL >= 2 && patch::on(patch::dsa_sel_ahead);
@@ -2009,9 +1977,9 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       Layer& l = *L_[L];
       g_layer = L;
       comm_->mark("L", L, s_);  // (E55_COMM_TRACE: the layer's start on s_)
-      // P100: the fronts (gathers) `ahead` lanes ahead of the attention halves (exchanges): all of them first by default —
+      // P703: the fronts (gathers) `ahead` lanes ahead of the attention halves (exchanges): all of them first by default —
       // the exchanges are not needed before the lanes' output sides below; interleaved, the gathers queued behind them
-      // (45 ms of joins a 4096-row chunk); P101 picks the lead
+      // (45 ms of joins a 4096-row chunk); P704 picks the lead
       const int A = a2a_on_ ? std::min(NL, ahead) : 1;
       for (int k = 0; k < NL + A; k++) {
         if (a2a_on_) {
@@ -2028,7 +1996,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
           }
           if (k >= A) {
             const int j = k - A;
-            if (l.dsa && sel_ahead) {  // P241: lane j + 1's selection, then lane j's attention
+            if (l.dsa && sel_ahead) {  // P4101: lane j + 1's selection, then lane j's attention
               for (int x = j == 0 ? 0 : j + 1; x <= j + 1 && x < NL; x++) {
                 comm_->join(tg[x], s_), tg[x] = -1;
                 attn_dsa_a(l, id, ln[x], async, 1, &ts[x], x & 1);
@@ -2060,9 +2028,9 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       }
       if (dsp_ && L > 0) dsp_after_layer(L - 1, M);  // (each rank's rows of R_; sp_rows at the end for the rest)
       comm_->mark("C", L, s_);  // (E55_COMM_TRACE: the attention cores done)
-      if (a2a_on_) {  // P100: lane by lane [o exchange in → the output side on this rank's rows → post + FFN pre → …]
+      if (a2a_on_) {  // P703: lane by lane [o exchange in → the output side on this rank's rows → post + FFN pre → …]
         std::vector<bf16*> gk(NL, nullptr);
-        if (sched) {  // P101: first, for every lane, what needs no exchange: the ring / state writes and the gates
+        if (sched) {  // P704: first, for every lane, what needs no exchange: the ring / state writes and the gates
           size_t c = 0;
           for (int k = 0; k < NL; k++) {
             if (!l.dsa)
@@ -2079,7 +2047,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
           post_pre(&l.hf, aout_, sp_own(ln[k]));
           chk(s_, "mhc_post_pre attn", __LINE__);
           tf[k] = ffn_front(l, ln[k], async);
-          if (shs_on_ && !l.f.dense && sps_at(k - part_first[k]) == 'f') ffn_shared(l, ln[k]);  // P136
+          if (shs_on_ && !l.f.dense && sps_at(k - part_first[k]) == 'f') ffn_shared(l, ln[k]);  // P706
         }
       } else {
         for (int k = 0; k < NL; k++) {
@@ -2091,7 +2059,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
           post_pre(&l.hf, aout_, sp_own(ln[k]));
           chk(s_, "mhc_post_pre attn", __LINE__);
           tf[k] = ffn_front(l, ln[k], async);
-          if (shs_on_ && !l.f.dense && sps_at(k - part_first[k]) == 'f') ffn_shared(l, ln[k]);  // P136
+          if (shs_on_ && !l.f.dense && sps_at(k - part_first[k]) == 'f') ffn_shared(l, ln[k]);  // P706
         }
       }
       if (l.dsa) id++;
@@ -2159,12 +2127,12 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   g_layer = kLayers;
   hc_head(head_, R_, d_rows_, R, hbuf_, s_);
   chk(s_, "hc_head", __LINE__);
-  if (sp) sp_rows(hbuf_, kHidden * 2, kHidden * 2, d_own_, R);  // P094: each logit row as its owner has it
+  if (sp) sp_rows(hbuf_, kHidden * 2, kHidden * 2, d_own_, R);  // P261: each logit row as its owner has it
   rmsnorm(hbuf_, kHidden, final_norm_, R, kHidden, t2_, kHidden, s_);
   lin_forward_f32(lm_, t2_, lg_half_, R, s_);
   chk(s_, "lm_head", __LINE__);
   multimax(lg_half_, R, kVocabHalf, kVocabHalf, mm_, s_);
-  if (gather) logits_gather(R);  // else (P063) the caller samples from the halves' records, or calls gather_logits()
+  if (gather) logits_gather(R);  // else (P800) the caller samples from the halves' records, or calls gather_logits()
   chk(s_, "logits", __LINE__);
   if (dsp_) dsp_step_end(M);  // DSpark: feature_projection → the draft's context rows
   sp_on_ = a2a_on_ = shs_on_ = zr_on_ = false;
@@ -2173,7 +2141,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   return gather ? lg_ : lg_half_;
 }
 
-const SparseCand* Engine::sparse_cands() {  // P063 sparse_wire
+const SparseCand* Engine::sparse_cands() {  // P800 sparse_wire
   const int R = last_rows_;
   sample_cands(lg_half_, R, kVocabHalf, c_.rank * kVocabHalf, cand_, s_);
   comm_->all_gather_f32(reinterpret_cast<const float*>(cand_), reinterpret_cast<float*>(cand2_),
@@ -2181,7 +2149,7 @@ const SparseCand* Engine::sparse_cands() {  // P063 sparse_wire
   return cand2_;
 }
 
-const float* Engine::gather_logits() {  // P063: the full rows after a step with gather = false
+const float* Engine::gather_logits() {  // P800: the full rows after a step with gather = false
   logits_gather(last_rows_);
   return lg_;
 }

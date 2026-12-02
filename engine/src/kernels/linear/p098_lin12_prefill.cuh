@@ -1,5 +1,5 @@
 // p098_lin12_prefill.cuh — P098 lin12_prefill: the large-M path of lin_forward (M > 64) over P013's 12-bit copy, so a
-// bf16 Lin needs no bf16 copy (P097 lm12_only: lm_head; P098: the router and the compressor, P062's copies).
+// bf16 Lin needs no bf16 copy (P771 lm12_only: lm_head; P098: the router and the compressor, P770's copies).
 // Included by linear.cu inside its anonymous namespace (mma, cp_commit / cp_wait, p013::, big::cpz).
 //
 // Bitwise contract (as linear_prefill.cuh / p004_gemm_tune.cuh): every MMA is the decode kernel's instruction with

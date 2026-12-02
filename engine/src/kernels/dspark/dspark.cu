@@ -195,16 +195,16 @@ __device__ __forceinline__ float mmax(float x, const float* rt) {  // misc.cu k_
 }
 
 // 256 threads; lane group j = lane / 8 (4 rows per warp pass), lane i = lane % 8 holds elements 32i … 32i+31 of the
-// row; items k ≡ i (mod 8) are finished (bias → logit → argmax) by lane i of each group. The launch is CTAs g0 … of
-// the sweep's nb (vocabulary block vb = g, or nb − 1 − g with back: P161 / P163); every value is per element, so
-// neither the order nor the split changes a bit (part is indexed by vb)
+// row; items k ≡ i (mod 8) are finished (bias → logit → argmax) by lane i of each group. CTA g of the sweep's nb takes
+// vocabulary block vb = g, or nb − 1 − g with back (P3105); every value is per element, so the order does not change a
+// bit (part is indexed by vb)
 template <bool F8>
 __global__ void __launch_bounds__(256) k_markov(const float* __restrict__ base, const int* __restrict__ brow,
                                                 const int* __restrict__ seq, const int* __restrict__ prev,
                                                 const bf16* __restrict__ w1t, const bf16* __restrict__ w2,
                                                 const uint8_t* __restrict__ w2q, const uint8_t* __restrict__ w2s,
                                                 int Vh, int off, const float* __restrict__ mm, int K, float* out,
-                                                const int* __restrict__ orow, float2* part, int g0, int nb, int back) {
+                                                const int* __restrict__ orow, float2* part, int nb, int back) {
   __shared__ float e[kDspMaxN][8 * 33];  // lane i's 32 values at 33·i: the 8 lanes of a row group on distinct banks
   __shared__ float2 red[8][kDspMaxN];
   __shared__ float rt[8];
@@ -217,7 +217,7 @@ __global__ void __launch_bounds__(256) k_markov(const float* __restrict__ base, 
   __syncthreads();
   float bv[2] = {-INFINITY, -INFINITY};
   int bi[2] = {INT_MAX, INT_MAX};
-  const int g = g0 + int(blockIdx.x), vb = back ? nb - 1 - g : g, v0 = vb * kMkRows;
+  const int g = int(blockIdx.x), vb = back ? nb - 1 - g : g, v0 = vb * kMkRows;
   for (int pass = 0; pass < kMkRows / 32; pass++) {
     const int v = v0 + pass * 32 + warp * 4 + gi;
     float w[32];
@@ -288,65 +288,6 @@ __global__ void __launch_bounds__(256) k_markov(const float* __restrict__ base, 
     }
     part[(size_t)tid * nb + vb] = make_float2(v, __int_as_float(i));
   }
-}
-
-// P083: one CTA (64 threads) per item, a thread per candidate
-__global__ void __launch_bounds__(64) k_markov_topk(const SparseCand* __restrict__ cands, const int* __restrict__ brow,
-                                                    const int* __restrict__ seq, const int* __restrict__ prev,
-                                                    const bf16* __restrict__ w1t, const bf16* __restrict__ w2, int off,
-                                                    const float* __restrict__ mm, int K, int rank, float* exch,
-                                                    SparseCand* oc) {
-  __shared__ float e[kDspRank];
-  __shared__ float sv[2];
-  __shared__ int si[2];
-  const int k = blockIdx.x, j = threadIdx.x;
-  const bf16* er = w1t + (size_t)prev[seq[k]] * kDspRank;
-  for (int c = j; c < kDspRank; c += 64) e[c] = __bfloat162float(er[c]);
-  __syncthreads();
-  const SparseCand cd = cands[(size_t)brow[k] * kSparseRec + j];
-  const uint4* w = reinterpret_cast<const uint4*>(w2 + (size_t)(cd.id - off) * kDspRank);
-  float acc = 0.f;
-#pragma unroll 4
-  for (int q = 0; q < kDspRank / 8; q++) {
-    const uint4 u = w[q];
-    const uint32_t x[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-      acc = fmaf(bf16_lo(x[i]), e[8 * q + 2 * i], acc);
-      acc = fmaf(bf16_hi(x[i]), e[8 * q + 2 * i + 1], acc);
-    }
-  }
-  float rt[8];
-#pragma unroll
-  for (int i = 0; i < 8; i++) rt[i] = mm[i];
-  float v = mmax(__fadd_rn(cd.x, acc), rt);
-  int id = cd.id;
-  if (oc) oc[(size_t)k * kSparseK + j] = SparseCand{id, v};
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) {
-    const float ov = __shfl_xor_sync(0xffffffffu, v, o);
-    const int oi = __shfl_xor_sync(0xffffffffu, id, o);
-    if (better(ov, oi, v, id)) v = ov, id = oi;
-  }
-  if ((j & 31) == 0) sv[j >> 5] = v, si[j >> 5] = id;
-  __syncthreads();
-  if (j == 0 && exch) {
-    if (better(sv[1], si[1], v, id)) v = sv[1], id = si[1];
-    float* me = exch + ((size_t)rank * K + k) * 2;
-    float* other = exch + ((size_t)(1 - rank) * K + k) * 2;
-    me[0] = v, me[1] = float(id);
-    other[0] = 0.f, other[1] = 0.f;
-  }
-}
-
-__global__ void k_cand_fill(float* q, size_t n) {
-  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) q[i] = -INFINITY;
-}
-__global__ void k_cand_put(const SparseCand* __restrict__ oc2, int K, float* q) {
-  const int k = blockIdx.x, r = threadIdx.x >> 6, j = threadIdx.x & 63;
-  const SparseCand c = oc2[((size_t)r * K + k) * kSparseK + j];
-  q[(size_t)k * kVocab + c.id] = c.x;
 }
 
 __global__ void k_argmax(const float2* __restrict__ part, int nb, int rank, float* exch, int K) {
@@ -507,34 +448,15 @@ void dsp_attn_fused(const bf16* q, const bf16* kv, int ldkv, const RowMeta* meta
 }
 
 int dsp_markov_blocks(int Vh) { return cdiv(Vh, kMkRows); }
-int dsp_markov_rows() { return kMkRows; }
 
 void dsp_markov(const float* base, const int* brow, const int* seq, const int* prev, const bf16* w1t, const bf16* w2,
                 const uint8_t* w2q, const uint8_t* w2s, int Vh, int off, const float* mm, int K, float* out,
-                const int* orow, float2* part, cudaStream_t s, int g0, int ng, bool back) {
+                const int* orow, float2* part, cudaStream_t s, bool back) {
   if (K <= 0) return;
   if (K > kDspMaxN) qlog::fail("dspark", "markov: %d items > %d", K, kDspMaxN);
   const int nb = dsp_markov_blocks(Vh);
-  if (ng < 0) ng = nb - g0;
-  if (g0 < 0 || ng <= 0 || g0 + ng > nb) qlog::fail("dspark", "markov: CTAs %d + %d of %d", g0, ng, nb);
-  (w2q ? k_markov<true> : k_markov<false>)<<<ng, 256, 0, s>>>(base, brow, seq, prev, w1t, w2, w2q, w2s, Vh, off, mm, K,
-                                                              out, orow, part, g0, nb, back ? 1 : 0);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void dsp_markov_topk(const SparseCand* cands, const int* brow, const int* seq, const int* prev, const bf16* w1t,
-                     const bf16* w2, int off, const float* mm, int K, int rank, float* exch, SparseCand* oc,
-                     cudaStream_t s) {
-  if (K <= 0) return;
-  k_markov_topk<<<K, 64, 0, s>>>(cands, brow, seq, prev, w1t, w2, off, mm, K, rank, exch, oc);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void dsp_cand_rows(const SparseCand* oc2, int K, float* q, cudaStream_t s) {
-  if (K <= 0) return;
-  const size_t n = size_t(K) * kVocab;
-  k_cand_fill<<<unsigned((n + 255) / 256), 256, 0, s>>>(q, n);
-  k_cand_put<<<K, 128, 0, s>>>(oc2, K, q);
+  (w2q ? k_markov<true> : k_markov<false>)<<<nb, 256, 0, s>>>(base, brow, seq, prev, w1t, w2, w2q, w2s, Vh, off, mm, K,
+                                                              out, orow, part, nb, back ? 1 : 0);
   CUDA_CHECK(cudaGetLastError());
 }
 

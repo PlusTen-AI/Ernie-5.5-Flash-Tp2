@@ -1,13 +1,13 @@
-// p070_hca_ws.cuh — P070 hca_attn_ws: HCA attention for M > 10 rows (prefill, chunked prefill, drafts) with the
+// p070_hca_ws.cuh — P2004 hca_attn_ws: HCA attention for M > 10 rows (prefill, chunked prefill, drafts) with the
 // score and P·V work on separate warps. Included by hca.cu after p041_hca_attn.cuh (uses its helpers).
 //
-// Bitwise contract — P041's (= the base's k_attn + k_merge): per row and 256-key chunk the same 32-key tiles, the same
-// scores (the m16n8k16 chain over the 32 k-steps in order, × 512^-0.5; here as Sᵀ = K·Qᵀ, the operand swap P045 checked
+// Bitwise contract — P2000's (= the base's k_attn + k_merge): per row and 256-key chunk the same 32-key tiles, the same
+// scores (the m16n8k16 chain over the 32 k-steps in order, × 512^-0.5; here as Sᵀ = K·Qᵀ, the operand swap P2002 checked
 // bit-identical), the same online softmax per tile (max, f = expf(m_old − mx), p = expf(s − mx), P = bf16(p), the tile
 // sum Σ p in key order from 0, l = l·f + sum, o = o·f then the two k16 P·V MMAs), the same chunk merge with the sink
-// (earlier chunks through a per-CTA workspace slot, in chunk order), q prep and VHA partial as P041 / P042. Schedule:
+// (earlier chunks through a per-CTA workspace slot, in chunk order), q prep and VHA partial as P2000 / P2201. Schedule:
 //   · persistent CTAs over rows; per row the K tiles are gathered and dequantized ONCE into shared memory (bf16) and
-//     serve both Q·Kᵀ (A operand) and P·V (B operand) — P041 converts every K fragment in registers and again V;
+//     serve both Q·Kᵀ (A operand) and P·V (B operand) — P2000 converts every K fragment in registers and again V;
 //   · two groups of 4 score warps (group b: tiles j ≡ b mod 2; warp: heads 8w … 8w+7 with q's fragments in registers ×
 //     the tile's 32 keys, two k-chains) handing the running max / sum to each other, so one group's softmax runs
 //     beside the other's Q·Kᵀ; 8 P·V warps (dims 64v …) run tile j's P·V beside tile j+1's scores and dequantize tile
@@ -123,9 +123,9 @@ __global__ void __launch_bounds__(kTh, 1)
 
     if (warp == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");  // the last row's o / zp sources
     __syncthreads();  // the previous row is done with shared memory
-    // ---- Q (32 heads × 512) → k[1], prepped like k_q_prep when PREP (P041's code); tile 0 → k[0] -----------------------
+    // ---- Q (32 heads × 512) → k[1], prepped like k_q_prep when PREP (P2000's code); tile 0 → k[0] -----------------------
     if (!sw) load(0);
-    {  // 64 threads per head (thread i: dims 8i …), kTh / 64 heads per pass; P041 / k_q_prep's arithmetic and order
+    {  // 64 threads per head (thread i: dims 8i …), kTh / 64 heads per pass; P2000 / k_q_prep's arithmetic and order
       constexpr int HP = kTh / 64, NP = (kLH + HP - 1) / HP;
       const bf16* qr = q + (size_t)r * kLH * kD;
       const int i = tid & 63, d = 8 * i;
@@ -252,7 +252,7 @@ __global__ void __launch_bounds__(kTh, 1)
         if (kGrp == 2 && more) bar_arrive(kBarL + b, 32 * kSW);
         bar_arrive(kBarP + b, 32 * (kVW + 4));
       }
-      // ---- merge with the sink, in chunk order (k_merge / P041): the coefficients
+      // ---- merge with the sink, in chunk order (k_merge / P2000): the coefficients
       bar_sync(kBarA, kTh);  // the last tile's m, l and every partial written; k[0] free
       if (tid < kLH) {
         const int h = tid;

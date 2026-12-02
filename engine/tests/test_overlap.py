@@ -4,10 +4,10 @@
 A = one HCA layer's attention for an 8192-row chunk as model.cc's lanes run it: 4 hca_attn_fused calls of 2048 rows ×
 32 heads (rows at --positions + 0 … 8191 of one sequence, the caches holding the history; default dispatch).
 B = one MoE layer's experts for the same 8192 rows: moe_experts_bf16 (default prefill path, rank 0's experts of
---moe-layer) on the reference's real routing (ref v3 dumps, as test_moe's P086 case) and a random MXFP8 latent.
+--moe-layer) on the reference's real routing (ref v3 dumps, as test_moe's P2704 case) and a random MXFP8 latent.
 Timed (CUDA events, median of --runs, interleaved): t(A) and t(B) alone, t(A ‖ B) with A on one stream and B on
 another, both released by one event after a spin (the host has queued everything); A's persistent attention CTAs fill
-whole SMs (512 threads × 128 registers), so B also runs against A capped to --caps CTAs (P172's test-only cap).
+whole SMs (512 threads × 128 registers), so B also runs against A capped to --caps CTAs (P2012's test-only cap).
 Saving = 1 − t(A ‖ B) / (t(A) + t(B)), ceiling min(tA, tB) / (tA + tB). The concurrent outputs (o, zp, the MoE
 partial) are compared bit for bit with the solo ones."""
 import argparse

@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""test_gemm_mid.py — P200 f8_mid (kernels/gemm/p200_f8_mid.cuh): the FP8 block GEMM at 33 … 128 rows (verify / draft
+"""test_gemm_mid.py — P1012 f8_mid (kernels/gemm/p200_f8_mid.cuh): the FP8 block GEMM at 33 … 128 rows (verify / draft
 steps of 4–16 sequences) on real checkpoint weights, both ranks' slices, against the decode path.
   python3 engine/tests/test_gemm_mid.py --model /models/ERNIE-5.5-Flash-Preview --table /work/cache/table.tsv [--quick]
   [--only hca.qkv,moe.fc1] [--no-time] [--sweep] [--runs 20]
 1. every ERNIE FP8 linear (test_gemm.py's cases), M = 33 / 48 / 64 / 96 / 128, bf16 and fp32 outputs, bitwise:
-   P200 at every token tile (MT 32 / 64 / 128, forced) and with its measured rule == the decode path in 32-row pieces (P030, or the base kernel where P030 cannot take the shape: every row's
-   decode chain) == today's path at M (P200 off: base
-   k_f8<64 / 128> + k_reduce, or P031) == the base (every patch off)
-2. the call sites with the GEMM's epilogue / several weights in one launch (P034 + P060 σ, + e, MXFP8 copy; the
-   q norm → q_up / q_b + iq sites through p060::prep): P200 off vs on, bitwise on every output
-3. µs per call, cold (weights rotated over copies ≫ L2): today → the rule (P200 where it is faster) at M = 33 / 64 / 128
+   P1012 at every token tile (MT 32 / 64 / 128, forced) and with its measured rule == the decode path in 32-row pieces (P1000, or the base kernel where P1000 cannot take the shape: every row's
+   decode chain) == today's path at M (P1012 off: base
+   k_f8<64 / 128> + k_reduce, or P1001) == the base (every patch off)
+2. the call sites with the GEMM's epilogue / several weights in one launch (P1004 + P1005 σ, + e, MXFP8 copy; the
+   q norm → q_up / q_b + iq sites through p060::prep): P1012 off vs on, bitwise on every output
+3. µs per call, cold (weights rotated over copies ≫ L2): today → the rule (P1012 where it is faster) at M = 33 / 64 / 128
    (the sites too), the byte floor (weights + activation + bf16 output once at 230 GB/s) and the best's share of it;
-   --sweep: today and P200 forced at MT 32 / 64 / 128 (the numbers the rule is read from)
---mid32: P220 f8_mid32 on with P200 (P200 from 17 rows where P030 cannot take the shape); with --ms 17,24,28,32
+   --sweep: today and P1012 forced at MT 32 / 64 / 128 (the numbers the rule is read from)
+--mid32: P1013 f8_mid32 on with P1012 (P1012 from 17 rows where P1000 cannot take the shape); with --ms 17,24,28,32
    --tm 24,32 the same checks and timings at the B = 3–4 verify / draft rows"""
 import argparse
 import os
@@ -31,15 +31,15 @@ ap.add_argument("--table", required=True)
 ap.add_argument("--quick", action="store_true", help="rank 0 only")
 ap.add_argument("--only", default="", help="comma list of case / site tags")
 ap.add_argument("--no-time", action="store_true")
-ap.add_argument("--sweep", action="store_true", help="time P200 at every token tile (forced)")
+ap.add_argument("--sweep", action="store_true", help="time P1012 at every token tile (forced)")
 ap.add_argument("--runs", type=int, default=20)
-ap.add_argument("--mid32", action="store_true", help="P220 f8_mid32 on wherever P200 is (rule / forced modes)")
+ap.add_argument("--mid32", action="store_true", help="P1013 f8_mid32 on wherever P1012 is (rule / forced modes)")
 ap.add_argument("--ms", default="", help="M values of the bit checks (default 33,48,64,96,128)")
 ap.add_argument("--tm", default="", help="M values timed (default 33,64,128)")
 a = ap.parse_args()
 m = ext.load("gemm", ["src/kernels/gemm/fp8.cu", "src/core/weights.cc", "src/model/patches.cc"])
 m.open(a.model, a.table)
-# the FP8 patches the engine runs by default (all on); P200 switched on its own
+# the FP8 patches the engine runs by default (all on); P1012 switched on its own
 PATCHES = ("f8_decode", "f8_prefill", "f8_fuse_act", "f8_pdl", "f8_multi", "f8_fuse_ops", "f8_pf_next", "f8_tile",
            "f8_tile_epi", "f8_tile_chain", "f8_tile_seq", "f8_situ_epi")
 BW = 230e3  # bytes per µs: GB10's measured streaming rate (~230 GB/s, limit ≈ 237)
@@ -51,8 +51,8 @@ MTS = (32, 64, 128)
 
 
 def mode(name):
-    """base: every patch off · today: the engine's defaults, P200 off · rule: defaults + P200 (its measured rule) ·
-    mt32 / mt64 / mt128: defaults + P200 forced at that token tile wherever it can run"""
+    """base: every patch off · today: the engine's defaults, P1012 off · rule: defaults + P1012 (its measured rule) ·
+    mt32 / mt64 / mt128: defaults + P1012 forced at that token tile wherever it can run"""
     for p in PATCHES:
         m.set_patch(p, name != "base")
     m.set_patch("f8_mid", name not in ("base", "today"))
@@ -116,7 +116,7 @@ for tag, names, groups in cases:
                 mode(md)
                 paths[(md, M)] = m.path(h, M, 0)
                 res[md] = [m.forward(h, q, s, M, f32, gx, gs) for f32 in (True, False)]
-            mode("today")  # the decode path: P030 on 32-row pieces
+            mode("today")  # the decode path: P1000 on 32-row pieces
             dec = [[], []]
             for i in range(0, M, 32):
                 mm = min(32, M - i)
@@ -130,14 +130,14 @@ for tag, names, groups in cases:
                     nd = int((res["decode"][1] != res[md][1]).sum())
                     print(f"    M={M}: {md} ≠ decode pieces ({nd} of {res[md][1].numel()} bf16 outputs differ)")
             for md in FORCED:
-                if paths[(md, M)] != "P200":
+                if paths[(md, M)] != "P1012":
                     good = False
-                    print(f"    M={M}: P200 forced ({md}) takes {paths[(md, M)]}")
+                    print(f"    M={M}: P1012 forced ({md}) takes {paths[(md, M)]}")
         mode("today")
         ok &= good
         today = "/".join(sorted({paths[("today", M)] for M in MS}))
         rule = "/".join(paths[("rule", M)] for M in MS)
-        print(f"[{tag} r{rank}] {n}×{k} split {sp} groups {gr} · today {today} · rule {rule} · P200 (MT 32/64/128, "
+        print(f"[{tag} r{rank}] {n}×{k} split {sp} groups {gr} · today {today} · rule {rule} · P1012 (MT 32/64/128, "
               f"rule) == decode pieces == today == base at M {'/'.join(map(str, MS))} (bf16 + fp32): "
               f"{'OK' if good else 'FAIL'}")
         if rank == 0 and not a.no_time:
@@ -161,7 +161,7 @@ for tag, names, groups in cases:
 
 # ---- 2 + 3: the call sites with epilogues in the store / several weights in one launch (tests/bind/gemm.cpp site())
 SITES = {  # tag: [(rank, names[, groups])], norm vectors
-    # the verify-step calls (model.cc at 33 … 128 rows, P078 halves off)
+    # the verify-step calls (model.cc at 33 … 128 rows, P700 halves off)
     "hca.qg": ([(0, [H + "linear_q_up_proj"]), (0, [H + "gate_proj"])], [H + "q_layernorm.weight", H + "kv_layernorm.weight"]),
     "dsa.qgi": ([(0, [D + "q_b_proj"]), (0, [D + "gate_proj"]), (0, [D + "core_attention.indexer.wq_b"])],
                 [D + "q_a_layernorm.weight", D + "kv_a_layernorm.weight"]),
@@ -173,9 +173,9 @@ SITES = {  # tag: [(rank, names[, groups])], norm vectors
     "hca.oproj.g": ([(0, [H + "o_proj"]), (1, [H + "o_proj"])], []),  # plain, then + partial (kEpiAdd)
     "moe.fc1": ([(0, [F + "fc1_latent_proj"])], []),  # + MXFP8 copy (kEpiQ32, cluster path)
     "moe.fc2.g": ([(0, [F + "fc2_latent_proj"])], []),  # + shared (kEpiAdd)
-    "hca.qup": ([(0, [H + "linear_q_up_proj"])], [H + "q_layernorm.weight", H + "kv_layernorm.weight"]),  # prep → P200
+    "hca.qup": ([(0, [H + "linear_q_up_proj"])], [H + "q_layernorm.weight", H + "kv_layernorm.weight"]),  # prep → P1012
     "dsa.qbi": ([(0, [D + "q_b_proj"]), (0, [D + "core_attention.indexer.wq_b"])],
-                [D + "q_a_layernorm.weight", D + "kv_a_layernorm.weight"]),  # prep → one P200 launch for both
+                [D + "q_a_layernorm.weight", D + "kv_a_layernorm.weight"]),  # prep → one P1012 launch for both
 }
 
 
@@ -240,7 +240,7 @@ for tag, (ws_, vecs) in SITES.items():
                     good = False
                     print(f"    M={M} {md} output {outs[j]}: {int((x != y).sum())} of {x.numel()} differ")
     ok &= good
-    print(f"[site {tag}] P200 off == rule == MT 32/64/128 at M {'/'.join(map(str, MS))}: {'OK' if good else 'FAIL'}")
+    print(f"[site {tag}] P1012 off == rule == MT 32/64/128 at M {'/'.join(map(str, MS))}: {'OK' if good else 'FAIL'}")
     if not a.no_time:
         info = [m.info(h) for h in hs]
         nbytes = sum(i[0] * i[1] for i in info)

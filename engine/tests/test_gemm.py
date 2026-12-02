@@ -2,14 +2,14 @@
 """test_gemm.py — the FP8 block GEMM (kernels/gemm/fp8.cu) on real checkpoint weights, both ranks' slices.
   python3 engine/tests/test_gemm.py --model /models/ERNIE-5.5-Flash-Preview --table /work/cache/table.tsv [--quick]
   … --sites all [--variants cur,patch,c3,c6s] [--sm 300,1000]: the prefill call sites of model.cc (8192-row chunk),
-  current (P133 / P134 off) → patch, bitwise and ms (P134 f8_situ_epi: site moe.gd)
+  current (P1010 / P1011 off) → patch, bitwise and ms (P1011 f8_situ_epi: site moe.gd)
 1. act_quant == the reference's activation quantization (tools/ref/ernie_ref.py act_q8), bit for bit
 2. base: y == fp32 matmul of the dequantized operands (the reference's math) to fp32 summation order; bf16 outputs
    equal but for rare last-place ties; a row's output is bitwise the same at every M (fixed K splits)
-3. patches P030 f8_decode / P031 f8_prefill / P032 f8_fuse_act (… P103–P105, P133 f8_tile_seq): bitwise equal to the
-   base at every M (bf16 and fp32 outputs; P032 from the bf16 activation)
+3. patches P1000 f8_decode / P1001 f8_prefill / P1002 f8_fuse_act (… P1007–P1009, P1010 f8_tile_seq): bitwise equal to the
+   base at every M (bf16 and fp32 outputs; P1002 from the bf16 activation)
 4. time per call (median of CUDA-event timed calls): decode M = 1 / 4 cold (weights rotated over copies ≫ L2) as
-   GB/s of weights, with and without the activation quantization, and 8 calls back to back (base → P030 → + P033
+   GB/s of weights, with and without the activation quantization, and 8 calls back to back (base → P1000 → + P1003
    PDL); prefill M = 4096 as TFLOPS — base → patch"""
 import argparse
 import json
@@ -36,8 +36,8 @@ ap.add_argument("--time", default="decode,prefill", help="which timings: decode,
 ap.add_argument("--sites", default="", help="comma list of prefill call sites (or 'all'): bitwise + ms current → "
                 "patch at the site's rows (or --sm), then exit")
 ap.add_argument("--sm", default="", help="rows for --sites (default: the site's rows in the 8192-row chunk)")
-ap.add_argument("--variants", default="", help="--sites: comma list of cur / patch / cN[s] (P133 config N forced, "
-                "'s': + P134); default cur,patch")
+ap.add_argument("--variants", default="", help="--sites: comma list of cur / patch / cN[s] (P1010 config N forced, "
+                "'s': + P1011); default cur,patch")
 ap.add_argument("--runs", type=int, default=20)
 a = ap.parse_args()
 m = ext.load("gemm", ["src/kernels/gemm/fp8.cu", "src/core/weights.cc", "src/model/patches.cc"])
@@ -81,12 +81,12 @@ def med(v):
 ok = True
 H, D, F = "model.layers.3.self_attn.", "model.layers.7.self_attn.", "model.layers.5.block_sparse_moe."
 
-# ---- the prefill FP8 call sites of model.cc as they run now (P060 on, every patch at its default; P100 a2a: the gates,
-# wo_a and o_proj on the row owner with the peer's halves = rank 1's slices here): `current` (P133 f8_tile_seq off) →
-# the variants (--variants dev: P133 with each tile config forced; default: P133 at its measured choice), each bitwise
+# ---- the prefill FP8 call sites of model.cc as they run now (P1005 on, every patch at its default; P703 a2a: the gates,
+# wo_a and o_proj on the row owner with the peer's halves = rank 1's slices here): `current` (P1010 f8_tile_seq off) →
+# the variants (--variants dev: P1010 with each tile config forced; default: P1010 at its measured choice), each bitwise
 # against current on every output, then ms per call (CUDA events, median of --runs, weights rotated over copies ≫ L2).
 # Rows and calls per 8192-row chunk from the step profile (results/runs/20261125-session5/step2/m2-prof.log, prefill
-# 8192 rows at 0: lanes of 2048 rows, the P094 halves 1024, the FFN part 8192; 37 HCA / 6 DSA / 42 MoE layers × 4 lanes).
+# 8192 rows at 0: lanes of 2048 rows, the P261 halves 1024, the FFN part 8192; 37 HCA / 6 DSA / 42 MoE layers × 4 lanes).
 SITES = {  # tag: (model.cc line, [(rank, names, groups, epilogue)], rows: lane / half / part, calls per 8192-row chunk)
     "hca.qkv": ("1173 attn_front q_down+kv", [(0, [H + "linear_q_down_proj", H + "linear_kv_proj"], 1, 0)], "half", 148),
     "dsa.qkv": ("1179 attn_front q_a+kv_a", [(0, [D + "q_a_proj", D + "kv_a_proj_with_mqa"], 1, 0)], "half", 24),
@@ -170,14 +170,14 @@ if a.sites:
     for p_ in ("f8_decode", "f8_prefill", "f8_fuse_act", "f8_pdl", "f8_multi", "f8_fuse_ops", "f8_tile", "f8_tile_epi",
                "f8_tile_chain"):
         m.set_patch(p_, True)
-    # variants: (label, P133 on, its forced config or −1, P134 on); --variants cur,patch,c3,c6s: current (P133 / P134
-    # off), patch (on, the measured configs), cN = P133 with config N forced (+ P134 with 's')
+    # variants: (label, P1010 on, its forced config or −1, P1011 on); --variants cur,patch,c3,c6s: current (P1010 / P1011
+    # off), patch (on, the measured configs), cN = P1010 with config N forced (+ P1011 with 's')
     def var(t):
         if t == "cur":
             return ("current", False, -1, False)
         if t == "patch":
             return ("patch", True, -1, True)
-        return (f"P133 c{t[1:].rstrip('s')}" + ("+P134" if t.endswith("s") else ""), True, int(t[1:].rstrip("s")),
+        return (f"P1010 c{t[1:].rstrip('s')}" + ("+P1011" if t.endswith("s") else ""), True, int(t[1:].rstrip("s")),
                 t.endswith("s"))
     VAR = [var(t) for t in (a.variants or "cur,patch").split(",")]
     tags = list(SITES) if a.sites == "all" else a.sites.split(",")
@@ -335,7 +335,7 @@ for tag, names, split, groups in cases:
                     y2 = m.forward(h, q[r0:r0 + MM].contiguous(), s[r0:r0 + MM].contiguous(), MM, True, 0, 0)
                 inv &= torch.equal(y2, y[r0:r0 + MM])
         good = rel < 2e-6 and neq < 1e-3 and inv
-        # patch vs base, bitwise, at every M (bf16 and fp32 out); P032 from the bf16 activation at M ≤ 8
+        # patch vs base, bitwise, at every M (bf16 and fp32 out); P1002 from the bf16 activation at M ≤ 8
         same, fused = True, True
         for MM in EXACT_M + ((4096,) if rank == 0 else ()):
             Xm, q, s, (gx, gs) = acts(X, MM, groups, k)
@@ -369,7 +369,7 @@ for tag, names, split, groups in cases:
                 line = (f"    decode M={MM} cold: {t[0] * 1e3:.1f} → {t[1] * 1e3:.1f} µs (×{t[0] / t[1]:.2f}) · "
                         f"{gb[0]:.0f} → {gb[1]:.0f} GB/s")
                 row += t
-                if groups == 1:  # with the activation quantization: act_quant + GEMM → fused (P032)
+                if groups == 1:  # with the activation quantization: act_quant + GEMM → fused (P1002)
                     tf = []
                     for on in (False, True):
                         patches(on)
@@ -377,7 +377,7 @@ for tag, names, split, groups in cases:
                         tf.append(med(m.bench(h, q, s, MM, 40, True, 0, 0, Xm, on)))
                     line += f" · +act: {tf[0] * 1e3:.1f} → {tf[1] * 1e3:.1f} µs (×{tf[0] / tf[1]:.2f})"
                     row += tf
-                # 8 calls back to back (no event between): P033 lets each call start under the previous one
+                # 8 calls back to back (no event between): P1003 lets each call start under the previous one
                 tc = []
                 for on, pdl in ((False, False), (True, False), (True, True)):
                     patches(on)
@@ -410,7 +410,7 @@ for tag, names, split, groups in cases:
             patches(False)
         m.release(h)
         torch.cuda.empty_cache()
-# P034: weights on one activation as one launch — bitwise vs separate base calls; time base → P030 separate → P034
+# P1004: weights on one activation as one launch — bitwise vs separate base calls; time base → P1000 separate → P1004
 multi = [("hca q_up+gate", [[H + "linear_q_up_proj"], [H + "gate_proj"]]),
          ("dsa q_b+gate+iq", [[D + "q_b_proj"], [D + "gate_proj"], [D + "core_attention.indexer.wq_b"]]),
          ("moe fc1+sh_gu", [[F + "fc1_latent_proj"], [F + "shared_experts.w1", F + "shared_experts.w3"]])]
@@ -448,7 +448,7 @@ for tag, parts in multi:
                     torch.cuda._sleep(20_000_000)
                     t.append(med(m.bench_multi(hs, q, s, MM, 40)))
                 tf = []
-                for on in (False, True):  # + activation quantization: act_quant + separate → fused (P032) one launch
+                for on in (False, True):  # + activation quantization: act_quant + separate → fused (P1002) one launch
                     patches(on)
                     torch.cuda._sleep(20_000_000)
                     tf.append(med(m.bench_multi(hs, q, s, MM, 40, Xm, quant_first=not on)))
@@ -462,8 +462,8 @@ for tag, parts in multi:
             m.release(h)
         torch.cuda.empty_cache()
 
-# P033 / P032 in a chain: x → [act_quant →] o_proj → [act_quant →] o_proj … 6 times, every launch queued back to back
-# behind a GPU sleep; with P032 each GEMM reads the previous GEMM's output directly (the previous one triggers its
+# P1003 / P1002 in a chain: x → [act_quant →] o_proj → [act_quant →] o_proj … 6 times, every launch queued back to back
+# behind a GPU sleep; with P1002 each GEMM reads the previous GEMM's output directly (the previous one triggers its
 # dependents early: a kernel that read its input before the previous one finished would change the result)
 if not a.only or "hca.o_proj" in a.only:
     patches(False)
@@ -486,7 +486,7 @@ if not a.only or "hca.o_proj" in a.only:
             outs.append(y)
         same = all(torch.equal(outs[0], o) for o in outs[1:]) and bool(outs[0].float().isfinite().all())
         ok &= same
-        print(f"[chain M={MM}] 6 × (act → o_proj) queued back to back: base == P030+P033 == +P032 {same} "
+        print(f"[chain M={MM}] 6 × (act → o_proj) queued back to back: base == P1000+P1003 == +P1002 {same} "
               f"(|y| max {outs[0].float().abs().max().item():.3g})")
     patches(False)
     m.release(h)

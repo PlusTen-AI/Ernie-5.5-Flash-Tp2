@@ -107,7 +107,7 @@ __global__ void k_halves(const float* src, int R, int Vh, float* dst) {
   dst[(size_t)r * 2 * Vh + (size_t)h * Vh + c] = src[i];
 }
 
-// P094: one block per row, 16-byte units
+// P261: one block per row, 16-byte units
 __global__ void k_pick(const uint8_t* __restrict__ src, long sld, int w, const int* __restrict__ own, uint8_t* dst,
                        long dld) {
   const int i = blockIdx.x;
@@ -116,7 +116,7 @@ __global__ void k_pick(const uint8_t* __restrict__ src, long sld, int w, const i
   for (int j = threadIdx.x; j < w / 16; j += blockDim.x) d[j] = s[j];
 }
 
-// P095: as k_embed4, from this rank's half
+// P702: as k_embed4, from this rank's half
 __global__ void k_embed_half(const bf16* __restrict__ tab, const int* __restrict__ ids, int v0, int vh, bf16* E, long ld) {
   const int row = blockIdx.x, id = ids[row] - v0;
   if (id < 0 || id >= vh) return;
@@ -137,7 +137,7 @@ __global__ void k_embed4_pick(const int* __restrict__ ids, int vh, bf16* R) {
   }
 }
 
-// P100: grid (M, D / 128), 128 threads; the chains as hca.cu k_vha_partial (32 heads, ranks outer, heads inner)
+// P703: grid (M, D / 128), 128 threads; the chains as hca.cu k_vha_partial (32 heads, ranks outer, heads inner)
 __global__ void k_vha_z(const bf16* __restrict__ o, const float* __restrict__ U, const bf16* __restrict__ o2,
                         const float* __restrict__ U2, const float* zo, int D, float* z, long ldo) {
   constexpr int kLH = kHeads / 2;

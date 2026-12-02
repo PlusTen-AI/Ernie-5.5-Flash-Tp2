@@ -134,7 +134,7 @@ if "bits" in PARTS:
                 m.set_patch(k, v)
             run(name)
         run("async", True)
-    # flat all-gather (logits rows: R × 100608 fp32 per rank; P063's 520-byte candidate rows: 8-byte aligned, LL)
+    # flat all-gather (logits rows: R × 100608 fp32 per rank; P800's 520-byte candidate rows: 8-byte aligned, LL)
     for R, w in ((1, 100608), (4, 100608), (33, 100608), (1, 130), (3, 130), (16, 130)):
         x = gen(R * w, a.rank, 9, torch.float32)
         outs = []
@@ -180,7 +180,7 @@ if "lat" in PARTS:
                 out.append(f"b2b {b2b:5.1f} · after GEMM +{ctx:5.1f}")
             say(f"[lat] AG {name:22s} M={M} {M * sum(ws) / 1024:5.1f} KiB/rank · PDL off: {out[0]} · on: {out[1]} µs")
     m.set_patch("ar_pdl", True)
-    for R, w in ((1, 130), (4, 130)):  # P063's candidate rows (520 B)
+    for R, w in ((1, 130), (4, 130)):  # P800's candidate rows (520 B)
         x = torch.zeros(R * w, device=dev)
         y = torch.zeros(2 * R * w, device=dev)
         res = []
@@ -219,8 +219,8 @@ if "lat" in PARTS:
         say(f"[lat] logits all-gather R={R} ({n * 4 / 1024:.0f} KiB/rank): NCCL {res[0]:.1f} µs → RDMA {res[1]:.1f} µs")
     m.set_patch("rdma_gather", True)
 
-# the decode / verify step's collectives (one lane, P078 halves): (name, kind, bf16/fp32 elements or piece bytes per row,
-# calls a step). HCA ×37, DSA ×6, MoE ×42, dense FFN ×1, embedding (P095) ×1.
+# the decode / verify step's collectives (one lane, P700 halves): (name, kind, bf16/fp32 elements or piece bytes per row,
+# calls a step). HCA ×37, DSA ×6, MoE ×42, dense FFN ×1, embedding (P702) ×1.
 DEC = [("HCA kv|ckv AG", "ag", (512, 1024, 1024), 37), ("HCA z f32 AR", "f32", 8192, 37),
        ("o_proj bf16 AR", "bf16", 4096, 44), ("DSA z f32 AR", "f32", 4096, 6),
        ("MoE router|fc1 AG", "ag", (1024, 1024, 1024, 32), 42), ("MoE lat|sh AR", "bf16", 6144, 42),

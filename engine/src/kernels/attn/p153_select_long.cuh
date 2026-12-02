@@ -1,11 +1,11 @@
-// p153_select_long.cuh — P153 dsa_select_long: prefill dsa_select at long context (M ≥ 32, a row with ≥ kMinCand
+// p153_select_long.cuh — P2105 dsa_select_long: prefill dsa_select at long context (M ≥ 32, a row with ≥ kMinCand
 // indexer candidates), selected by patch::on(dsa_select_long). Included by dsa.cu inside its anonymous namespace after
-// p091_select_pf.cuh (uses its and P046's helpers, and P091's count buffers).
+// p091_select_pf.cuh (uses its and P2100's helpers, and P2101's count buffers).
 //
-// Bitwise contract — P091's (= P046's = the base's): every logit is P091's float (its MMA loop, exactness guard, k32
+// Bitwise contract — P2101's (= P2100's = the base's): every logit is P2101's float (its MMA loop, exactness guard, k32
 // fallback, leaves, tree and tile sums, unchanged), and the selection is the same list (the 2048 largest by the
 // order-preserving key of the float bits, equal keys at the threshold from the lowest positions, in position order,
-// then the window). What differs is what is stored and read (P091 writes every logit as fp32 and reads them 2–3 times:
+// then the window). What differs is what is stored and read (P2101 writes every logit as fp32 and reads them 2–3 times:
 // at 1M 4.3 GB written + 8.5 GB read a 1024-row call, and each 8-row group read the 71 MB key cache from DRAM):
 //   · exact lower bound: the threshold's 11-bit bin b1 (level 1 of the selection) is ≥ any bin b with ≥ 2048 of the
 //     row's keys at or above it, counted over any subset of its keys. Each CTA reads its row's bound (the largest such
@@ -16,12 +16,12 @@
 //     does not;
 //   · storage: per (row, key split) the kept keys' order keys in position order, compactly (up to kC, their offsets in
 //     the split as uint16), and once a split has more than kC kept keys its remaining keys densely at their offsets
-//     (all of them — exact keys of the row): 24 / 7.4 / 4.5 % of P091's logit bytes at 131K / 524K / 1M;
-//   · grid: key splits major inside super-groups of ≤ 32 row groups (P091: one row group's splits at a time), so the
+//     (all of them — exact keys of the row): 24 / 7.4 / 4.5 % of P2101's logit bytes at 131K / 524K / 1M;
+//   · grid: key splits major inside super-groups of ≤ 32 row groups (P2101: one row group's splits at a time), so the
 //     CTAs in flight share key tiles in L2 and a row's bound tightens split by split;
-//   · selection (each group's last CTA, as P091): a row's kept keys as one stream through a per-row split table in
+//   · selection (each group's last CTA, as P2101): a row's kept keys as one stream through a per-row split table in
 //     shared memory (the ring's bytes); one pass collects the keys of bin ≥ b1 (2048 − need + count(b1) of them) in
-//     position order into the workspace's spare bytes, and P091's levels 2 / 3, kept-aside members, merge and tie rule
+//     position order into the workspace's spare bytes, and P2101's levels 2 / 3, kept-aside members, merge and tie rule
 //     run on that set — or, when it does not fit, on the stream itself.
 #pragma once
 
@@ -44,7 +44,7 @@ constexpr int KS = 80;    // shared bytes per key
 constexpr int kPCap = 256;
 constexpr int kC = 256;           // compact kept keys per (row, split); the rest of a split beyond them dense
 constexpr int kMaxSplits = 239;   // splits a row: the selection's split table (2 words a split + 2) in the ring's bytes
-constexpr int kMinCand = 131072;  // P153 takes calls with a row of at least this many candidates (P091 below: faster at
+constexpr int kMinCand = 131072;  // P2105 takes calls with a row of at least this many candidates (P2101 below: faster at
                                   // 16384 / 65536: 1.51 / 5.25 ms vs 1.81 / 5.75)
 
 struct Smem {
@@ -67,7 +67,7 @@ __device__ __forceinline__ uint32_t key_order16(uint32_t b) {
   };
   return c(b) | (c(b >> 1) << 8);
 }
-// ballot bits of lanes 4jk + t < 8 (key 2t + jk of an 8-key group, P091's k32 butterfly) → mask in key order
+// ballot bits of lanes 4jk + t < 8 (key 2t + jk of an 8-key group, P2101's k32 butterfly) → mask in key order
 __device__ __forceinline__ uint32_t key_order8(uint32_t b) {
   auto s = [](uint32_t x) {  // bit i → 2i, 4 bits
     x &= 0xFu;
@@ -200,10 +200,10 @@ __device__ __forceinline__ void vload(const Scratch S, int i0, int&, uint32_t (&
   }
 }
 
-// P091's select_rest over the stream: one warp selects its row after level 1 (b1, need); h: the row's 4 KB of shared
+// P2101's select_rest over the stream: one warp selects its row after level 1 (b1, need); h: the row's 4 KB of shared
 // counts; out: list row. The same counts, bins, kept-aside members, merge and tie rule — on the kept keys, which hold
 // every key of bin ≥ b1 (entries loading as 0 are below every key: never counted, listed or kept aside).
-// rec (P240 dsa_sel_rec; null: none): the listed keys' selection records too, as P091's select_rest
+// rec (P2107 dsa_sel_rec; null: none): the listed keys' selection records too, as P2101's select_rest
 template <int U, bool WIDE, class SRC>
 __device__ __forceinline__ void select_rest(const SRC S, int p, uint32_t b1, int need, uint32_t* h, int* out,
                                             DsaCand* rec, int rrank) {
@@ -267,7 +267,7 @@ __device__ __forceinline__ void select_rest(const SRC S, int p, uint32_t b1, int
     uint32_t* pk = h;
     int* pp = reinterpret_cast<int*>(h + kPCap);
     int* T = reinterpret_cast<int*>(h + 2 * kPCap);
-    uint32_t* TK = h + 3 * kPCap;  // (P240: the taken members' keys beside T)
+    uint32_t* TK = h + 3 * kPCap;  // (P2107: the taken members' keys beside T)
     __syncwarp();
     int nd = 0, npd = 0, jc = 0;
     for (int i0 = 0; i0 < S.vtot; i0 += step) {
@@ -592,7 +592,7 @@ __global__ void __launch_bounds__(256, 2)
   }
   const int kc0 = ks * kr, kc1 = min(kmax, kc0 + kr);
   for (int i = tid; i < RPC * kBins / 2; i += NT) (&S.hist[0][0])[i] = 0;
-  // ---- the row's query as B fragments (P091)
+  // ---- the row's query as B fragments (P2101)
   uint32_t QB[8][2][2], SB[8];
   float WA[8], WB[8];
   int rq = 0;
@@ -671,7 +671,7 @@ __global__ void __launch_bounds__(256, 2)
         rk = max(rk, exp_spread(SAv[blk]));
       }
       if (__any_sync(0xffffffffu, rq + rk > 9)) {
-        // ---- P091's k32 chain (a wide exponent spread somewhere in the stage), groups of 8 keys
+        // ---- P2101's k32 chain (a wide exponent spread somewhere in the stage), groups of 8 keys
 #pragma unroll 1
         for (int q = 0; q < 2 * SK / 16; q++) {
           const int n0 = kst + 8 * q;
@@ -743,7 +743,7 @@ __global__ void __launch_bounds__(256, 2)
         }
         continue;
       }
-      // ---- k64, keys × heads (P091's sequence)
+      // ---- k64, keys × heads (P2101's sequence)
       const bool full = kst + SK <= ncand;  // the whole stage is the row's (warp-uniform)
       float acc[2][2][4];
       uint32_t A[2][4];
@@ -844,7 +844,7 @@ __global__ void __launch_bounds__(256, 2)
   }
 }
 
-// false: not handled here (M < 32, no row of kMinCand candidates). rec (P240): the selecting rows' selection records
+// false: not handled here (M < 32, no row of kMinCand candidates). rec (P2107): the selecting rows' selection records
 // too (rows with ≤ kIdxTop own candidates get none here: dsa_cand's small-rows pass)
 inline bool run(const uint8_t* qf4, const uint8_t* qs, const float* wts, const RowMeta* meta, DsaCache c, int M,
                 int max_pos, int* list, int* cnt, float* ws, size_t ws_bytes, cudaStream_t s, DsaCand* rec = nullptr) {
@@ -854,13 +854,13 @@ inline bool run(const uint8_t* qf4, const uint8_t* qs, const float* wts, const R
   int pass = int(std::min<size_t>(M, ws_bytes / ((size_t)ldl * 4)));
   if (pass < 1) qlog::fail("dsa", "indexer workspace too small");
   const int npass = (M + pass - 1) / pass;
-  pass = (M + npass - 1) / npass;  // balanced passes (P091's row count a launch at most)
-  // key splits: ≈ 4096 keys (P091's), at most kMaxSplits, multiples of the 64-key stage
+  pass = (M + npass - 1) / npass;  // balanced passes (P2101's row count a launch at most)
+  // key splits: ≈ 4096 keys (P2101's), at most kMaxSplits, multiples of the 64-key stage
   const int ks0 = std::min((maxc + 4095) / 4096, kMaxSplits);
   const int kr = ((maxc + ks0 - 1) / ks0 + SK - 1) / SK * SK;
   const int ks_n = (maxc + kr - 1) / kr;
   int *hist, *ctr, *bnd;
-  p091::bufs(pass, hist, ctr, bnd, s);  // P091's per-row counts and per-group counters (zero, kept zero), and bounds
+  p091::bufs(pass, hist, ctr, bnd, s);  // P2101's per-row counts and per-group counters (zero, kept zero), and bounds
   static uint8_t* aux = nullptr;  // [pass][ks_n][kC] uint16 offsets, then [pass][ks_n] headers
   static size_t na = 0;
   if ((size_t)pass * ks_n > na) {

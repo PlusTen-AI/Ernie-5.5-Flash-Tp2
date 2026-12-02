@@ -658,7 +658,7 @@ void Program::exec(const Plan& P, int part) {
 void Program::run(const Plan& p, GraphCache* g, std::vector<long> k, size_t cap) {
   if (!g || p.lanes) return exec(p, -1);
   k.push_back(key(p));
-  g->run(k, parts(p), cap, main_, comm_ ? comm_->comm() : nullptr, [&] { exec(p, -1); }, [&](int q) { exec(p, q); });
+  g->run(k, parts(p), cap, main_, [&] { exec(p, -1); }, [&](int q) { exec(p, q); });
 }
 
 // ---- reading --------------------------------------------------------------------------------------------------------

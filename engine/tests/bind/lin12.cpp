@@ -1,4 +1,4 @@
-// Test binding for P097 lm12_only / P098 lin12_prefill (kernels/linear: p098_lin12_prefill.cuh): bf16 linears of the
+// Test binding for P771 lm12_only / P098 lin12_prefill (kernels/linear: p098_lin12_prefill.cuh): bf16 linears of the
 // checkpoint uploaded with both copies (base: the bf16 prefill GEMM at M > 64) or with P013's 12-bit copy only (every
 // M reads it), outputs returned for bitwise comparison, and CUDA-event timing of back-to-back calls (tests/test_lin12.py).
 #include <c10/cuda/CUDAStream.h>

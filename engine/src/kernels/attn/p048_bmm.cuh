@@ -1,4 +1,4 @@
-// p048_bmm.cuh — P048 dsa_bmm_dec: the per-head W_UK / W_UV GEMMs of dsa_bmm for few rows (M ≤ 16; base: dsa.cu
+// p048_bmm.cuh — P2003 dsa_bmm_dec: the per-head W_UK / W_UV GEMMs of dsa_bmm for few rows (M ≤ 16; base: dsa.cu
 // k_bmm<16>), selected by patch::on(dsa_bmm_dec). Included by dsa.cu inside its anonymous namespace.
 //
 // Bitwise contract — every output element is the base's: the same m16n8k16 bf16 MMA with the same operands (A = the

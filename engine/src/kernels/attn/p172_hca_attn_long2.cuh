@@ -1,25 +1,25 @@
-// p172_hca_attn_long2.cuh — P172 hca_attn_long2: P150's long-context hca_attn_fused with its tile loop's gather
-// rescheduled. Included by hca.cu after p150_hca_attn_long.cuh (uses P088's Row / MMA / ldmatrix / barrier wrappers and
-// P150's dq8 / cache-hint helpers).
+// p172_hca_attn_long2.cuh — P2012 hca_attn_long2: P2011's long-context hca_attn_fused with its tile loop's gather
+// rescheduled. Included by hca.cu after p150_hca_attn_long.cuh (uses P2007's Row / MMA / ldmatrix / barrier wrappers and
+// P2011's dq8 / cache-hint helpers).
 //
 // Why (measured, one GPU, 2048 rows × 32 heads at 524,288; clock64 traces of CTA 0 and timing-only knock-out variants):
 // a 32-key tile took ~5,400 cycles against ~2,100 of tensor work; without the K dequantization the score warps' chains
 // ran 4.6–6.6k cycles instead of 8.5–11.5k — the P·V warps dequantized the next tile in one burst between their MMA
-// phases, while the other score group's chain was running. At 5 chunks (131,072) P088's chunk slots go through DRAM
-// (4.5–5.5 ms run to run; the engine's step profile: 5.75 ms a call), P150 / P172 keep them in L2 (4.5–4.6 ms).
+// phases, while the other score group's chain was running. At 5 chunks (131,072) P2007's chunk slots go through DRAM
+// (4.5–5.5 ms run to run; the engine's step profile: 5.75 ms a call), P2011 / P2012 keep them in L2 (4.5–4.6 ms).
 // Result: 524,288 16.22 → 15.73 ms. Left: the time scales almost linearly with the CTAs (4 lanes at 524,288 on 16 / 24
 // / 32 / 48 SMs: 184.9 / 122.8 / 93.7 / 64.7 ms; ~10 GB of L2 traffic a call is ~0.64 TB/s against the 1.5–1.7 TB/s
 // an L2 gather test reaches) — a per-SM limit: the tile loop's pipeline under the 128-register cap of 512 threads.
 // Measured slower here (spills): both first tiles requested before the handshake (17.66 ms), the q prep staged
 // through S.e (17.16), slice-owned gathers without the P·V barrier (24.1).
 //
-// Bitwise contract — P150's (= P088's = the base): the same keys, tiles, chunks, score chains, online softmax, P·V MMAs,
+// Bitwise contract — P2011's (= P2007's = the base): the same keys, tiles, chunks, score chains, online softmax, P·V MMAs,
 // chunk partials, chunk merge, q prep and VHA chains. Changed (nothing that touches a value):
 //   · the P·V warps dequantize the next-but-one tile word by word between their k-step MMAs (one 8-code word after
 //     each ldmatrix of V, held in registers) and only store it after every P·V warp has read the buffer;
 //   · a gather piece reads 8-byte words vp + 8i of the key (the 8 pieces of a key: 64 contiguous bytes a load);
 //   · an item's RoPE angles computed before waiting for the P·V warps;
-//   · dispatch from 5 chunks (P150: 6), rows in equal passes (P150: full passes and a short last one);
+//   · dispatch from 5 chunks (P2011: 6), rows in equal passes (P2011: full passes and a short last one);
 //   · its own ticket / row counters.
 #pragma once
 
@@ -47,8 +47,8 @@ constexpr int kSW = 8, kVW = 8, kST = 32 * kSW, kVT = 32 * kVW, kTh = kST + kVT;
 enum { kBarP = 1, kBarK = 3, kBarV = 5, kBarM = 6, kBarL = 8, kBarA = 10, kBarS = 11 };
 constexpr int kBarPK = 32 * (kVW + 4);  // one score group + the P·V warps
 constexpr int kMaxRows = 16384;         // rows per pass (per-row counters)
-constexpr int kMinCh = 5;               // dispatch: max_keys of ≥ 5 chunks (fewer: P150 / P088)
-constexpr int kMaxCh = 48;              // … and ≤ 48 chunks (12,288 keys; more: P088)
+constexpr int kMinCh = 5;               // dispatch: max_keys of ≥ 5 chunks (fewer: P2011 / P2007)
+constexpr int kMaxCh = 48;              // … and ≤ 48 chunks (12,288 keys; more: P2007)
 
 __device__ int g_cnt[kMaxRows];  // per row of the pass: finished items (zero between launches)
 __device__ int g_next, g_done;   // ticket counter, CTAs done (zero between launches)
@@ -81,7 +81,7 @@ using p150::stu;
 
 // one K tile's gather by 256 threads: thread (key i / 8, piece vp = i % 8) moves nope words vp + 8i (i < 7: 8 codes of
 // scale group i) and rope words 56 + vp, 64 + vp of the 584-byte row (the key's 8 pieces read 64 contiguous bytes a
-// load), and the scale word; P150's tile: dequantized nope (dq8), rope as stored, zero rows past the row's last key.
+// load), and the scale word; P2011's tile: dequantized nope (dq8), rope as stored, zero rows past the row's last key.
 // conv(i) dequantizes word i into registers, put() stores the tile (P·V warps: words converted between their MMAs);
 // store() does both (an item's first two tiles).
 struct Gather {
@@ -158,7 +158,7 @@ __global__ void __launch_bounds__(kTh, 1)
       const int j0 = c0 * TPC, j1 = min(R.ntile, c1 * TPC), nt = j1 - j0;
       float* wsl = ws + (size_t)r * nchmax * CS;
       // ---- q (raw) and tile j0 requested before the handshake
-      uint4 qr[8];  // pass i: head 4i + warp / 2, dims 256·(warp % 2) + 8·lane … (P088's warp slices)
+      uint4 qr[8];  // pass i: head 4i + warp / 2, dims 256·(warp % 2) + 8·lane … (P2007's warp slices)
       const bf16* qrow = q + (size_t)r * kLH * kD;
       const int qd = 256 * (warp & 1) + 8 * lane;
 #pragma unroll
@@ -172,7 +172,7 @@ __global__ void __launch_bounds__(kTh, 1)
       }
       if (k) bar_sync(kBarA, kTh);  // the P·V warps are done with the previous item's buffers
       if (st == 0) S.ids[k & 1] = id;
-      // ---- q prep (k_q_prep / P070 / P088: Σ x² per thread over its 8 dims, warp sums, the head's two halves)
+      // ---- q prep (k_q_prep / P2004 / P2007: Σ x² per thread over its 8 dims, warp sums, the head's two halves)
 #pragma unroll
       for (int i = 0; i < 8; i++) {
         float v[8];
@@ -208,7 +208,7 @@ __global__ void __launch_bounds__(kTh, 1)
       bar_sync(kBarS, kST);  // k[1] free
       if (nt > 1) G.store(&S.k[1][gk][0], (j0 + 1) * kKT + gk < R.nk, gp);  // tile j0+1 → k[1]
       bar_sync(kBarS, kST);
-      // ---- the tiles (P071's score groups on P088's arithmetic)
+      // ---- the tiles (P2005's score groups on P2007's arithmetic)
       const int nk = R.nk, ntile = R.ntile;
       for (int jj = grp; jj < nt; jj += 2) {
         const int j = j0 + jj, b = jj & 1, k0 = j * kKT;
@@ -380,13 +380,13 @@ __global__ void __launch_bounds__(kTh, 1)
       bar_sync(kBarV, kVT);
       if (!S.lastf) continue;
       __threadfence();
-      // ---- the row's merge, every chunk from the workspace (k_merge / P088's order and expressions)
+      // ---- the row's merge, every chunk from the workspace (k_merge / P2007's order and expressions)
       for (int i = vt; i < nch * kLH; i += kVT) {  // every chunk's m / l of the 32 heads, loads in flight together
         const int cc = i / kLH, h = i % kLH;
         S.mf[cc][h] = __ldcg(wsl + cc * CS + h), S.lf[cc][h] = __ldcg(wsl + cc * CS + kLH + h);
       }
       bar_sync(kBarV, kVT);
-      if (vt < kLH) {  // P088's coefficients, the same chains (M by fmaxf in chunk order, den in chunk order + the sink)
+      if (vt < kLH) {  // P2007's coefficients, the same chains (M by fmaxf in chunk order, den in chunk order + the sink)
         const int h = vt;
         float Mx = sink[h];
         for (int cc = 0; cc < nch; cc++) Mx = fmaxf(Mx, S.mf[cc][h]);
@@ -394,10 +394,10 @@ __global__ void __launch_bounds__(kTh, 1)
         for (int cc = 0; cc < nch; cc++) den += expf(S.mf[cc][h] - Mx) * S.lf[cc][h];
         den += expf(sink[h] - Mx);
         S.den2[h] = den;
-        for (int cc = 0; cc < nch; cc++) S.mf[cc][h] = expf(S.mf[cc][h] - Mx);  // P088's per-chunk factor
+        for (int cc = 0; cc < nch; cc++) S.mf[cc][h] = expf(S.mf[cc][h] - Mx);  // P2007's per-chunk factor
       }
       bar_sync(kBarV, kVT);
-      // o of this lane's two dims d0, d0 + 1 for all 32 heads (the layout P088 reaches after its transpose): per head
+      // o of this lane's two dims d0, d0 + 1 for all 32 heads (the layout P2007 reaches after its transpose): per head
       // and dim the chunk chain x = Σ_c expf(m_c − M) · o_c from 0 in chunk order, then x / den — two passes of 16
       // heads, every warp load 256 contiguous bytes, two chunks' loads in flight. W[n][i] = bf16 pair of head n + 8i.
       uint32_t W[8][4];

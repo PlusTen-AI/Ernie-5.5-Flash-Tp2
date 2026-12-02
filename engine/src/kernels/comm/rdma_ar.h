@@ -36,7 +36,7 @@
 // P077 ar_pdl — the first kernel of a small call (LL / fused, the decode sizes) is launched as a programmatic
 // dependent of the preceding kernel: it is resident when that one ends and runs griddepcontrol.wait before touching
 // anything (counters included), so it only hides the launch gap; results unchanged.
-// P094 sp_resid — reduce-scatter of two equal halves: the all-reduce's path with a separate source — each rank sends
+// P261 sp_resid — reduce-scatter of two equal halves: the all-reduce's path with a separate source — each rank sends
 // the peer's half and adds the received half into its own (the same bf16(float(a) + float(b)) per element).
 // Small calls (decode / verify; per-call phases measured with probe(), test_comm.py dec — ~2 µs GPU start → doorbell,
 // 4–6 µs doorbell → the peer's data on the GPU, ~1 µs to the next kernel):
@@ -49,7 +49,7 @@
 // P120 ar_plan — the small-call plan: all-gathers LL only up to 8 KiB (fused above), LL calls with 4 KiB of data per
 // block, a gather's stream offsets by 32-bit division.
 // All three move the same bytes into the same places: results unchanged.
-// P176 zc_a2a — zero-copy puts: zc_alloc() gives NIC-registered memory (cuMemCreate on the host NUMA node, GPU + CPU
+// P707 zc_a2a — zero-copy puts: zc_alloc() gives NIC-registered memory (cuMemCreate on the host NUMA node, GPU + CPU
 // mapped at one address — streams at cudaMalloc speed, but its lines do not stay in L2 across kernels (8 MiB written
 // by one kernel, read by the next: 215 vs 835 GB/s), so only receive rows go there; registered on every rail, base +
 // rkeys exchanged with the peer over the bootstrap connection). put(): each rank RDMA-WRITEs byte ranges into the
@@ -86,18 +86,13 @@ class RdmaAR final : public Transport {  // "pair": world 2 (core/transport.h)
   int rank() const override;
   void all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s) override;  // in place, sum, stream-ordered
   void all_reduce_f32(float* buf, size_t n, cudaStream_t s) override;  // fp32 adds (max_elems counts bf16)
-  // P382 ar_graph_seq: graph_seq(true) right before the capture of a graph that is replayed as a whole (the engine's
-  // step graph), false after it: in that graph the small calls after the first one take seq = gbase + their place
-  // (gbase: ctl->seq before the first call, stored by it at its end) instead of the device count — no grid count at
-  // their end; the first call (and every large one) keeps the device count. The same bytes, places and order.
-  void graph_seq(bool on) override;
-  // P094: buf [2·n] bf16; rank r's half [r·n, (r+1)·n) ← its own + the peer's (the peer's half is sent, not changed)
+  // P261: buf [2·n] bf16; rank r's half [r·n, (r+1)·n) ← its own + the peer's (the peer's half is sent, not changed)
   void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) override;
   // P076: rows [M] of np ≤ kAgMaxPieces pieces (rows split in several calls when a call exceeds the staging).
-  // bg (P094: gathers under compute): the one-kernel fused path only up to 1 MiB, as the all-reduce — above it the
+  // bg (P261: gathers under compute): the one-kernel fused path only up to 1 MiB, as the all-reduce — above it the
   // large path, so no CTAs sit on SMs (spinning, at the comm stream's priority) while the NIC moves the data
   void all_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg = false) override;
-  // P176 (above). zc_alloc: both ranks, the same sizes in the same order (nullptr on both if either fails); freed and
+  // P707 (above). zc_alloc: both ranks, the same sizes in the same order (nullptr on both if either fails); freed and
   // deregistered by the destructor. put_ok: every range inside one region (src and dst) and the stream-memop path
   // usable (P131's: no stream ever captured). put: both ranks, the same piece sizes, in call order like the others.
   void* zc_alloc(size_t bytes) override;

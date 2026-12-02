@@ -1,6 +1,6 @@
-// Test binding for the prefill-rule HCA attention (P210 hca_attn_1p, engine/tests/test_hca_pf.py): the fused chain's
+// Test binding for the prefill-rule HCA attention (P2014 hca_attn_1p, engine/tests/test_hca_pf.py): the fused chain's
 // stages on caller-owned tensors (KV rows, hca_pre, hca_attn_fused, hca_post), patch switches, the step kind
-// (core/step_kind.h: P210 is taken only when a prefill step is running) and an L2 flush for timing.
+// (core/step_kind.h: P2014 is taken only when a prefill step is running) and an L2 flush for timing.
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 

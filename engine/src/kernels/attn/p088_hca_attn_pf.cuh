@@ -1,15 +1,15 @@
-// p088_hca_attn_pf.cuh — P088 hca_attn_pf: hca_attn_fused at prefill sizes (M ≥ 64). Included by hca.cu after
+// p088_hca_attn_pf.cuh — P2007 hca_attn_pf: hca_attn_fused at prefill sizes (M ≥ 64). Included by hca.cu after
 // p041_hca_attn.cuh (uses its key_row / rope / bf16 helpers).
 //
-// Bitwise contract — P070's (= P041's = the base k_q_prep + k_attn + k_merge + k_vha_partial): per row and 256-key
+// Bitwise contract — P2004's (= P2000's = the base k_q_prep + k_attn + k_merge + k_vha_partial): per row and 256-key
 // chunk the same 32-key tiles, the same scores (Sᵀ = K·Qᵀ, the m16n8k16 chain over the 32 k-steps in order, × 512^-0.5),
 // the same online softmax per tile, the same two k16 P·V MMAs after o·f, the same chunk merge with the sink (earlier
 // chunks through the per-CTA workspace slot, in chunk order), the same q prep (64 threads a head, Σ x² per thread, warp
 // sums, two halves) and the same VHA chain (per rank and dim Σ_h U[h][rank] · bf16 o[h][dim], h = 0 … 31 in order,
-// fused multiply-adds from 0). The tile loop is P070's (4 score warps, 8 P·V warps, named barriers). Changed:
+// fused multiply-adds from 0). The tile loop is P2004's (4 score warps, 8 P·V warps, named barriers). Changed:
 //   · row boundary: the score warps run ahead into the next row while the P·V warps finish the last one — after the
 //     last tile they only compute the merge coefficients, then load the next row's q (bulk-prefetched into L2 during
-//     the previous row), stage it raw in shared memory and prep it in place (P070 held it in registers and spilled),
+//     the previous row), stage it raw in shared memory and prep it in place (P2004 held it in registers and spilled),
 //     gather tiles 0 and 1 themselves and start scoring;
 //   · epilogue in the P·V warps' registers: merge, an 8 × 8 shuffle transpose (32 heads × 16 dims a lane → 32 heads ×
 //     2 dims), o stored straight from registers (128 B a warp store), the VHA chains in registers (U from shared
@@ -26,7 +26,7 @@ constexpr int kKS = kD + 8;  // K tile / q staging row, bf16 (1040 B: conflict-f
 constexpr int kSW = 4, kVW = 8, kST = 32 * kSW, kVT = 32 * kVW, kTh = kST + kVT;  // score / P·V warps, threads
 constexpr int kRB = kKvRowBytes;
 constexpr int CS = 2 * kLH + kLH * kD;  // floats per chunk partial in the workspace
-constexpr int kMinM = 64;                // smaller calls (drafts, verify, short chunks) stay on P070
+constexpr int kMinM = 64;                // smaller calls (drafts, verify, short chunks) stay on P2004
 enum { kBarP = 1, kBarK = 3, kBarV = 5, kBarA = 6, kBarB = 7, kBarS = 8 };
 
 struct Smem {
@@ -67,7 +67,7 @@ __device__ __forceinline__ void bar_arrive(int id, int n) {
   asm volatile("bar.arrive %0, %1;\n" ::"r"(id), "r"(n) : "memory");
 }
 
-// two e4m3 codes (low byte first) · s → bf16 pair: P041's e4m3x2_bf16x2 values (float(e4m3) · 2^e, exact, then bf16 RN of
+// two e4m3 codes (low byte first) · s → bf16 pair: P2000's e4m3x2_bf16x2 values (float(e4m3) · 2^e, exact, then bf16 RN of
 // an exact value) with one cvt for both codes (e4m3x2 → f16x2 is exact) instead of two
 __device__ __forceinline__ uint32_t dq2(uint32_t two, float s) {
   uint32_t h2;
@@ -79,7 +79,7 @@ __device__ __forceinline__ uint32_t dq2(uint32_t two, float s) {
 
 // one K tile's gather by NT threads: thread (key vk = i / NPC, piece vp = i % NPC) moves W = 72 / NPC words (8 B) of the
 // row — words 0–55 nope (8 e4m3 codes each, the scale of their 64-dim group), 56–71 rope (4 bf16) — and the 7 scales;
-// store: P070's dequantization (float(e4m3) · 2^e → bf16, exact; rope as stored), zero rows past the row's last key
+// store: P2004's dequantization (float(e4m3) · 2^e → bf16, exact; rope as stored), zero rows past the row's last key
 template <int NPC>
 struct Gather {
   static constexpr int W = 72 / NPC;
@@ -141,7 +141,7 @@ __global__ void __launch_bounds__(kTh, 1)
     const int gk = st >> 2, gp = st & 3;  // gather job: key gk of the tile, piece gp
     const float scale = rsqrtf(float(kD));
     int prev_nch = 0;
-    // the merge coefficients of the previous row (k_merge / P041 / P070): after every P·V warp is done with its tiles
+    // the merge coefficients of the previous row (k_merge / P2000 / P2004): after every P·V warp is done with its tiles
     auto coefs = [&](int nch) {
       bar_sync(kBarA, kTh);
       if (st < kLH) {
@@ -168,7 +168,7 @@ __global__ void __launch_bounds__(kTh, 1)
       Gather<4> G;
       G.load(R.key(gk, rows, c), gp);
       if (r != (int)blockIdx.x) coefs(prev_nch);
-      // ---- q prep (k_q_prep / P070: thread i of a head's 64 → dims 8i …; Σ x² per thread, warp sums, two halves)
+      // ---- q prep (k_q_prep / P2004: thread i of a head's 64 → dims 8i …; Σ x² per thread, warp sums, two halves)
       if (st < 32) {
         float sn, cs;
         sincosf(__fmul_rn(float(R.p), inv[st]), &sn, &cs);
@@ -218,7 +218,7 @@ __global__ void __launch_bounds__(kTh, 1)
         G.store(&S.k[1][gk][0], kKT + gk < R.nk, gp);
         bar_sync(kBarS, kST);
       }
-      // ---- the tiles (P070's score warps, one group)
+      // ---- the tiles (P2004's score warps, one group)
       const int nk = R.nk, nch = R.nch, ntile = R.ntile;
       for (int j = 0; j < ntile; j++) {
         const int b = j & 1, k0 = j * kKT;
@@ -371,7 +371,7 @@ __global__ void __launch_bounds__(kTh, 1)
       }
       bar_arrive(kBarA, kTh);  // done with the K / P buffers; partials written
       bar_sync(kBarB, kTh);    // M, den, flast ready
-      // ---- merge (P070's code): W[n][i] = bf16 pair of head g + 8i, dims 64·vw + 8n + 2t (+1)
+      // ---- merge (P2004's code): W[n][i] = bf16 pair of head g + 8i, dims 64·vw + 8n + 2t (+1)
 #pragma unroll
       for (int a = 0; a < 2; a++)
 #pragma unroll

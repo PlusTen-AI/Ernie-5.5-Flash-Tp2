@@ -1,6 +1,6 @@
-// p130_draft_chain.cuh — P130 draft_chain (patches.def; included by dspark.cu inside namespace e55): the greedy Markov
+// p130_draft_chain.cuh — P3103 draft_chain (patches.def; included by dspark.cu inside namespace e55): the greedy Markov
 // chain of the DSpark draft as one launch and one all-reduce a step, instead of k_markov + k_argmax + all-reduce + k_pick.
-//   - the vocabulary sweep is k_markov<true>'s (P082 markov8: w2 as e4m3 + UE8M0), element for element: the same
+//   - the vocabulary sweep is k_markov<true>'s (P3100 markov8: w2 as e4m3 + UE8M0), element for element: the same
 //     products, the same fma chain over a lane's 32 elements, the same xor-shuffle sum, multimax and first-maximum rule
 //   - the previous step's pick (k_pick's rule on its all-reduced candidates) is taken in the sweep's prologue — every
 //     CTA for its own items, CTA 0 also writes the drafts of that step — so no launch sits between the all-reduce and

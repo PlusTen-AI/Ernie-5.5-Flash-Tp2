@@ -1,26 +1,26 @@
-// p091_select_pf.cuh — P091 dsa_select_pf: prefill dsa_select (M ≥ 32, rows with < 65536 candidates — any number
-// with P142 dsa_select_wide; P046's row-group launch), selected by patch::on(dsa_select_pf). Included by dsa.cu
+// p091_select_pf.cuh — P2101 dsa_select_pf: prefill dsa_select (M ≥ 32, rows with < 65536 candidates — any number
+// with P2104 dsa_select_wide; P2100's row-group launch), selected by patch::on(dsa_select_pf). Included by dsa.cu
 // inside its anonymous namespace after p046_select.cuh (uses its helpers).
 //
-// Bitwise contract — P046's (= the base's): every logit is the base's float and the selection is the same list.
+// Bitwise contract — P2100's (= the base's): every logit is the base's float and the selection is the same list.
 //   · logits: per (row, key, 16-head tile m) the e2m1 × e2m1 products of the same operands and UE8M0 scales summed in
-//     fp32 from 0 — k64 MMA where P046's exponent-spread guard proves every partial sum exact (then the result is the
-//     exact sum, whichever operand holds the keys), else P046's k32 chain in the base orientation; per key the base's
+//     fp32 from 0 — k64 MMA where P2100's exponent-spread guard proves every partial sum exact (then the result is the
+//     exact sum, whichever operand holds the keys), else P2100's k32 chain in the base orientation; per key the base's
 //     leaves relu(acc_h)·w_h + relu(acc_h+8)·w_h+8 (same expression), the base's tree over the 8 head pairs
 //     ((a0+a1)+(a2+a3)) + ((a4+a5)+(a6+a7)), then ((t0 + t1) + t2) + t3 over the four tiles;
 //   · selection: the 2048 largest by the order-preserving key of the float bits, equal keys at the threshold from the
-//     lowest positions, listed in position order, then the window — as P046 / the base.
-// Only the schedule differs from P046:
+//     lowest positions, listed in position order, then the window — as P2100 / the base.
+// Only the schedule differs from P2100:
 //   · keys on the MMA's M side (ldmatrix from a padded ring), the row's 64 query heads on N in registers, columns
 //     ordered so a lane holds both leaves of the tree's first level (in-register), the other two levels a
-//     reduce-scatter over lanes xor 1, 2 (2 shuffles a tile instead of P046's 5); one 16-head tile at a time, tile i's
+//     reduce-scatter over lanes xor 1, 2 (2 shuffles a tile instead of P2100's 5); one 16-head tile at a time, tile i's
 //     leaves / tree beside tile i+1's MMAs, the 64 keys × 4 tiles of a ring stage one straight sequence; the exactness
-//     guard once per stage (a stage with a wide spread takes P046's k32 path);
+//     guard once per stage (a stage with a wide spread takes P2100's k32 path);
 //   · 128 registers, 48 KB of shared memory: two CTAs (16 rows) per SM, so one CTA's selection runs beside the other's
-//     MMAs (P046: one CTA per SM, its MMAs, butterflies, key stream and selection one after another); per-CTA prefix
+//     MMAs (P2100: one CTA per SM, its MMAs, butterflies, key stream and selection one after another); per-CTA prefix
 //     counts in 16-bit halves of shared words, level 1 of the selection straight from the row's global counts;
 //   · selection in two passes over the logits instead of three: after level 2 (the 22-bit prefix of the threshold),
-//     one output pass lists the keys above that prefix and keeps the prefix's members aside (≤ 256, else P046's third
+//     one output pass lists the keys above that prefix and keeps the prefix's members aside (≤ 256, else P2100's third
 //     pass); the `need` largest of them (equal keys: lowest positions) are then merged into the list.
 #pragma once
 
@@ -43,7 +43,7 @@ struct Smem {
   int misc[4];
 };
 
-// k64 e2m1 × e2m1 (P046's instruction) with the scale halves chosen by byte selectors: sa / sb hold the four UE8M0
+// k64 e2m1 × e2m1 (P2100's instruction) with the scale halves chosen by byte selectors: sa / sb hold the four UE8M0
 // bytes of a 128-vector, SEL 0 = bytes 0, 1 (k 0–63), SEL 2 = bytes 2, 3 (k 64–127). Not volatile (independent chains
 // may be interleaved by the compiler; each chain keeps its order).
 template <int SEL>
@@ -121,11 +121,11 @@ __device__ __forceinline__ int warp_find(int n, int& need, F c) {
 
 // one warp selects its row after level 1 (b1: the threshold's 11-bit prefix, need: how many of its members are
 // taken): lg[0 … ncand) logits, h the row's 4 KB of shared memory (level-2 / -3 counts); out: list row.
-// WIDE (P142 dsa_select_wide: bin b1 has ≥ 65536 members, so 16-bit counts could wrap): the level-2 counts 32-bit,
+// WIDE (P2104 dsa_select_wide: bin b1 has ≥ 65536 members, so 16-bit counts could wrap): the level-2 counts 32-bit,
 // 1024 bins at a time (the upper half of bits 20 … 10 first, then — if the need is not reached there — the lower
 // half: one more pass over the logits), level 3's 1024 counts 32-bit; the same exact counts, the same bins → the same
-// list. Not WIDE: P091's code as it was.
-// rec (P240 dsa_sel_rec; null: none): the listed keys' selection records too — rec[i] = {key, its position} for list
+// list. Not WIDE: P2101's code as it was.
+// rec (P2107 dsa_sel_rec; null: none): the listed keys' selection records too — rec[i] = {key, its position} for list
 // entry i < kIdxTop (the order key of the logit, as dsa_cand's; position = dsa_pos(local row, rank))
 template <int U, bool WIDE>  // float4 loads in flight per lane
 __device__ __forceinline__ void select_rest(const float* lg, int ncand, int p, uint32_t b1, int need, uint32_t* h,
@@ -189,7 +189,7 @@ __device__ __forceinline__ void select_rest(const float* lg, int ncand, int p, u
     uint32_t* pk = h;
     int* pp = reinterpret_cast<int*>(h + kPCap);
     int* T = reinterpret_cast<int*>(h + 2 * kPCap);
-    uint32_t* TK = h + 3 * kPCap;  // (P240: the taken members' keys beside T)
+    uint32_t* TK = h + 3 * kPCap;  // (P2107: the taken members' keys beside T)
     __syncwarp();  // h's counts read by every lane
     int nd = 0, npd = 0;
     for (int i0 = 0; i0 < ncand; i0 += step) {
@@ -316,7 +316,7 @@ __device__ __forceinline__ void select_rest(const float* lg, int ncand, int p, u
   const uint32_t b3 = warp_find(1024, need, [&](int b) { return WIDE ? int(h[b]) : cnt16(h, b); });
   const uint32_t thr = (pre22 << 10) | b3;
   const int need_eq = need;
-  // output in position order (P046's pass)
+  // output in position order (P2100's pass)
   int base = 0, eqbase = 0;
   for (int i0 = 0; i0 < ncand; i0 += step) {
     uint32_t u[U][4];
@@ -385,7 +385,7 @@ __device__ __noinline__ void select_row(const float* lg, int ncand, int p, const
 
 // grid: ⌈n / 8⌉ row groups × ks_n key splits of kr keys (split fastest). Warp w: row r0 + 8·grp + w over the CTA's
 // keys. lg [n][ldl] fp32; hist [n][2048] (zero on entry, zeroed again by the selecting CTA); ctr per group (zero, reset).
-// P240 dsa_sel_rec (rec non-null; the position split, meta = the select's view, gmeta = the rows' own): the rows'
+// P2107 dsa_sel_rec (rec non-null; the position split, meta = the select's view, gmeta = the rows' own): the rows'
 // selection records too, rec [call rows][2][kIdxTop] at [row][c.rank] — dsa_cand's records bit for bit: a selecting
 // row's 2048 listed keys (select_rest), and a row with ≤ kIdxTop own candidates but more than kIdxTop in all (its
 // records: every own candidate, whose logits it then computes as a selecting row's — counts discarded)
@@ -403,7 +403,7 @@ __global__ void __launch_bounds__(256, 2)
   const bool rowok = ri < n;
   const RowMeta mt = meta[rowok ? r : row0];
   const int ncand = rowok ? mt.pos - kWindow + 1 : 0;
-  // a row with logits to compute: it selects, or (P240) its own candidates are its records
+  // a row with logits to compute: it selects, or (P2107) its own candidates are its records
   auto busy = [&](int rr) {
     const int nc = meta[row0 + rr].pos - kWindow + 1;
     return nc > kIdxTop || (rec && nc > 0 && gmeta[row0 + rr].pos - kWindow + 1 > kIdxTop);
@@ -496,7 +496,7 @@ __global__ void __launch_bounds__(256, 2)
         rk = max(rk, exp_spread(SAv[blk]));
       }
       if (__any_sync(0xffffffffu, rq + rk > 9)) {
-        // ---- a wide exponent spread somewhere in the stage: P046's k32 chain in the base orientation (heads on M,
+        // ---- a wide exponent spread somewhere in the stage: P2100's k32 chain in the base orientation (heads on M,
         // keys on N) and its butterfly, groups of 8 keys
 #pragma unroll 1
         for (int q = 0; q < 2 * SK / 16; q++) {
@@ -634,7 +634,7 @@ __global__ void __launch_bounds__(256, 2)
   if (ncand <= kIdxTop) {
     for (int i = lane; i <= mt.pos; i += 32) out[i] = i;
     if (lane == 0) cnt[r] = mt.pos + 1;
-    if (work) {  // (P240) every own candidate, in order; its counts unused
+    if (work) {  // (P2107) every own candidate, in order; its counts unused
       for (int i = lane; i < ncand; i += 32) rc[i] = DsaCand{okey(__ldcg(lrow + i)), dsa_pos(i, c.rank)};
       const char* lb = reinterpret_cast<const char*>(lrow);
       for (int i = lane; i < (ncand * 4 + 127) / 128; i += 32) discard_l2(lb + (size_t)i * 128);
@@ -649,8 +649,8 @@ __global__ void __launch_bounds__(256, 2)
   }
 }
 
-// per-row 11-bit counts [nh][2048], per-group counters [nh] and (P153) per-row bounds [nh] for ≥ `rows` rows: zero
-// when allocated, left zero by their users (P091's and P153's selecting CTAs) — one set for both patches. Zeroed on the
+// per-row 11-bit counts [nh][2048], per-group counters [nh] and (P2105) per-row bounds [nh] for ≥ `rows` rows: zero
+// when allocated, left zero by their users (P2101's and P2105's selecting CTAs) — one set for both patches. Zeroed on the
 // caller's stream s (a cudaMemset on the legacy stream would race the engine's non-blocking stream's next kernel)
 inline void bufs(size_t rows, int*& hist, int*& ctr, int*& bnd, cudaStream_t s) {
   static int* h = nullptr;
@@ -670,8 +670,8 @@ inline void bufs(size_t rows, int*& hist, int*& ctr, int*& bnd, cudaStream_t s) 
   hist = h, ctr = c, bnd = c + nh;
 }
 
-// false: not handled here (decode-size M, or — P142 dsa_select_wide off — rows with ≥ 65536 candidates). rec / gmeta
-// (P240): the selection records too (k_select)
+// false: not handled here (decode-size M, or — P2104 dsa_select_wide off — rows with ≥ 65536 candidates). rec / gmeta
+// (P2107): the selection records too (k_select)
 inline bool run(const uint8_t* qf4, const uint8_t* qs, const float* wts, const RowMeta* meta, DsaCache c, int M,
                 int max_pos, int* list, int* cnt, float* ws, size_t ws_bytes, cudaStream_t s,
                 const RowMeta* gmeta = nullptr, DsaCand* rec = nullptr) {

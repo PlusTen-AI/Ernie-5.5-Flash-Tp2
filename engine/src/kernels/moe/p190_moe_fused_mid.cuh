@@ -1,15 +1,15 @@
-// p190_moe_fused_mid.cuh — P190 moe_fused64: P066 moe_fused's one persistent launch for 33 ≤ M ≤ 64 rows (DSpark
+// p190_moe_fused_mid.cuh — P2705 moe_fused64: P2703 moe_fused's one persistent launch for 33 ≤ M ≤ 64 rows (DSpark
 // verify / draft steps of 5–8 sequences: 40–64 rows) instead of the base's seven launches (moe_route, act_quant,
 // k_plan ×2, k_scan, run_experts<16>, k_combine). Included by moe.cu after p066_moe_fused.cuh (its route_row, loads,
-// gbar; P035's Sel, sel_slot, ld_na64, PDL helpers).
+// gbar; P2700's Sel, sel_slot, ld_na64, PDL helpers).
 //
-// P066's M > 8 path with room for 64 rows: the ring stages hold 64 pairs' B rows (2 × 18 KB a warp group, 2 groups:
+// P2703's M > 8 path with room for 64 rows: the ring stages hold 64 pairs' B rows (2 × 18 KB a warp group, 2 groups:
 // 72 KB dynamic + ~19 KB static, 1 CTA an SM), the up / down items take ≤ 8 n8 tiles of pairs, an expert's rows are a
-// 64-bit mask (two words), each thread builds the union from ⌈640 / 256⌉ = 3 pair indices (P035's sel_build takes 2),
-// and the union slots are bounded by the 512 experts. Everything else is P066's code: the same items in the same
+// 64-bit mask (two words), each thread builds the union from ⌈640 / 256⌉ = 3 pair indices (P2700's sel_build takes 2),
+// and the union slots are bounded by the 512 experts. Everything else is P2703's code: the same items in the same
 // ticket order, the same quantization of the latent rows, the same MMA chains per pair (an MMA column is one pair's
 // chain whatever the other columns hold), the same SiTU / MXFP8 of h and the same combine (Σ_slot w·y, slot order).
-// Bitwise P066 / the base at every M it takes (test_moe.py --fused64 compares them over 33 … 64 rows).
+// Bitwise P2703 / the base at every M it takes (test_moe.py --fused64 compares them over 33 … 64 rows).
 #pragma once
 
 namespace p190 {
@@ -34,7 +34,7 @@ struct Cnt {           // scratch counters (zero between calls; dcnt holds 4 KB)
 };
 static_assert(sizeof(Cnt) <= 4096, "dcnt holds 4 KB");
 
-// P035's sel_build for P ≤ kNJ · blockDim pairs: ids of pairs tid + j · blockDim in id[j] (−1 past P)
+// P2700's sel_build for P ≤ kNJ · blockDim pairs: ids of pairs tid + j · blockDim in id[j] (−1 past P)
 __device__ __forceinline__ void sel_build(p035::Sel& S, const int* __restrict__ ids, int P, int (&id)[kNJ]) {
   const int tid = threadIdx.x;
   if (tid < 16) S.mask[tid] = 0;
@@ -138,7 +138,7 @@ __global__ void __launch_bounds__(kNT, 1) k_fused190(
       s_plist[s_poff[u] + below] = i;
     }
   __syncthreads();
-  p035::pdl_launch();
+  p035::pdl_trigger();
   const int q_end = lq ? 0 : M, n_up = ne * 32, u_end = q_end + n_up, n_all = q_end + 2 * n_up;
   const uint8_t* xqr = lq ? lq : xq;  // where the up items read the quantized latent
   const uint8_t* xsr_ = lq ? ls : xs;
@@ -157,7 +157,7 @@ __global__ void __launch_bounds__(kNT, 1) k_fused190(
     }
   };
   uint2 wf[2][kS];
-  // weight scales (P066): a stage's 8 k32 steps × 16 rows = 128 contiguous bytes, one 32-bit load a lane
+  // weight scales (P2703): a stage's 8 k32 steps × 16 rows = 128 contiguous bytes, one 32-bit load a lane
   static_assert(kS == 8, "one 128-byte scale load a stage");
   uint32_t sf[2];
   const int s_src = 2 * (lane & 1) + (lane >> 4), s_sh = 8 * (g & 3);
@@ -200,7 +200,7 @@ __global__ void __launch_bounds__(kNT, 1) k_fused190(
   };
   auto lead_wait = [&](const int* c, uint32_t target) {
     if (w4 == 0 && lane == 0)
-      while (p066::ld_acq(c) < target) __nanosleep(32);
+      while (p066::ld_acquire(c) < target) __nanosleep(32);
     p066::gbar(wg);
   };
 

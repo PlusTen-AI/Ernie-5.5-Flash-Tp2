@@ -25,16 +25,16 @@ void add_bf16(const bf16* a, const bf16* b, int ldb, int M, int n, bf16* y, cuda
 void gather_rows(const void* src, int row_bytes, const int* rows, int n, int M, void* dst, cudaStream_t s);
 // src [2][R][Vh] (the all-gathered vocabulary halves) → dst [R][2·Vh]
 void halves_to_rows(const float* src, int R, int Vh, float* dst, cudaStream_t s);
-// P094 sp_resid: rows of both ranks side by side (src row i = [rank 0's w bytes | rank 1's w bytes], stride sld) → dst
+// P261 sp_resid: rows of both ranks side by side (src row i = [rank 0's w bytes | rank 1's w bytes], stride sld) → dst
 // row i (stride dld) = rank own[i]'s bytes (w, strides, addresses multiples of 16)
 void pick_rows(const void* src, long sld, int w, const int* own, int n, void* dst, long dld, cudaStream_t s);
-// P095 embed_split: half = rows [v0, v0 + vh) of the table; E row i (stride ld elements) = the row of ids[i] if it is in
+// P702 embed_split: half = rows [v0, v0 + vh) of the table; E row i (stride ld elements) = the row of ids[i] if it is in
 // the half (else untouched)
 void embed_half(const bf16* half, const int* ids, int M, int v0, int vh, bf16* E, long ld, cudaStream_t s);
-// P095: R [M, 4, 4096] in place — streams 2 / 3 of row i hold the row as embedded by rank 0 / 1; all four streams ←
+// P702: R [M, 4, 4096] in place — streams 2 / 3 of row i hold the row as embedded by rank 0 / 1; all four streams ←
 // the one from the rank whose half holds ids[i] (ids[i] / vh) — embed4's bytes
 void embed4_pick(const int* ids, int M, int vh, bf16* R, cudaStream_t s);
-// P100 a2a_attn: the VHA z of rows whose 64 heads' o are here: z [M, 16, D] = fl(b + a), a = Σ_h U[h][r]·o[m][h][d]
+// P703 a2a_attn: the VHA z of rows whose 64 heads' o are here: z [M, 16, D] = fl(b + a), a = Σ_h U[h][r]·o[m][h][d]
 // over o's 32 heads (hca.cu k_vha_partial's fma chain from 0), b = zo (the other heads' partial; may be z itself) or,
 // zo null, the same chain over (o2, U2) — the two ranks' partials added as the VHA all-reduce adds them (one fp32 add,
 // commutative). D % 128 == 0.

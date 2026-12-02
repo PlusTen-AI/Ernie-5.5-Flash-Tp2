@@ -1,6 +1,6 @@
-// p066_moe_fused.cuh — P066 moe_fused: a decode / verify MoE call (M ≤ 32 rows) as ONE persistent launch — the
-// routing (P036's k_route36 per row), the latent's MXFP8 quantization (act_quant's group-32 arithmetic) and the
-// experts with their combine — instead of moe_route + act_quant + the expert launches. Included by moe.cu after P035
+// p066_moe_fused.cuh — P2703 moe_fused: a decode / verify MoE call (M ≤ 32 rows) as ONE persistent launch — the
+// routing (P2600's k_route36 per row), the latent's MXFP8 quantization (act_quant's group-32 arithmetic) and the
+// experts with their combine — instead of moe_route + act_quant + the expert launches. Included by moe.cu after P2700
 // (its Sel, loads and PDL helpers).
 //   prologue (every CTA, after griddepcontrol.wait): route the M rows (a warp per row; CTA 0 writes ids / w out), the
 //            union of the selected experts (ascending id) and each expert's pairs (row order); M ≤ 8: the latent as
@@ -11,7 +11,7 @@
 //            counter); every (expert, 64 latent rows) down item (k_dn35's tile per warp; y → global, L2-resident), whose last finisher
 //            per latent block combines it: part = Σ_slot w·y in slot order (k_combine's FFMA chain). An item waits
 //            only for items taken before it (quantization, its expert's up items), so it always progresses.
-//   weights : each warp streams its 16-row tile with the next stage's words and scales in flight (P035's loads) and
+//   weights : each warp streams its 16-row tile with the next stage's words and scales in flight (P2700's loads) and
 //            the next item's first stage loaded during the current item's last; a stage's weight scales (128 B) as one
 //            32-bit load a lane, spread by shuffles. B operand: M ≤ 8 from shared memory (up) / global into registers a
 //            stage ahead (down), one n8 tile; M > 8 the expert's latent or h rows (≤ 32 pairs = 4 n8 tiles) through a
@@ -35,11 +35,7 @@ struct Cnt {           // scratch counters (zero between calls; dcnt holds 4 KB)
   int blk[kBlk];       // per latent block: finished down items
 };
 
-__device__ __forceinline__ uint32_t ld_acq(const int* p) {
-  uint32_t v;
-  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-  return v;
-}
+using moe_common::ld_acquire;
 __device__ __forceinline__ uint32_t ld_na32(const void* p) {
   uint32_t r;
   asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(r) : "l"(p));
@@ -64,7 +60,7 @@ __device__ __forceinline__ void gbar(int wg) {  // the 128 threads of warp group
   asm volatile("bar.sync %0, 128;" ::"r"(1 + wg) : "memory");
 }
 
-// P036's k_route36 for one row (one warp): the same expressions, outputs to oid / ow (slot order)
+// P2600's k_route36 for one row (one warp): the same expressions, outputs to oid / ow (slot order)
 __device__ __forceinline__ void route_row(const float* __restrict__ lg, const float* __restrict__ bias,
                                           const float* __restrict__ scale, int row, int lane, float* sa, int* oid,
                                           float* ow) {
@@ -83,32 +79,10 @@ __device__ __forceinline__ void route_row(const float* __restrict__ lg, const fl
       key[4 * q + i] = p036::okey(s[4 * q + i] + cv[i]);
     }
   }
-  auto local_best = [&](uint32_t& bk, int& bj) {
-    bk = 0, bj = 0;
-#pragma unroll
-    for (int j = 0; j < 16; j++)
-      if (key[j] > bk) bk = key[j], bj = j;
-  };
-  uint32_t bk;
-  int bj;
-  local_best(bk, bj);
-  int my_id = 0;
-  uint32_t my_v = 0;
-  float my_s = 0.f;
-#pragma unroll 1
-  for (int k = 0; k < kTopK; k++) {
-    const uint32_t vmax = __reduce_max_sync(0xffffffffu, bk);
-    const int id = int(__reduce_min_sync(0xffffffffu, bk == vmax ? uint32_t(16 * lane + bj) : 0xffffu));
-    float park = 0.f;
-    if (lane == (id >> 4)) {
-#pragma unroll
-      for (int j = 0; j < 16; j++)
-        if (j == bj) park = s[j], key[j] = 0;
-      local_best(bk, bj);
-    }
-    const float sv = __shfl_sync(0xffffffffu, park, id >> 4);
-    if (lane == k) my_id = id, my_v = vmax, my_s = sv;
-  }
+  int my_id;  // lane k < 10 keeps selection k: K argmax rounds, ties → lower id (moe_common topk_blocked)
+  uint32_t my_v;
+  float my_s;
+  moe_common::topk_blocked<16, kTopK>(key, s, lane, my_id, my_v, my_s);
   const uint32_t v10 = __shfl_sync(0xffffffffu, my_v, kTopK - 1);
   const int kk = my_v > v10 ? my_id : my_id + kExperts;
   int slot = 0;
@@ -248,7 +222,7 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
       s_plist[s_poff[u] + __popc(s_rows[u] & ((1u << m) - 1u))] = i;
     }
   __syncthreads();
-  p035::pdl_launch();
+  p035::pdl_trigger();
   const int q_end = kSm || lq ? 0 : M, n_up = ne * 32, u_end = q_end + n_up, n_all = q_end + 2 * n_up;
   const uint8_t* xqr = lq ? lq : xq;  // !kSm: where the up items read the quantized latent
   const uint8_t* xsr_ = lq ? ls : xs;
@@ -311,7 +285,7 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
   };
   auto lead_wait = [&](const int* c, uint32_t target) {
     if (w4 == 0 && lane == 0)
-      while (ld_acq(c) < target) __nanosleep(32);
+      while (ld_acquire(c) < target) __nanosleep(32);
     gbar(wg);
   };
 

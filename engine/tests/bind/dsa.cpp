@@ -59,16 +59,6 @@ void idx_prep(torch::Tensor kw, torch::Tensor qi, torch::Tensor knw, torch::Tens
   e55::dsa_idx_prep(B(kw), B(qi), B(knw), B(knb), MT(meta), inv.data_ptr<float>(), int(meta.size(0)), C(mla, idx),
                     qf4.data_ptr<uint8_t>(), qs.data_ptr<uint8_t>(), wts.data_ptr<float>(), st());
 }
-// P141 dsa_q_own: the K rows (and weights) only
-void idx_prep_k(torch::Tensor kw, torch::Tensor knw, torch::Tensor knb, torch::Tensor meta, torch::Tensor inv,
-                torch::Tensor mla, torch::Tensor idx, torch::Tensor wts) {
-  e55::dsa_idx_prep(B(kw), nullptr, B(knw), B(knb), MT(meta), inv.data_ptr<float>(), int(meta.size(0)), C(mla, idx),
-                    nullptr, nullptr, wts.data_ptr<float>(), st(), false);
-}
-// P140 dsa_sel_split: list entries 2048 … and counts from the positions
-void sel_tail(torch::Tensor meta, torch::Tensor list, torch::Tensor cnt) {
-  e55::dsa_select_tail(MT(meta), int(meta.size(0)), list.data_ptr<int>(), cnt.data_ptr<int>(), st());
-}
 void sel(torch::Tensor qf4, torch::Tensor qs, torch::Tensor wts, torch::Tensor meta, torch::Tensor mla,
             torch::Tensor idx, int max_pos, torch::Tensor list, torch::Tensor cnt, torch::Tensor ws) {
   e55::dsa_select(qf4.data_ptr<uint8_t>(), qs.data_ptr<uint8_t>(), wts.data_ptr<float>(), MT(meta), C(mla, idx),
@@ -100,16 +90,16 @@ void idx_prep_s(torch::Tensor kw, torch::Tensor qi, torch::Tensor knw, torch::Te
                 torch::Tensor wts, int rank) {
   e55::dsa_idx_prep(B(kw), B(qi), B(knw), B(knb), MT(meta), inv.data_ptr<float>(), int(meta.size(0)),
                     CS(mla, idx, rank), qf4.data_ptr<uint8_t>(), qs.data_ptr<uint8_t>(), wts.data_ptr<float>(), st(),
-                    true, int(qi.stride(0)));
+                    int(qi.stride(0)));
 }
-// cand: int32 [M, 2, 2048, 2] (key, pos); small: only the rows with ≤ 2048 own candidates (P240)
+// cand: int32 [M, 2, 2048, 2] (key, pos); small: only the rows with ≤ 2048 own candidates (P2107)
 void cand(torch::Tensor qf4, torch::Tensor qs, torch::Tensor wts, torch::Tensor meta, torch::Tensor mla,
           torch::Tensor idx, torch::Tensor list, torch::Tensor cd, int rank, bool small) {
   e55::dsa_cand(qf4.data_ptr<uint8_t>(), qs.data_ptr<uint8_t>(), wts.data_ptr<float>(), MT(meta), CS(mla, idx, rank),
                 int(meta.size(0)), list.data_ptr<int>(), reinterpret_cast<e55::DsaCand*>(cd.data_ptr<int>()), st(),
                 small);
 }
-// P240: rank r's select on its local rows (smeta: the select's view) with the records → cd; returns dsa_select's code
+// P2107: rank r's select on its local rows (smeta: the select's view) with the records → cd; returns dsa_select's code
 int select_rec(torch::Tensor qf4, torch::Tensor qs, torch::Tensor wts, torch::Tensor smeta, torch::Tensor gmeta,
                torch::Tensor mla, torch::Tensor idx, int rank, int max_pos, torch::Tensor list, torch::Tensor cnt,
                torch::Tensor ws, torch::Tensor cd) {
@@ -118,7 +108,7 @@ int select_rec(torch::Tensor qf4, torch::Tensor qs, torch::Tensor wts, torch::Te
                          ws.data_ptr<float>(), size_t(ws.numel()) * 4, st(),
                          reinterpret_cast<e55::DsaCand*>(cd.data_ptr<int>()), MT(gmeta));
 }
-// P242: o_proj's FP8 input (q uint8 [M, 8192], qs uint8 [M, 64]); false: not run (patch off, M ≤ 16)
+// P1018: o_proj's FP8 input (q uint8 [M, 8192], qs uint8 [M, 64]); false: not run (patch off, M ≤ 16)
 bool vha_gate_q(torch::Tensor o, torch::Tensor z, torch::Tensor V, torch::Tensor gate, torch::Tensor q,
                 torch::Tensor qs) {
   return e55::dsa_vha_gate_q(B(o), z.data_ptr<float>(), V.data_ptr<float>(), B(gate), int(o.size(0)),
@@ -176,10 +166,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bmm", &bmm);
   m.def("bmm_f8", &bmm_f8);
   m.def("idx_prep", &idx_prep);
-  m.def("idx_prep_k", &idx_prep_k);
   m.def("select", &sel);
   m.def("select_cfg", &e55::dsa_select_cfg);
-  m.def("sel_tail", &sel_tail);
   m.def("attn", &attn);
   m.def("vha_gate", &vha_gate);
   m.def("flush", &flush);

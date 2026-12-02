@@ -1,5 +1,5 @@
 // Test binding for the DSpark draft's own attention (engine/src/kernels/dspark/dspark.cu): the base chain of a draft
-// stage's attention (hca_q_prep + hca_kv_rows + dsp_attn + vha_partial) and P129's fused launch on caller-owned tensors.
+// stage's attention (hca_q_prep + hca_kv_rows + dsp_attn + vha_partial) and P3102's fused launch on caller-owned tensors.
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -43,14 +43,14 @@ void base_one(int which, torch::Tensor q, torch::Tensor kv, torch::Tensor meta, 
                   st());
   if (which == 3) e55::vha_partial(B(o), e55::kHeadDim, U.data_ptr<float>(), M, zp.data_ptr<float>(), st());
 }
-// P129: q raw (not written), kv [M, 512] → o, zp
+// P3102: q raw (not written), kv [M, 512] → o, zp
 void fused(torch::Tensor q, torch::Tensor kv, torch::Tensor meta, torch::Tensor ring, torch::Tensor sink,
            torch::Tensor inv, torch::Tensor U, torch::Tensor o, torch::Tensor zp) {
   e55::dsp_attn_fused(B(q), B(kv), int(kv.size(1)), MT(meta), ring.data_ptr<uint8_t>(), sink.data_ptr<float>(),
                       inv.data_ptr<float>(), U.data_ptr<float>(), int(meta.size(0)), B(o), zp.data_ptr<float>(), st());
 }
 // the greedy Markov chain of one sequence over N steps (no exchange: one GPU — the other half's candidates stay zero):
-// base = dsp_markov + dsp_argmax + dsp_pick a step; chain = P130's dsp_chain a step + dsp_pick after the last.
+// base = dsp_markov + dsp_argmax + dsp_pick a step; chain = P3103's dsp_chain a step + dsp_pick after the last.
 // base [N, Vh] fp32, w1t [V, 256] bf16, w2q [Vh, 256] e4m3, w2s [Vh, 8], mm [8]; ws: int32 scratch [≥ 4096]; returns
 // the drafts [N] (in drafts [16 × 16] row 0)
 void chain(bool fused, torch::Tensor base, torch::Tensor w1t, torch::Tensor w2q, torch::Tensor w2s, torch::Tensor mm,
@@ -80,15 +80,15 @@ void chain(bool fused, torch::Tensor base, torch::Tensor w1t, torch::Tensor w2q,
     }
   }
 }
-// one sampled Markov sweep launch (P161 / P163: CTAs g0 … g0 + ng − 1, back): items' base rows brow, sequences seq,
-// previous tokens prev (int32 [16] etc.); out [K, Vh] fp32 (rows orow), part [K][nb] (float2 as fp32 pairs)
+// one sampled Markov sweep launch (P3105: back): items' base rows brow, sequences seq, previous tokens prev (int32 [16]
+// etc.); out [K, Vh] fp32 (rows orow), part [K][nb] (float2 as fp32 pairs)
 void markov(torch::Tensor base, torch::Tensor brow, torch::Tensor seq, torch::Tensor prev, torch::Tensor w1t,
             torch::Tensor w2q, torch::Tensor w2s, torch::Tensor mm, int K, torch::Tensor out, torch::Tensor orow,
-            torch::Tensor part, int g0, int ng, bool back) {
+            torch::Tensor part, bool back) {
   e55::dsp_markov(base.data_ptr<float>(), brow.data_ptr<int>(), seq.data_ptr<int>(), prev.data_ptr<int>(), B(w1t),
                   nullptr, w2q.data_ptr<uint8_t>(), w2s.data_ptr<uint8_t>(), int(base.size(1)), 0, mm.data_ptr<float>(),
                   K, out.data_ptr<float>(), orow.data_ptr<int>(), reinterpret_cast<float2*>(part.data_ptr<float>()),
-                  st(), g0, ng, back);
+                  st(), back);
 }
 int markov_blocks(int Vh) { return e55::dsp_markov_blocks(Vh); }
 void patch(const std::string& n, bool on) { e55::patch::set(n, on); }

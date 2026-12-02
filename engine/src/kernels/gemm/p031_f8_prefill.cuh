@@ -1,4 +1,4 @@
-// p031_f8_prefill.cuh — P031 f8_prefill: the FP8 block GEMM for many tokens (M > 32), selected by
+// p031_f8_prefill.cuh — P1001 f8_prefill: the FP8 block GEMM for many tokens (M > 32), selected by
 // patch::on(f8_prefill); the base kernel (fp8.cu k_f8 + k_reduce) stays and runs when the patch is off.
 // Included by fp8.cu inside its anonymous namespace (mma, cp_async from mma.cuh).
 //

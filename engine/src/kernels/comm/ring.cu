@@ -792,7 +792,7 @@ RingRdma::RingRdma(const Topo& T, size_t max_elems) : d_(std::make_unique<Impl>(
   I.st_relayed[0] = 0, I.st_relayed[1] = 0;
 
   // the region: pinned host memory from cuMemCreate on the host NUMA node, mapped for the GPU and the CPU at one
-  // address (GPU reads at DRAM speed; the NIC registers it), as P132 rdma_numa
+  // address (GPU reads at DRAM speed; the NIC registers it), as rdma_ar's zc_alloc
   {
     auto gran_f = reinterpret_cast<CUresult (*)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags)>(
         drv("cuMemGetAllocationGranularity"));

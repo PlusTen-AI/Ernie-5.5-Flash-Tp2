@@ -1,6 +1,6 @@
-// p129_draft_attn.cuh — P129 draft_attn (patches.def; included by dspark.cu inside namespace e55): a draft stage's
+// p129_draft_attn.cuh — P3102 draft_attn (patches.def; included by dspark.cu inside namespace e55): a draft stage's
 // attention as one launch, k_fattn, instead of hca_q_prep + hca_kv_rows + dsp_attn + vha_partial (dspark.cc then also
-// takes P060's fused GEMM calls around it, as the target's attn_hca_a / _b). One CTA (8 warps) per block row, as k_attn:
+// takes P1005's fused GEMM calls around it, as the target's attn_hca_a / _b). One CTA (8 warps) per block row, as k_attn:
 //   - raw q and the block's kv rows copied into shared memory (cp.async, all in flight); q prep in place with k_q_prep's
 //     arithmetic (64 threads a head, the same partial sums, the same two-warp sum); the block's KV rows built in shared
 //     memory with k_kv_rows' bytes (store_kv_row8) by each CTA of the block (≤ 15 rows) — no launches, no round trips

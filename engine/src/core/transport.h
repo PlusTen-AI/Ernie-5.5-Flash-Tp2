@@ -37,7 +37,7 @@ struct AgPiece {
 };
 constexpr int kAgMaxPieces = 5;
 
-// P176: one byte range of a put — src: GPU-readable bytes of this rank (in zc_alloc memory: sent from there; else staged
+// P707: one byte range of a put — src: GPU-readable bytes of this rank (in zc_alloc memory: sent from there; else staged
 // by the copy engine); dst = where it lands on the receiving rank, given as this rank's address of the same place (the
 // same offset in the same-numbered region); to = the receiving rank (−1: world 2's only peer)
 struct ZcPut {
@@ -90,19 +90,16 @@ class Transport {
   // in place, sum over every rank (rules above), stream-ordered
   virtual void all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s) = 0;
   virtual void all_reduce_f32(float* buf, size_t n, cudaStream_t s) = 0;
-  // P094: buf [world·n] bf16 (world partials of rows split in world parts); rank r's part [r·n, (r+1)·n) ends as the
+  // P261: buf [world·n] bf16 (world partials of rows split in world parts); rank r's part [r·n, (r+1)·n) ends as the
   // all-reduce leaves it (the same sum, the same bits). The other parts: world 2 — this rank's partial, unchanged;
   // world > 2 — unspecified (a caller reads only its own part).
   virtual void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) = 0;
   // P076: rows [M] of np ≤ kAgMaxPieces pieces: rank r's piece j of row m (from its src) lands at dst + m·dst_ld + off +
-  // r·stride on every rank (the own part copied too). bg: issued under compute (P094 lanes) — no CTAs spinning on SMs
+  // r·stride on every rank (the own part copied too). bg: issued under compute (P261 lanes) — no CTAs spinning on SMs
   // while the NIC moves large data
   virtual void all_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) = 0;
-  // P382 ar_graph_seq: true right before the capture of a graph replayed as a whole, false after it (a transport that
-  // counts calls on the device may take their sequence numbers from the graph instead). Optional.
-  virtual void graph_seq(bool on) { (void)on; }
 
-  // P176 zero-copy puts (optional: a transport without them returns nullptr / false, and the engine keeps gathers).
+  // P707 zero-copy puts (optional: a transport without them returns nullptr / false, and the engine keeps gathers).
   // zc_alloc: every rank, the same sizes in the same order (nullptr on all if any fails); freed by the destructor.
   virtual void* zc_alloc(size_t bytes) { (void)bytes; return nullptr; }
   virtual bool put_ready() const { return false; }

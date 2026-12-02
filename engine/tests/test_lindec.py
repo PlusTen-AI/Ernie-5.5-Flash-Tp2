@@ -2,18 +2,18 @@
 """test_lindec.py — P114 lin_pair / P115 lin_small / P165 lin_small2 (kernels/linear p114_lin_pair.cuh), decode / verify
 rows (rank 0):
 the router (gate.weight ‖ gate.weight_1) and HCA compressor (linear_wkv ‖ linear_wgate) as the engine holds them (12-bit
-copy only, P062 + P098) and their P078 column halves (both ranks' views), the DSA indexer k ‖ weights_proj (bf16),
+copy only, P770 + P098) and their P700 column halves (both ranks' views), the DSA indexer k ‖ weights_proj (bf16),
 lm_head (12-bit only).
 1. bitwise (fp32 / bf16 bits): P114, P115, both (and both with 2- / 4-warp CTAs forced), both + P165 == P114 / P115 /
    P165 off — the halves pairs, the whole router / compressor, the indexer — at M = 1, 4, 8 (+ 16, 32: NT 2 / 4)
 2. P165: µs per call, 16 layers in turn (48 / 96 MB of weights > L2: cold), one event pair a round (median of 9), each
    call behind a 10 µs programmatic predecessor (spins subtracted) and back to back: the router / compressor as the
-   engine calls them — P078 halves pairs at M = 1, 5, 8, 16, the whole Lins at M = 32 — P165 off → on; × 42 / 37 a step
+   engine calls them — P700 halves pairs at M = 1, 5, 8, 16, the whole Lins at M = 32 — P165 off → on; × 42 / 37 a step
 3. (--all) µs per call, cold (256 MB read before every call, x re-read: it is hot in the engine), median of 24 (lm_head 20):
    router pair, compressor pair (8 layers each), indexer k (the 6 DSA layers), lm_head at M = 1, 4, 8 — current →
    P114 · P115 · both; the pairs also behind a 10 µs predecessor (lindec_spin.cu: the call a programmatic dependent
    whose prologue runs under it, as in the engine; the 10 µs subtracted)
---rows64 (P193 lin_small64) instead: 1. at M = 33 … 64 (P165 on: the default) and 2. µs per call at M = 40 … 64
+--rows64 (P772 lin_small64) instead: 1. at M = 33 … 64 (P165 on: the default) and 2. µs per call at M = 40 … 64
   tools/agent.sh lindec --gpu python3 engine/tests/test_lindec.py --model /models/ERNIE-5.5-Flash-Preview --table /work/cache/table.tsv"""
 import argparse
 import os
@@ -31,7 +31,7 @@ ap.add_argument("--model", required=True)
 ap.add_argument("--table", required=True)
 ap.add_argument("--log", default="/tmp/build-lindec.log")
 ap.add_argument("--all", action="store_true", help="also section 3 (P114 / P115 per-call times)")
-ap.add_argument("--rows64", action="store_true", help="P193 lin_small64: bitwise and µs at 33 … 64 rows instead")
+ap.add_argument("--rows64", action="store_true", help="P772 lin_small64: bitwise and µs at 33 … 64 rows instead")
 a = ap.parse_args()
 m = ext.load("lindec", ["src/kernels/linear/linear.cu", "src/core/weights.cc", "src/model/patches.cc",
                         "tests/bind/lindec_spin.cu"], log=a.log)
@@ -63,9 +63,9 @@ for tag, hs in (("router", router), ("compressor", comp), ("indexer k", ikw), ("
 CFG = {"current": (False, False, 0, False), "P114": (True, False, 0, False), "P115": (False, True, 0, False),
        "both": (True, True, 0, False), "both W2": (True, True, 2, False), "both W4": (True, True, 4, False),
        "both+P165": (True, True, 0, True),
-       # P193 lin_small64 (5th field): the P114 / P115 kernels at 33 … 64 rows
-       "+P193": (True, True, 0, True, True), "+P193 W1": (True, True, 1, True, True), "+P193 W2": (True, True, 2, True, True),
-       "+P193 W4": (True, True, 4, True, True)}
+       # P772 lin_small64 (5th field): the P114 / P115 kernels at 33 … 64 rows
+       "+P772": (True, True, 0, True, True), "+P772 W1": (True, True, 1, True, True), "+P772 W2": (True, True, 2, True, True),
+       "+P772 W4": (True, True, 4, True, True)}
 
 
 def setp(c):
@@ -93,21 +93,21 @@ def outs(x):
 
 ok = True
 torch.manual_seed(0)
-if a.rows64:  # P193: bitwise vs the default at 33 … 64 rows (lin_kernel there), then µs per call (as section 2)
+if a.rows64:  # P772: bitwise vs the default at 33 … 64 rows (lin_kernel there), then µs per call (as section 2)
     for M in (33, 40, 47, 48, 56, 64):
         x = torch.randn(M, 4096, device="cuda").bfloat16()
         setp("both+P165")
         ref = outs(x)
         res = []
-        for c in ("+P193", "+P193 W1", "+P193 W2", "+P193 W4"):
+        for c in ("+P772", "+P772 W1", "+P772 W2", "+P772 W4"):
             setp(c)
             same = all(torch.equal(u, v) for u, v in zip(outs(x), ref))
             ok &= same
             res.append(f"{c} {'identical' if same else 'DIFFERENT'}")
         print(f"[lindec] bitwise M={M}: " + " · ".join(res))
     md = statistics.median
-    print("[lindec] P193: µs per call (16 layers in turn, median of 9 rounds), off → on: behind a 10 µs predecessor ·"
-          " back to back (pair: P191's halves; whole: P078 off)")
+    print("[lindec] P772: µs per call (16 layers in turn, median of 9 rounds), off → on: behind a 10 µs predecessor ·"
+          " back to back (pair: P701's halves; whole: P700 off)")
     for M in (40, 48, 56, 64):
         x = torch.randn(M, 4096, device="cuda").bfloat16()
         line = []
@@ -115,12 +115,12 @@ if a.rows64:  # P193: bitwise vs the default at 33 … 64 rows (lin_kernel there
             for kind, hs, nm in ((2, [h for p in pairs[tag][0] for h in p], "pair"),
                                  (0, router if tag == "router" else comp, "whole")):
                 t = {}
-                for c in ("both+P165", "+P193"):
+                for c in ("both+P165", "+P772"):
                     setp(c)
                     t[c, 1] = statistics.median(m.timed_batch(kind, hs, x, 9, 10000))
                     t[c, 0] = statistics.median(m.timed_batch(kind, hs, x, 9, 0))
-                line.append(f"{tag} {nm} {t['both+P165', 1]:.2f} → {t['+P193', 1]:.2f} · "
-                            f"{t['both+P165', 0]:.2f} → {t['+P193', 0]:.2f}")
+                line.append(f"{tag} {nm} {t['both+P165', 1]:.2f} → {t['+P772', 1]:.2f} · "
+                            f"{t['both+P165', 0]:.2f} → {t['+P772', 0]:.2f}")
         print(f"[lindec] M={M}: " + " | ".join(line))
     setp("current")
     m.free_all()

@@ -1,4 +1,4 @@
-// p037_moe_prefill.cuh — P037 moe_prefill: the routed experts of a prefill call (M > 64 rows), included by moe.cu
+// p037_moe_prefill.cuh — P2701 moe_prefill: the routed experts of a prefill call (M > 64 rows), included by moe.cu
 // (base plan k_plan / k_scan and k_combine kept; k_up / k_down replaced).
 //   CTA = (256 weight rows, one expert) × the expert's pairs in tiles of 64, 8 warps; both operands through a 3-stage
 //   cp.async pipeline in shared memory (2 k32 steps a stage), so weights stream while the tensor cores run and two

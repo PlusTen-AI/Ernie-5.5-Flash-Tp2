@@ -79,7 +79,7 @@ std::vector<torch::Tensor> act_q32(torch::Tensor lat) {
                         s.data_ptr<uint8_t>(), c10::cuda::getCurrentCUDAStream().stream());
   return {q, s};
 }
-// P066: route + latent quantization + experts in one call → ids, w, part (bf16 or fp32)
+// P2703: route + latent quantization + experts in one call → ids, w, part (bf16 or fp32)
 std::vector<torch::Tensor> fused(int h, torch::Tensor lg, torch::Tensor bias, torch::Tensor scale, torch::Tensor lat,
                                  bool bf, bool preq) {
   const int M = int(lg.size(0));
@@ -151,7 +151,7 @@ double bench_null(int iters) {
   auto st = c10::cuda::getCurrentCUDAStream().stream();
   return time_cold(iters, false, [&](int) { cudaMemsetAsync(x.data_ptr(), 0, 4, st); });
 }
-// decode MoE as model.cc runs it, cold: route + act_quant + experts (bf16) — or with P066 the fused launch;
+// decode MoE as model.cc runs it, cold: route + act_quant + experts (bf16) — or with P2703 the fused launch;
 // call i uses logits lg[i % N] ([N, M, 1024]) and latent lat [M, 2048] bf16
 double bench_dec(int h, torch::Tensor lg, torch::Tensor bias, torch::Tensor scale, torch::Tensor lat, int iters,
                  bool preq) {
@@ -179,7 +179,7 @@ double bench_dec(int h, torch::Tensor lg, torch::Tensor bias, torch::Tensor scal
                           w.data_ptr<float>(), M, pp, 6144, st);
   });
 }
-// the routing plan alone (base four launches or P065's one), cold, ms
+// the routing plan alone (base four launches or P2702's one), cold, ms
 double bench_plan(torch::Tensor ids, bool fast, int iters) {
   auto st = c10::cuda::getCurrentCUDAStream().stream();
   return time_cold(iters, true, [&](int) { e55::moe_test_plan(g_s, ids.data_ptr<int>(), int(ids.size(0)), fast, st); });

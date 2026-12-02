@@ -30,10 +30,10 @@ checkpoints = 32
 [decode]
 drafts = 7              # draft tokens a round (the DSpark block), 1 … 15 (the engine keeps slots × (drafts + 1) logit rows)
 # How many drafts a round verifies (only that changes; lossless either way):
-#   "cost" (P143): for all decoding sequences together, the counts with the most expected tokens (from the draft's
+#   "cost" (P805): for all decoding sequences together, the counts with the most expected tokens (from the draft's
 #          confidence head) per ms of the round — its measured cost by sequences and verify rows (server/model.py
 #          ROUND_VERIFY_MS)
-#   "gate" (P121): each sequence's drafts while the product of their confidences (σ of the confidence head) stays
+#   "gate" (P803): each sequence's drafts while the product of their confidences (σ of the confidence head) stays
 #          ≥ gate; gate 0 = every draft
 verify = "cost"
 gate = 0.3

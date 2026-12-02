@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """wide_check.py — a copy round's wide verify at long context (TP2; tools/tp2.sh appends --rank / --head-ip): two slots
-prefilled with the same --ctx-token prompt in 8192-row chunks (indexer candidates past P142's 65,536 and P153's
+prefilled with the same --ctx-token prompt in 8192-row chunks (indexer candidates past P2104's 65,536 and P2105's
 131,072), then --rows positions teacher-forced — slot 0 as one --rows-row step (all logits), slot 1 as one-row steps —
 every row's logits bitwise equal (the batch invariance copy drafts rely on, at the context where the select paths
 switch). --rows 128: a 16-sequence verify's row count.
@@ -8,8 +8,8 @@ switch). --rows 128: a 16-sequence verify's row count.
 (--seq-base + b · --seq-step tokens: every sequence its own context, key-chunk and group counts), then one decode-kind
 step of B × --seq-rows rows (8: block 7 + 1 → 32 / 64 / 128 rows, all logits) over slots 0 … B−1 and each sequence's
 rows alone (one --seq-rows-row step on slot B + b): every row bitwise equal (a verify row never depends on the other
-sequences in the step, at the M where the kernels switch: P066 / P190, P164 / P192, P078 / P191, P115 / P193, P030 /
-P200 — run it with each patch set under test).
+sequences in the step, at the M where the kernels switch: P2703 / P2705, P2405 / P2406, P700 / P701, P115 / P772, P1000 /
+P1012 — run it with each patch set under test).
   tools/tp2.sh wide python3 engine/tests/wide_check.py --seqs 16"""
 import argparse
 import json

@@ -10,8 +10,8 @@ Copyright 2026 Baidu), copied unchanged:
 server/ernie_proto/tokens.py follows the same checkpoint's tokenization_ernie.py.
 
 This product includes code ported from or written after:
-  DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host staging region of the RDMA all-reduce
-    (engine/src/kernels/comm/rdma_ar.cu, P132), the ring transport of more than two nodes
+  DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host NUMA-node pinned regions of the RDMA
+    zero-copy puts (engine/src/kernels/comm/rdma_ar.cu zc_alloc), the ring transport of more than two nodes
     (engine/src/kernels/comm/ring.{h,cu}: its all-exchange with neighbour relays, buffer sets and flow control —
     written anew), and the design of copy drafts (server/copy_draft.py; the design only, no code).
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """xfer_trace.py — reads an E55_COMM_TRACE file (comm.h; written by xfer_prof.py --trace) and prints per traced window:
-the wall, the comm stream's busy time, per transfer class (kind + bytes: the P094 / P100 lane collectives of an
+the wall, the comm stream's busy time, per transfer class (kind + bytes: the P261 / P703 lane collectives of an
 8192-row chunk) count · MiB · time on the stream · GB/s · queued behind others · the time s_ waited in its joins, the
 waits by the phase of the layer where s_ joined, and the bytes moved under the MoE experts (marks X → Y).
   python3 xfer_trace.py trace.rank0 [--layers] [--window LABEL]"""
@@ -15,8 +15,8 @@ a = ap.parse_args()
 
 NAMES = {("G", 7340032): "gather attn (HCA)", ("G", 3670016): "gather attn (DSA)",
          ("G", 33554432): "o exchange (HCA)", ("G", 16777216): "o exchange (DSA)",
-         ("Z", 33554432): "o exchange (HCA)", ("Z", 16777216): "o exchange (DSA)",  # (P176 puts)
-         ("G", 6471680): "gather ffn", ("G", 2244608): "gather ffn (P136)", ("G", 4227072): "gather ffn (dense)",
+         ("Z", 33554432): "o exchange (HCA)", ("Z", 16777216): "o exchange (DSA)",  # (P707 puts)
+         ("G", 6471680): "gather ffn", ("G", 2244608): "gather ffn (P706)", ("G", 4227072): "gather ffn (dense)",
          ("R", 8388608): "RS shared / dense", ("R", 4194304): "RS latent"}
 recs = []
 for ln in open(a.file):

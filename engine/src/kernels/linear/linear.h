@@ -10,7 +10,7 @@
 // (and the 12-bit copies), or for a weight-only (W8A16) label.
 // Patch P013 lin_pack12 (p013_pack12.cuh): a bf16 Lin may also hold a lossless 12-bit copy (pack12 at upload) that the
 // decode kernel reads instead (M ≤ 64, same MMA operands → same bits, 25 % fewer bytes); M > 64 reads the bf16 copy.
-// Patches P097 lm12_only / P098 lin12_prefill (p098_lin12_prefill.cuh): a Lin uploaded with kPack12Only keeps only the
+// Patches P771 lm12_only / P098 lin12_prefill (p098_lin12_prefill.cuh): a Lin uploaded with kPack12Only keeps only the
 // 12-bit copy (no bf16 copy: L.w == nullptr) and every M reads it — M ≤ 64 the decode kernel, M > 64 a tiled prefill
 // kernel that unpacks the same bf16 operands in registers (same MMAs, chains and split sums → every output bitwise the
 // bf16 copy's). With P098 on, a Lin that has both copies also takes that prefill kernel at M > 64.
@@ -47,7 +47,7 @@ struct Lin {
   bool dec12 = false;          // the 12-bit copy is for decode only — M > 64 reads the bf16 copy (not P098); set at load
 };
 
-// pack12 modes of lin_upload / lin_make (bf16 only): no 12-bit copy · both copies (P013) · the 12-bit copy only (P097 /
+// pack12 modes of lin_upload / lin_make (bf16 only): no 12-bit copy · both copies (P013) · the 12-bit copy only (P771 /
 // P098: the bf16 copy is never uploaded; every M reads the 12-bit one)
 enum : int { kPack12None = 0, kPack12Both = 1, kPack12Only = 2 };
 // Upload this rank's slices of `names` (weights; for MXFP8 the matching `<name>_scale` = `...weight_scale` is used),
@@ -65,8 +65,8 @@ void lin_free(Lin& L);
 // inside a thread-block cluster), so calls may run concurrently on any streams.
 void lin_forward(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);    // y bf16 [M, n]
 void lin_forward_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s);  // y fp32 [M, n] (logits)
-// P114 lin_pair: two Lins on the same x (same K and split, e.g. P078's column halves) as one launch when the patch is
-// on and the shapes allow (M ≤ 32, P193 lin_small64: ≤ 64; one wave); otherwise lin_forward_f32(A), then
+// P114 lin_pair: two Lins on the same x (same K and split, e.g. P700's column halves) as one launch when the patch is
+// on and the shapes allow (M ≤ 32, P772 lin_small64: ≤ 64; one wave); otherwise lin_forward_f32(A), then
 // lin_forward_f32(B). Same bits.
 void lin_forward_f32_pair(const Lin& A, const Lin& B, const bf16* x, float* ya, float* yb, int M, cudaStream_t s);
 

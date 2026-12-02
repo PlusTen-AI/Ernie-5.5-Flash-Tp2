@@ -66,16 +66,16 @@ class L2Prefetch {
 
 // ---- step-graph cache ---------------------------------------------------------------------------------------------
 // One CUDA graph per key (the model's step shape and switches): the first call of a key runs eager() (one-time kernel
-// setups happen outside a capture), the second captures the work as nparts graphs (part(p) queues part p on s; with a
-// comm, graph_seq is switched on around each part's capture) and launches them back to back; later calls replay.
+// setups happen outside a capture), the second captures the work as nparts graphs (part(p) queues part p on s) and
+// launches them back to back; later calls replay.
 // Launching a ~2000-node graph holds the GPU idle until it returns; in parts only the first part's launch is exposed.
 // At most cap entries are kept (least recently used out). run() returns the nodes it captured (0: eager or replay).
 class GraphCache {
  public:
   ~GraphCache() { clear(); }
   void clear();  // every graph destroyed
-  size_t run(const std::vector<long>& key, int nparts, size_t cap, cudaStream_t s, Comm* comm,
-             const std::function<void()>& eager, const std::function<void(int)>& part);
+  size_t run(const std::vector<long>& key, int nparts, size_t cap, cudaStream_t s, const std::function<void()>& eager,
+             const std::function<void(int)>& part);
   long made() const { return made_; }      // graphs captured so far
   double last_ms() const { return ms_; }   // capture + instantiate time of the last capture
   double all_ms() const { return all_ms_; }

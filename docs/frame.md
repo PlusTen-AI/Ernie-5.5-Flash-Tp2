@@ -98,8 +98,8 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
   The model picks which pieces of a layer run off the main chain (inputs ready, outputs read later).
 - `L2Prefetch` — `init(&sides, stream, {window MiB…, delay µs, GB/s})`, `on` (this step), `configure(env string)`,
   `issue(ranges, n, window)` right before a collective (the model names the weights read next), `join()`.
-- `GraphCache` — first call of a key eager, second captured in parts (comm `graph_seq` around each part), then
-  replayed; LRU with the caller's cap; `made()`, `last_ms()`, `all_ms()` for the log line.
+- `GraphCache` — first call of a key eager, second captured in parts, then replayed; LRU with the caller's cap;
+  `made()`, `last_ms()`, `all_ms()` for the log line.
 - `StepInputs` — `init({bytes…})`, `at(i)`; `send(ups)` eager, `send_pinned(ups, end)` for graph steps (two pinned
   buffers alternating; a replayed graph never reads host memory).
 - `decode_path(M, dec_kind, small_rows, conc, conc_rows)` — decode-path scheduling for ≤ small_rows rows, or for a

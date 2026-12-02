@@ -18,8 +18,8 @@ prefill-rule kernels of engine/tests/pf_rule.py run), every decode step a decode
                     KL(off ‖ on)  ≤ 2 · KL(ref ‖ off) + 0.005     (no further apart than each is from the reference)
                     top-1(on)     ≥ top-1(off) − max(0.02, 2 / positions)
                     NLL(on)       ≤ NLL(off) + max(0.05, 0.01 · NLL(ref))
-                  over all positions and, for a long prompt, over those ≥ 114,688 too (rows where P210 replaces the
-                  base's long-context P150 / P172). Thresholds from HY4's P510 + P520 gate (11-27), which passed at
+                  over all positions and, for a long prompt, over those ≥ 114,688 too (rows where P2014 replaces the
+                  base's long-context P2011 / P2012). Thresholds from HY4's P1308 + P2025 gate (11-27), which passed at
                   KL off → on 0.029 → 0.023 · 0.447 → 0.410 · 0.340 → 0.450 (1.32×) and NLL +0.05 at most.
                   Summary → <ref>/gate-pf<tag>.txt
   off | on        that state only · as-is: E55_PATCHES / the defaults, one pass

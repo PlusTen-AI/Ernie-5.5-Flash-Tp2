@@ -1,9 +1,9 @@
-// p043_hca_attn_dec.cuh — P043 hca_attn_dec (included by hca.cu after p041): decode attention (M ≤ 10) as one 8-CTA
-// cluster per row. CTA j owns output dims 64j … 64j+63 (as P041's decode slices), but the Q·Kᵀ chains of a 256-key
+// p043_hca_attn_dec.cuh — P2001 hca_attn_dec (included by hca.cu after p041): decode attention (M ≤ 10) as one 8-CTA
+// cluster per row. CTA j owns output dims 64j … 64j+63 (as P2000's decode slices), but the Q·Kᵀ chains of a 256-key
 // chunk are split over the 8 CTAs (n-tile n → CTA n % 8, one (n-tile, m-tile) chain per warp); the scores meet in an
 // L2 exchange buffer behind one cluster barrier (release / acquire; distributed shared memory measured far slower on
 // GB10) — no CTA computes the scores of the whole row alone.
-// Then each CTA runs the chunk's softmax tiles, P·V over its slice, the merge and the VHA partial exactly as P041.
+// Then each CTA runs the chunk's softmax tiles, P·V over its slice, the merge and the VHA partial exactly as P2000.
 // Arithmetic per score / tile / output identical to k_attn + k_merge → bit-identical.
 #pragma once
 
@@ -12,7 +12,7 @@ namespace p043 {
 
 using p041::kLH, p041::kD, p041::kCh, p041::kKT, p041::kBK, p041::kTh, p041::kQS;
 using p041::ld_bf16x8, p041::st_bf16x8, p041::rope8t, p041::ldsm4, p041::ldsm2t, p041::e4m3x2_bf16x2, p041::key_row;
-constexpr int kMaxM = 10;        // rows up to which this beats P041 (measured: M = 8 24–27 µs vs 39; M = 16 45 vs 33)
+constexpr int kMaxM = 10;        // rows up to which this beats P2000 (measured: M = 8 24–27 µs vs 39; M = 16 45 vs 33)
 constexpr int kCl = 8;           // CTAs per row (cluster), 64 dims each
 constexpr int kDS = kD / kCl;    // 64
 constexpr int kSR = kCh + 4;     // score row (fp32)
@@ -36,7 +36,7 @@ struct Smem {
 __device__ __forceinline__ void cl_arrive() { asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory"); }
 __device__ __forceinline__ void cl_wait() { asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory"); }
 
-// the softmax statistics of 4 tiles (keys k0 … k0+127 of the chunk); as P041
+// the softmax statistics of 4 tiles (keys k0 … k0+127 of the chunk); as P2000
 __device__ __forceinline__ void softmax4(Smem& S, int k0, int ntl, int warp, int lane) {
   const int h = 2 * warp + (lane >> 4), tt = (lane >> 2) & 3, q4 = lane & 3, hb = lane & 16;
   const bool tok = tt < ntl;

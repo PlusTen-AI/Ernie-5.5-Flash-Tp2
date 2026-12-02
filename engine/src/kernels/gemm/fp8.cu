@@ -9,6 +9,7 @@
 #include <type_traits>
 
 #include "core/log.h"
+#include "kernels/gemm/gemm_pack.h"
 #include "kernels/gemm/mma.cuh"
 #include "model/patches.h"
 
@@ -158,15 +159,9 @@ __global__ void k_act_quant(const bf16* x, int ldx, int M, int k, int G, uint8_t
   if ((c % G) == 0) sc[(size_t)row * (ld / G) + c / G] = uint8_t(e);
 }
 
-int pick_split(int npad, int k) {
-  const int stages = k / kStage, ctas = npad / kCtaRows;
-  for (int d = 1; d <= std::min(16, stages); d++)
-    if (stages % d == 0 && ctas * d >= 96) return d;
-  int best = 1;
-  for (int d = 1; d <= std::min(16, stages); d++)
-    if (stages % d == 0) best = d;
-  return best;
-}
+// K splits (the library's rule, gemm_pack.h): 256-k stages, ≤ 16 (the base kernel's workspace sum takes any; P1000 and
+// P1012 run the shapes of ≤ 8 as clusters), ≥ 96 CTAs of 64 rows where a divisor reaches it
+constexpr gk::SplitRule kSplit{kStage, 16, 96};
 
 template <int MT, bool F32>
 void launch(const F8Lin& L, const Args& a, cudaStream_t s) {
@@ -184,19 +179,19 @@ void launch(const F8Lin& L, const Args& a, cudaStream_t s) {
 }  // namespace
 void act_quant(const bf16* x, int ldx, int M, int k, int group, F8Act a, cudaStream_t s);
 namespace {
-#include "kernels/gemm/p060_fuse_ops.cuh"  // P060 f8_fuse_ops: device helpers, the M > 8 prep / epilogue kernels
-#include "kernels/gemm/p030_f8_decode.cuh"  // P030 f8_decode (M ≤ 32) + P032 f8_fuse_act + P060 / P064 in its kernel
-#include "kernels/gemm/p200_f8_mid.cuh"     // P200 f8_mid (33 ≤ M ≤ 128): P030's chain, 32 / 64-row token tiles
-#include "kernels/gemm/p031_f8_prefill.cuh"  // P031 f8_prefill (M > 32)
-#include "kernels/gemm/p103_f8_tile.cuh"  // P103 f8_tile (M ≥ 256) + P104 f8_tile_epi in its store
-#include "kernels/gemm/p133_f8_seq.cuh"   // P133 f8_tile_seq (M ≥ 256, K split 2 / 4: chains in one CTA)
+#include "kernels/gemm/p060_fuse_ops.cuh"  // P1005 f8_fuse_ops: device helpers, the M > 8 prep / epilogue kernels
+#include "kernels/gemm/p030_f8_decode.cuh"  // P1000 f8_decode (M ≤ 32) + P1002 f8_fuse_act + P1005 / P1006 in its kernel
+#include "kernels/gemm/p200_f8_mid.cuh"     // P1012 f8_mid (33 ≤ M ≤ 128): P1000's chain, 32 / 64-row token tiles
+#include "kernels/gemm/p031_f8_prefill.cuh"  // P1001 f8_prefill (M > 32)
+#include "kernels/gemm/p103_f8_tile.cuh"  // P1007 f8_tile (M ≥ 256) + P1008 f8_tile_epi in its store
+#include "kernels/gemm/p133_f8_seq.cuh"   // P1010 f8_tile_seq (M ≥ 256, K split 2 / 4: chains in one CTA)
 
-// P200: does P200 take weight L at M rows alone — patch on, the shape runs, and the measured rule (B, cold µs,
-// 2026-11-28, results/runs/2026-11-28-session1/fp8mid.md): always where today's choice is the base kernel (P031 off or
-// not taking the shape: the split-4 q / kv / fc1 / shared gate-up at ≤ 64 rows); against P031 at ≤ 64 rows where a
-// CTA's chain is long (split 1, or k / split ≥ 2048: P031 wins the split-2 chains of 512 / 1024 k), at 65 … 128 rows
+// P1012: does P1012 take weight L at M rows alone — patch on, the shape runs, and the measured rule (B, cold µs,
+// 2026-11-28, results/runs/2026-11-28-session1/fp8mid.md): always where today's choice is the base kernel (P1001 off or
+// not taking the shape: the split-4 q / kv / fc1 / shared gate-up at ≤ 64 rows); against P1001 at ≤ 64 rows where a
+// CTA's chain is long (split 1, or k / split ≥ 2048: P1001 wins the split-2 chains of 512 / 1024 k), at 65 … 128 rows
 // only k / split ≥ 3072 (dense down, DSA o_proj, dense gate/up). Several weights in one call (f8_forward_multi): one
-// P200 launch where some weight takes it alone or has split 1 (HCA q_up + gate, DSA q_b + gate + iq: −6…−36 µs at 128
+// P1012 launch where some weight takes it alone or has split 1 (HCA q_up + gate, DSA q_b + gate + iq: −6…−36 µs at 128
 // rows). Tests: p200::g_mt forces it wherever it can run.
 bool mid_takes(const F8Lin& L, int M) {
   if (!patch::on(patch::f8_mid) || !p200::ok(L, M)) return false;
@@ -205,7 +200,7 @@ bool mid_takes(const F8Lin& L, int M) {
   return M <= 64 ? L.split == 1 || klen >= 2048 : klen >= 3072;  // (2048 at 65+: wo_a / o_proj +6…9 µs alone)
 }
 
-// P133: does P133 take weight L at M rows with activation x (patch on, the shape runs and its measured choice)?
+// P1010: does P1010 take weight L at M rows with activation x (patch on, the shape runs and its measured choice)?
 bool seq_takes(const F8Lin& L, int M, const F8Act& x, long gx, long gs) {
   return patch::on(patch::f8_tile_seq) && p133::ok(L, M, x, gx, gs) && p133::cfg_of(L, M) >= 0;
 }
@@ -215,10 +210,10 @@ void forward(const F8Lin& L, const F8Act& x0, int M, void* y, int ldy, float* ws
   if (M <= 0) return;
   F8Act x = x0;
   const bool dec = patch::on(patch::f8_decode);
-  if (x.x) {  // P032: unquantized activation — fused into the decode kernel, else act_quant into x.q / x.s first
+  if (x.x) {  // P1002: unquantized activation — fused into the decode kernel, else act_quant into x.q / x.s first
     if (L.groups > 1) qlog::fail("gemm", "a grouped GEMM takes a quantized activation");
     if (dec && p030::fuse_ok(L, M)) return p030::forward<F32>(L, x, M, y, ldy, s, gx, gs);
-    if (x.pro) qlog::fail("gemm", "P060 prologue op %d without the decode kernel (M %d, %d×%d)", x.pro, M, L.n, L.k);
+    if (x.pro) qlog::fail("gemm", "P1005 prologue op %d without the decode kernel (M %d, %d×%d)", x.pro, M, L.n, L.k);
     act_quant(x.x, x.ldx, M, L.k, 128, x, s);
     x.x = nullptr;
   }
@@ -243,7 +238,7 @@ void forward(const F8Lin& L, const F8Act& x0, int M, void* y, int ldy, float* ws
   }
 }
 
-// P104: may epilogue o.epi of weight L run in P103's store — or P133's (P104 on, P133 takes the shape) — (patches on,
+// P1008: may epilogue o.epi of weight L run in P1007's store — or P1010's (P1008 on, P1010 takes the shape) — (patches on,
 // the kernel takes the shape; x: the activation, or nullptr for the shape alone)?
 bool tile_epi(const F8Lin& L, int M, const F8Out& o, const F8Act* x, long gx, long gs, const float* ws) {
   if (!patch::on(patch::f8_tile_epi)) return false;
@@ -251,13 +246,13 @@ bool tile_epi(const F8Lin& L, int M, const F8Out& o, const F8Act* x, long gx, lo
   d.q = reinterpret_cast<uint8_t*>(uintptr_t(256)), d.s = d.q, d.ld = L.k;  // aligned stand-in
   if (x && (x->x || x->pro)) return false;
   if (p133::epi_ok(L, o.epi) && seq_takes(L, M, x ? *x : d, gx, gs)) return true;
-  if (o.epi == kEpiSituQ128) return false;  // (P133 only)
+  if (o.epi == kEpiSituQ128) return false;  // (P1010 only)
   if (!patch::on(patch::f8_tile) || !p103::epi_ok(L, o.epi, o.e, o.lde)) return false;
   if (o.epi == kEpiMulQ128 && ((o.e == nullptr && x) || M < 2048)) return false;  // (see p103::epi_ok)
   return p103::ok(L, M, x ? *x : d, gx, gs, ws);
 }
-// a GEMM on the tiled kernels with its epilogue o (if any) in the store (tile_epi said yes) or a P105 chain member:
-// P133 where it takes the shape (and the epilogue), else P103
+// a GEMM on the tiled kernels with its epilogue o (if any) in the store (tile_epi said yes) or a P1009 chain member:
+// P1010 where it takes the shape (and the epilogue), else P1007
 void tiled(const F8Lin& L, const F8Act& x, int M, bf16* y, int ldy, float* ws, cudaStream_t s, long gx, long gs,
            const F8Out* o, bool late) {
   if (seq_takes(L, M, x, gx, gs) && (!o || p133::epi_ok(L, o->epi)))
@@ -273,7 +268,7 @@ F8Lin f8_make(int n, int k, const uint8_t* w, const std::vector<const float*>& s
   if (groups > 1 && (n % groups || (n / groups) % kCtaRows)) qlog::fail("gemm", "groups %d of %d rows", groups, n);
   F8Lin L;
   L.n = n, L.k = k, L.groups = groups, L.npad = cdiv(n, kCtaRows) * kCtaRows;
-  L.split = split > 0 ? split : pick_split(L.npad, k);
+  L.split = split > 0 ? split : gk::pick_split(L.npad, k, kSplit);
   const int KB = k / 32, KG = k / 128, tiles = L.npad / 16;
   std::vector<uint8_t> pw((size_t)tiles * KB * 512, 0), ps((size_t)tiles * KG, 0);
   int p = 0, pstart = 0;
@@ -284,22 +279,15 @@ F8Lin f8_make(int n, int k, const uint8_t* w, const std::vector<const float*>& s
     if (r0 + 16 > pstart + parts[p]) qlog::fail("gemm", "part boundary inside a 16-row tile");
     for (int kg = 0; kg < KG; kg++) {
       const float f = s[p][((r0 - pstart) / 128) * KG + kg];
-      uint32_t b;
-      std::memcpy(&b, &f, 4);
-      if ((b & 0x807FFFFFu) || !(b >> 23)) qlog::fail("gemm", "block scale %g is not a positive power of two", f);
-      ps[(size_t)T * KG + kg] = uint8_t(b >> 23);
+      if (!gk::pow2_e8(f, ps[(size_t)T * KG + kg]))
+        qlog::fail("gemm", "block scale %g is not a positive power of two", f);
     }
-    for (int kb = 0; kb < KB; kb++) {
+    for (int kb = 0; kb < KB; kb++) {  // the m16n8k32 A fragment in the natural slot order (gemm_pack.h kPackNat)
       uint8_t* blk = pw.data() + ((size_t)T * KB + kb) * 512;
       for (int lane = 0; lane < 32; lane++) {
         const int g = lane >> 2, t = lane & 3;
-        const uint8_t* ra = w + (size_t)(r0 + g) * k + kb * 32;
-        const uint8_t* rb = w + (size_t)(r0 + g + 8) * k + kb * 32;
-        uint8_t* d = blk + lane * 16;
-        std::memcpy(d, ra + 4 * t, 4);
-        std::memcpy(d + 4, rb + 4 * t, 4);
-        std::memcpy(d + 8, ra + 16 + 4 * t, 4);
-        std::memcpy(d + 12, rb + 16 + 4 * t, 4);
+        gk::pack_lane(gk::kPackNat, w + (size_t)(r0 + g) * k + kb * 32, w + (size_t)(r0 + g + 8) * k + kb * 32, t,
+                      blk + lane * 16);
       }
     }
   }
@@ -357,10 +345,10 @@ void f8_forward_f32(const F8Lin& L, const F8Act& a, int M, float* y, int ldy, fl
   forward<true>(L, a, M, y, ldy, ws, s, gx, gs);
 }
 size_t f8_ws(const F8Lin& L, int M) { return L.split > 1 ? (size_t)L.split * M * L.n * 4 : 0; }
-// P060: one or more weights on one activation, with the activation op (F8Act::pro), the side RMSNorm (aux) and each
+// P1005: one or more weights on one activation, with the activation op (F8Act::pro), the side RMSNorm (aux) and each
 // weight's epilogue (F8Out::epi) — at M ≤ 8 all inside the decode launch; else the op + quantization (and aux) in one
 // launch first (x.q / x.s / x.ld must be the caller's buffers), the epilogues in p030's store (M ≤ 32) or one launch
-// each after the GEMM. Without any of them: P034's one launch, else one f8_forward per weight (as before).
+// each after the GEMM. Without any of them: P1004's one launch, else one f8_forward per weight (as before).
 void f8_forward_multi(std::initializer_list<F8Out> outs, const F8Act& a, int M, float* ws, cudaStream_t s,
                       const F8Aux* aux) {
   const int n = int(outs.size());
@@ -374,33 +362,33 @@ void f8_forward_multi(std::initializer_list<F8Out> outs, const F8Act& a, int M, 
   for (int i = 0; i < n; i++) {
     Ls[i] = ob[i].L, ys[i] = ob[i].y, ldys[i] = ob[i].ldy, epi |= ob[i].epi != kEpiNone;
     if (ob[i].epi == kEpiQ32 && (ob[i].L->n % 32 || ob[i].ldy % 32))
-      qlog::fail("gemm", "P060 MXFP8 epilogue: n %d, ldy %d (multiples of 32)", ob[i].L->n, ob[i].ldy);
+      qlog::fail("gemm", "P1005 MXFP8 epilogue: n %d, ldy %d (multiples of 32)", ob[i].L->n, ob[i].ldy);
   }
-  if (aux && aux->n != 512 && aux->n != 1024 && aux->n != 2048) qlog::fail("gemm", "P060 side RMSNorm n %d", aux->n);
+  if (aux && aux->n != 512 && aux->n != 1024 && aux->n != 2048) qlog::fail("gemm", "P1005 side RMSNorm n %d", aux->n);
   if (a.pro && (!a.x || (a.pro == kProRms && Ls[0]->k != 512 && Ls[0]->k != 1024 && Ls[0]->k != 2048)))
-    qlog::fail("gemm", "P060 activation op %d over k %d", a.pro, Ls[0]->k);
+    qlog::fail("gemm", "P1005 activation op %d over k %d", a.pro, Ls[0]->k);
   const bool dec = patch::on(patch::f8_decode), mul = patch::on(patch::f8_multi);
   auto p030_ok = [&](const F8Act& x) {  // one p030 launch for all weights with activation x?
     if (!dec) return false;
     if (n == 1) return Ls[0]->groups == 1 && (x.x ? p030::fuse_ok(*Ls[0], M) : p030::ok(*Ls[0], M));
     return mul && p030::multi_ok(Ls, n, x, M);
   };
-  auto p200_ok = [&](const F8Act& x) {  // P200 f8_mid: one mid-row launch for all weights (quantized activation)?
+  auto p200_ok = [&](const F8Act& x) {  // P1012 f8_mid: one mid-row launch for all weights (quantized activation)?
     if (!patch::on(patch::f8_mid) || x.x || x.pro) return false;
     if (n == 1) return Ls[0]->groups == 1 && mid_takes(*Ls[0], M);
     if (!mul || !p200::multi_ok(Ls, n, M)) return false;
-    for (int i = 0; i < n; i++)  // one launch where some weight would take P200 alone or has split 1 (P200 ≈ P031
+    for (int i = 0; i < n; i++)  // one launch where some weight would take P1012 alone or has split 1 (P1012 ≈ P1001
       if (p200::g_mt || mid_takes(*Ls[i], M) || Ls[i]->split == 1) return true;  // alone there; the launches saved)
     return false;
   };
   F8Act x = a;
   if ((x.pro || aux) && !(x.x && p030_ok(x))) {  // M > 8 (or no fused decode launch): op + quantization first
-    if (!x.q || !x.s || x.ld < Ls[0]->k) qlog::fail("gemm", "P060 activation op at M %d needs F8Act::q / s / ld", M);
+    if (!x.q || !x.s || x.ld < Ls[0]->k) qlog::fail("gemm", "P1005 activation op at M %d needs F8Act::q / s / ld", M);
     p060::prep(x, M, Ls[0]->k, aux, s);
     x.x = nullptr, x.pro = 0, aux = nullptr;
   }
   bool in_store = p030_ok(x);  // epilogues in p030's store: kEpiQ32 needs the cluster path (a K split, 64-row blocks)
-  bool in_mid = p200_ok(x);  // P200 (M ≥ 33): the same store (x.pro / aux already done by p060::prep)
+  bool in_mid = p200_ok(x);  // P1012 (M ≥ 33): the same store (x.pro / aux already done by p060::prep)
   for (int i = 0; i < n; i++) {
     const bool q32 = ob[i].epi == kEpiQ32 && (Ls[i]->split < 2 || Ls[i]->n % 64);
     if (q32 || ob[i].epi == kEpiMulQ128) in_store = false;
@@ -409,9 +397,9 @@ void f8_forward_multi(std::initializer_list<F8Out> outs, const F8Act& a, int M, 
   if (in_store && (n >= 2 || epi || x.pro || aux))
     return p030::forward_parts<false>(Ls, ys, ldys, n, x, M, s, 0, 0, epi ? ob : nullptr, aux);
   if (in_mid && (n >= 2 || epi)) return p200::forward_parts<false>(Ls, ys, ldys, n, x, M, s, 0, 0, epi ? ob : nullptr);
-  if (x.pro || aux) qlog::fail("gemm", "P060: no decode launch for the fused activation (M %d)", M);  // not reached
-  // P105 f8_tile_chain: every weight on P103 / P133 with its epilogue in the store, programmatic launches, at most one
-  // on P103 with a K split (the workspace; P133 needs none) — the 2nd / 3rd GEMM waits for its predecessor only after
+  if (x.pro || aux) qlog::fail("gemm", "P1005: no decode launch for the fused activation (M %d)", M);  // not reached
+  // P1009 f8_tile_chain: every weight on P1007 / P1010 with its epilogue in the store, programmatic launches, at most one
+  // on P1007 with a K split (the workspace; P1010 needs none) — the 2nd / 3rd GEMM waits for its predecessor only after
   // its main loop
   bool chain = n > 1 && patch::on(patch::f8_tile_chain) && patch::on(patch::f8_pdl);
   int nws = 0;
@@ -424,7 +412,7 @@ void f8_forward_multi(std::initializer_list<F8Out> outs, const F8Act& a, int M, 
   }
   chain = chain && nws <= 1;
   for (int i = 0; i < n; i++) {
-    const bool fe = ob[i].epi != kEpiNone && tile_epi(*Ls[i], M, ob[i], &x, 0, 0, ws);  // P104: in the tile's store
+    const bool fe = ob[i].epi != kEpiNone && tile_epi(*Ls[i], M, ob[i], &x, 0, 0, ws);  // P1008: in the tile's store
     if (fe || (chain && i > 0)) {
       tiled(*Ls[i], x, M, ob[i].y, ob[i].ldy, ws, s, 0, 0, fe ? &ob[i] : nullptr, chain && i > 0);
       continue;
@@ -452,28 +440,28 @@ const char* f8_test_path(const F8Lin& L, int M, int epi) {  // tests: the kernel
   F8Act d{};
   d.q = reinterpret_cast<uint8_t*>(uintptr_t(256)), d.s = d.q, d.ld = L.k;
   float* ws = reinterpret_cast<float*>(uintptr_t(256));
-  if (patch::on(patch::f8_decode) && p030::ok(L, M)) return "P030";
-  if (mid_takes(L, M)) return "P200";
+  if (patch::on(patch::f8_decode) && p030::ok(L, M)) return "P1000";
+  if (mid_takes(L, M)) return "P1012";
   if (epi != kEpiNone) {
     const F8Out o{&L, nullptr, 0, epi};
-    if (tile_epi(L, M, o, &d, 0, 0, ws)) return seq_takes(L, M, d, 0, 0) && p133::epi_ok(L, epi) ? "P133+epi" : "P103+epi";
+    if (tile_epi(L, M, o, &d, 0, 0, ws)) return seq_takes(L, M, d, 0, 0) && p133::epi_ok(L, epi) ? "P1010+epi" : "P1007+epi";
   }
-  if (seq_takes(L, M, d, 0, 0)) return "P133";
-  if (patch::on(patch::f8_tile) && p103::ok(L, M, d, 0, 0, ws) && p103::prefer(L, M)) return "P103";
-  if (patch::on(patch::f8_prefill) && p031::ok(L, M)) return "P031";
+  if (seq_takes(L, M, d, 0, 0)) return "P1010";
+  if (patch::on(patch::f8_tile) && p103::ok(L, M, d, 0, 0, ws) && p103::prefer(L, M)) return "P1007";
+  if (patch::on(patch::f8_prefill) && p031::ok(L, M)) return "P1001";
   return "base";
 }
-int f8_test_seq(int c) {  // tests: P133's config for every shape (−1: the measured choice); returns the previous one
+int f8_test_seq(int c) {  // tests: P1010's config for every shape (−1: the measured choice); returns the previous one
   const int o = p133::g_cfg;
   p133::g_cfg = c;
   return o;
 }
-int f8_test_mid(int mt) {  // tests: P200's token tile 32 / 64 / 128 for every shape it can run (0: the measured rule)
+int f8_test_mid(int mt) {  // tests: P1012's token tile 32 / 64 / 128 for every shape it can run (0: the measured rule)
   const int o = p200::g_mt;
   p200::g_mt = mt;
   return o;
 }
-int f8_test_pfn(int n) {  // tests: P064's prefetch depth (k32 blocks); returns the previous one
+int f8_test_pfn(int n) {  // tests: P1006's prefetch depth (k32 blocks); returns the previous one
   const int o = p030::g_pfn;
   p030::g_pfn = n;
   return o;

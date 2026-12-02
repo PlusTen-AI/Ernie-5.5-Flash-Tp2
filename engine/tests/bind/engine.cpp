@@ -5,14 +5,14 @@
 // mirrors rank 0's to rank 1, positional arguments only); the tokens rank 0 returns are the ones the server uses.
 //
 // Kind → kernels (iface 1 §1.3; core/step_kind.h): PROMPT, LAST, INJECT → the prefill kernels (a prompt's last row too,
-// 1 row included: the 2026-11-28 prefill rule, P210 — chunk- and checkpoint-invariant); DECODE, VERIFY → the decode
+// 1 row included: the 2026-11-28 prefill rule, P2014 — chunk- and checkpoint-invariant); DECODE, VERIFY → the decode
 // kernels (a verify step of any size keeps the decode bits).
 //
 // What ERNIE 0.7.0's own scheduler did around the engine and the common server does not, kept here in the same order
 // (every rank alike), so the engine sees the calls 0.7.0 made:
 //   - DSpark depth: an anchor at position p drafts max(1, min(block, ctx − p)) rows (spec_begin; after a round or a
 //     copy round whose next block would pass the context's end, the next drafts are made after it at that depth;
-//     spec_draft near the end) — block, the verify gate and P143's cost tables come from draft_init's args
+//     spec_draft near the end) — block, the verify gate and P805's cost tables come from draft_init's args
 //     (server/model.py draft_args); the tables go in after kv_pool_init's warm-up and pool (0.7.0's order).
 //   - spec_last: the new last token's drafts are drawn again at once (0.7.0's _redraft).
 //   - checkpoints: the server's n shared buffers (ids) on the engine's per-slot entries (ckpt_init(n) entries a slot,
@@ -88,7 +88,7 @@ const int* dev_ids(const std::vector<int>& v, cudaStream_t s) {
 }
 
 // ---- calls -----------------------------------------------------------------------------------------------------
-// P125 warm_up: a prefill chunk at this position too (DSA rows with ≥ 65,536 candidates take P046's select, whose
+// P125 warm_up: a prefill chunk at this position too (DSA rows with ≥ 65,536 candidates take P2100's select, whose
 // workspace grows with the rows per pass)
 constexpr int kWarmLong = 65536;
 // pool_warm (P125 kv_pool, the server): the pool starts with only the warm-up's room (kv_pool_init sizes it after the
@@ -144,7 +144,7 @@ std::vector<int> run_(const std::vector<int>& ids, const std::vector<int>& pos, 
   const int B = int(slot.size());
   if (B > g_s.cap) qlog::fail("run", "%d sequences > %d", B, g_s.cap);
   cudaStream_t s = g_e->stream();
-  // P063 sparse_wire: when every sequence's settings allow it (sparse_ok), sample from both vocab halves' top-64
+  // P800 sparse_wire: when every sequence's settings allow it (sparse_ok), sample from both vocab halves' top-64
   // records instead of all-gathered full rows — the same tokens; the halves are penalised in place first
   bool sp = e55::patch::on(e55::patch::sparse_wire);
   for (int b = 0; b < B && sp; b++) sp = e55::sparse_ok(float(temp[b]), top_k[b], float(top_p[b]), e55::kVocab);
@@ -233,7 +233,7 @@ std::map<int, e55::SpecSeq> g_sq;  // per slot
 void dspark_init() { g_e->dspark_init(); }
 
 // iface 1 draft_init's args (server/model.py draft_args — 0.7.0's scheduler settings): block (drafts a round, 1 … 15),
-// gate (P121: > 0 the confidence gate, < 0 P143's cost choice, 0 off), cost / round_cost / rmax (P143's tables; empty:
+// gate (P803: > 0 the confidence gate, < 0 P805's cost choice, 0 off), cost / round_cost / rmax (P805's tables; empty:
 // none). The tables wait for kv_pool_init's warm-up and pool (0.7.0 set them in the scheduler, after both).
 int g_block = 0;
 double g_gate = 0.0;
@@ -342,8 +342,8 @@ int history(int slot) { return g_e->history(slot); }
 // warm_up: the server's paths once each before the pool takes the room left, so whatever they allocate lazily (kernel
 // modules, NCCL / RDMA connections, the kernels' own workspaces, penalty state, id buffers) comes out of that room now,
 // not out of the reserve later: (ctx past 65,536 + max_rows: a prefill chunk at position 65,536 on zero caches —
-// P046's long-context select), a 100-row step, a prefill chunk (max_rows rows), decode through run() greedy with
-// penalties (P063's sparse sampling) and sampled (full rows), a logit_rows-row all-logits step, every slot decoding
+// P2100's long-context select), a 100-row step, a prefill chunk (max_rows rows), decode through run() greedy with
+// penalties (P800's sparse sampling) and sampled (full rows), a logit_rows-row all-logits step, every slot decoding
 // together, and with DSpark a greedy and a sampled round over every slot. Every slot is reset at the end. Same calls on
 // every rank (the server mirrors kv_pool_init).
 void warm_up() {
@@ -399,7 +399,7 @@ size_t kv_pool_init(double reserve_gib, double max_gib, bool warm) {
   if (!g_e->kv_pool()) return 0;
   if (warm) warm_up();
   const size_t n = g_e->kv_pool_init(reserve_gib, max_gib);
-  tables_in();  // P143's tables (0.7.0: the scheduler's, after the pool)
+  tables_in();  // P805's tables (0.7.0: the scheduler's, after the pool)
   return n;
 }
 
@@ -685,7 +685,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("spec_gate", [](int s, double g) { g_sq.at(s).gate = float(g); }, py::arg("slot"), py::arg("gate"));
   m.def("spec_cap", [](int s, int c) { g_sq.at(s).cap = c; }, py::arg("slot"), py::arg("cap"));
   m.def("spec_cost", [](const std::vector<float>& ms) { g_e->spec_cost(ms); });
-  // P143: the round cost table [B][rmax + 1] (ms; empty: off) — a collective
+  // P805: the round cost table [B][rmax + 1] (ms; empty: off) — a collective
   m.def("spec_round_cost", [](const std::vector<float>& ms, int rmax) { g_e->spec_round_cost(ms, rmax); },
         py::arg("ms"), py::arg("rmax"));
   m.def("spec_commit", &spec_commit, nogil());

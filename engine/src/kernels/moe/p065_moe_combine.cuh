@@ -1,16 +1,17 @@
-// p065_moe_combine.cuh — P065 moe_combine: the routed experts of a prefill call (M > 64 rows) without the per-pair
-// fp32 y round trip and with the routing plan in one launch; included by moe.cu after P037 (its layouts and its up
+// p065_moe_combine.cuh — P2702 moe_combine: the routed experts of a prefill call (M > 64 rows) without the per-pair
+// fp32 y round trip and with the routing plan in one launch; included by moe.cu after P2701 (its layouts and its up
 // kernel k_mm37<true> unchanged).
-//   plan : k_plan65a / b — two small launches build what k_plan ×2 + k_scan + k_tiles37 built (cnt / off / act / nact /
-//          prow / pidx, an expert's pairs in (row, slot) order, and P037's tile list), plus pair → row·10 + slot.
-//   down : k_dn65 — P037's down tile (256 latent rows × ≤ 64 pairs of one expert, the same MMA chain per output) with
+//   plan : plan() — two small launches (moe_common plan_count / plan_place, from this patch's k_plan65a / b) build what
+//          k_plan ×2 + k_scan + k_tiles37 built (cnt / off / act / nact / prow / pidx, an expert's pairs in (row, slot)
+//          order, and P2701's tile list), plus pair → row·10 + slot.
+//   down : k_dn65 — P2701's down tile (256 latent rows × ≤ 64 pairs of one expert, the same MMA chain per output) with
 //          the combine in its epilogue. part[row] = Σ_slot w·y in slot order is a chain per (row, 64 latent dims):
 //          a pair's y is applied by the lane that finds the chain at its slot (the running fp32 sum kept in an
 //          L2-resident buffer), otherwise parked (written to the base's y buffer) and applied by whichever owner
 //          reaches that slot — lock-free (one atomic state word per chain: next slot ‖ parked mask), nobody waits;
 //          the 10th application writes the output. CTAs take the tiles latent-block-major (2 256-row blocks a
 //          pass, an expert's tiles in id order inside a pass), so a pass's running sums stay in L2.
-// Bitwise the base: every y is P037's MMA chain; every row's sum is the base k_combine's FFMA chain
+// Bitwise the base: every y is P2701's MMA chain; every row's sum is the base k_combine's FFMA chain
 // a = fma(w0, y0, 0), a = fma(wk, yk, a) for k = 1 … 9 in slot order, rounded once (bf16) at the end.
 namespace p065 {
 
@@ -18,150 +19,40 @@ using p037::kNP;
 using p037::kSmem;
 constexpr int kYS = 68;  // staged y row stride (floats): conflict-free stores from the MMA layout, aligned float4 reads
 
-__device__ __forceinline__ uint32_t ld_acq(const uint32_t* p) {
-  uint32_t v;
-  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-  return v;
-}
-__device__ __forceinline__ uint32_t atom_or(uint32_t* p, uint32_t v) {
-  uint32_t o;
-  asm volatile("atom.acq_rel.gpu.global.or.b32 %0, [%1], %2;" : "=r"(o) : "l"(p), "r"(v) : "memory");
-  return o;
-}
-__device__ __forceinline__ uint32_t atom_cas(uint32_t* p, uint32_t c, uint32_t v) {
-  uint32_t o;
-  asm volatile("atom.acq_rel.gpu.global.cas.b32 %0, [%1], %2, %3;" : "=r"(o) : "l"(p), "r"(c), "r"(v) : "memory");
-  return o;
-}
-__device__ __forceinline__ void st_rlx(uint32_t* p, uint32_t v) {
-  asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
-}
-// L2 eviction policy for the running sums (keep them while the weights stream through)
-__device__ __forceinline__ uint64_t pol_last() {
-  uint64_t p;
-  asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
-  return p;
-}
-__device__ __forceinline__ float4 ldcg4p(const float* p, uint64_t pol) {
-  float4 v;
-  asm volatile("ld.global.cg.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p), "l"(pol));
-  return v;
-}
-__device__ __forceinline__ void stcg4p(float* p, float4 v, uint64_t pol) {
-  asm volatile("st.global.cg.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;" ::"l"(p), "f"(v.x), "f"(v.y), "f"(v.z),
-               "f"(v.w), "l"(pol) : "memory");
-}
-__device__ __forceinline__ float4 ldcg4(const float* p) {
-  float4 v;
-  asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
-  return v;
-}
-__device__ __forceinline__ void stcg4(float* p, float4 v) {
-  asm volatile("st.global.cg.v4.f32 [%0], {%1,%2,%3,%4};" ::"l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
-}
+// ordered-chain primitives: kernels/moe_common/sync.cuh
+using moe_common::atom_cas;
+using moe_common::atom_or;
+using moe_common::ld_acquire;
+using moe_common::ldcg4;
+using moe_common::ldcg4p;
+using moe_common::pol_last;
+using moe_common::st_rlx;
+using moe_common::stcg4;
+using moe_common::stcg4p;
 
 // ------------------------------------------------------------------------------------------------------------ plan
-// Two small launches over kPC chunks of the P ids (pair i = row·10 + slot). a: each CTA counts its chunk per expert.
-// b: each CTA derives its chunk's base inside every expert (the counts of the chunks before it) and the expert
-// offsets (all chunks' counts, exclusive scan), then places its chunk — warp w a sub-chunk, h[w][e] its count / base —
-// so an expert's pairs come out in pair-index ((row, slot)) order, exactly the base's plan. CTA 0 also writes cnt /
-// off / act / nact and P037's tile list.
+// Two small launches over kPC chunks of the P ids (pair i = row·10 + slot), moe_common's counting sort: a: each CTA
+// counts its chunk per expert. b: each CTA derives its chunk's base inside every expert and the expert offsets, then
+// places its chunk, so an expert's pairs come out in pair-index ((row, slot)) order, exactly the base's plan. CTA 0
+// also writes cnt / off / act / nact and P2701's tile list (PlanOut).
 constexpr int kPC = 64;
 
-__global__ void __launch_bounds__(256) k_plan65a(const int* __restrict__ ids, int P, int* hist) {
-  __shared__ int c[kExperts];
-  for (int e = threadIdx.x; e < kExperts; e += 256) c[e] = 0;
-  __syncthreads();
-  const int chunk = (P + kPC - 1) / kPC, b0 = blockIdx.x * chunk, b1 = min(P, b0 + chunk);
-  for (int i = b0 + threadIdx.x; i < b1; i += 256) atomicAdd(&c[ids[i]], 1);
-  __syncthreads();
-  for (int e = threadIdx.x; e < kExperts; e += 256) hist[blockIdx.x * kExperts + e] = c[e];
-}
-
-__global__ void __launch_bounds__(kExperts) k_plan65b(const int* __restrict__ ids, int P, const int* __restrict__ hist,
-                                                      int* cnt, int* off, int* act, int* nact, int* prow, int* pidx,
-                                                      int* pfl, int2* tiles, int* ntiles) {
-  constexpr int NW = kExperts / 32;  // 16 warps
-  __shared__ uint16_t h[NW][kExperts];  // 16 KB: a sub-chunk's counts, then its bases inside the chunk's
-  __shared__ int s_off[kExperts], s_wc[NW], s_wn[NW], s_wa[NW];
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, cb = blockIdx.x;
-  // this chunk's base inside expert tid, the expert's total
-  int base = 0, c = 0;
-  for (int k = 0; k < kPC; k++) {
-    const int v = hist[k * kExperts + tid];
-    base += k < cb ? v : 0, c += v;
+struct PlanOut {  // the base plan's records (cnt, off, act, nact, prow, pidx), P2701's tiles, pair → row·10 + slot
+  int *cnt, *off, *act, *nact, *prow, *pidx, *pfl;
+  int2* tiles;
+  int* ntiles;
+  __device__ __forceinline__ void expert(int e, int c, int oc, int nt, int on, int oa) const {
+    cnt[e] = c, off[e] = oc;
+    if (c > 0) act[oa] = e;
+    for (int j = 0; j < nt; j++) tiles[on + j] = make_int2(e, j * kNP);
   }
-  const int nt = (c + kNP - 1) / kNP, ia0 = c > 0;
-  int ic = c, in = nt, ia = ia0;
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    const int x = __shfl_up_sync(0xffffffffu, ic, o), y = __shfl_up_sync(0xffffffffu, in, o),
-              z = __shfl_up_sync(0xffffffffu, ia, o);
-    if (lane >= o) ic += x, in += y, ia += z;
-  }
-  if (lane == 31) s_wc[warp] = ic, s_wn[warp] = in, s_wa[warp] = ia;
-  for (int i = tid; i < NW * kExperts / 2; i += kExperts) reinterpret_cast<uint32_t*>(&h[0][0])[i] = 0;
-  __syncthreads();
-  {
-    int bc = 0, bn = 0, ba = 0;
-    for (int w = 0; w < warp; w++) bc += s_wc[w], bn += s_wn[w], ba += s_wa[w];
-    const int oc = bc + ic - c, on = bn + in - nt, oa = ba + ia - ia0;
-    s_off[tid] = oc + base;
-    if (cb == 0) {
-      cnt[tid] = c, off[tid] = oc;
-      if (ia0) act[oa] = tid;
-      for (int j = 0; j < nt; j++) tiles[on + j] = make_int2(tid, j * kNP);
-      if (tid == kExperts - 1) off[kExperts] = oc + c, *ntiles = on + nt, *nact = oa + ia0;
-    }
-  }
-  // place the chunk: warp w owns the sub-chunk [s0, s1)
-  const int chunk = (P + kPC - 1) / kPC, b0 = cb * chunk, b1 = min(P, b0 + chunk);
-  const int sub = (b1 - b0 + NW - 1) / NW, s0 = min(b1, b0 + warp * sub), s1 = min(b1, s0 + sub);
-  constexpr int U = 4;
-  auto fetch = [&](int i0, int (&v)[U]) {
-#pragma unroll
-    for (int u = 0; u < U; u++) {
-      const int i = i0 + 32 * u + lane;
-      v[u] = i < s1 ? ids[i] : -1 - lane;  // idle lanes: distinct negatives, alone in their match group
-    }
-  };
-  for (int i0 = s0; i0 < s1; i0 += 32 * U) {
-    int v[U];
-    fetch(i0, v);
-#pragma unroll
-    for (int u = 0; u < U; u++) {
-      const unsigned mask = __match_any_sync(0xffffffffu, v[u]);
-      if (v[u] >= 0 && lane == __ffs(mask) - 1) h[warp][v[u]] += __popc(mask);
-      __syncwarp();
-    }
-  }
-  __syncthreads();
-  {
-    int run = s_off[tid];
-    for (int w = 0; w < NW; w++) {
-      const int x = h[w][tid];
-      h[w][tid] = uint16_t(run - s_off[tid]);  // base inside this chunk's part of the expert (≤ chunk)
-      run += x;
-    }
-  }
-  __syncthreads();
-  for (int i0 = s0; i0 < s1; i0 += 32 * U) {
-    int v[U];
-    fetch(i0, v);
-#pragma unroll
-    for (int u = 0; u < U; u++) {
-      const int i = i0 + 32 * u + lane;
-      const unsigned mask = __match_any_sync(0xffffffffu, v[u]);
-      if (v[u] >= 0) {
-        const int p = s_off[v[u]] + h[warp][v[u]] + __popc(mask & ((1u << lane) - 1u));
-        prow[p] = i / kTopK, pfl[p] = i, pidx[i] = p;
-      }
-      __syncwarp();
-      if (v[u] >= 0 && lane == __ffs(mask) - 1) h[warp][v[u]] += __popc(mask);
-      __syncwarp();
-    }
-  }
+  __device__ __forceinline__ void total(int np, int nt, int na) const { off[kExperts] = np, *ntiles = nt, *nact = na; }
+  __device__ __forceinline__ void pair(int p, int i) const { prow[p] = i / kTopK, pfl[p] = i, pidx[i] = p; }
+};
+inline void plan(MoeScratch* S, const int* ids, int P, cudaStream_t s) {
+  moe_common::plan_count<kExperts, kPC, false><<<kPC, 256, 0, s>>>(ids, P, S->phist);
+  moe_common::plan_place<kExperts, kNP, kPC, false><<<kPC, kExperts, 0, s>>>(
+      ids, P, S->phist, PlanOut{S->cnt, S->off, S->act, S->nact, S->prow, S->pidx, S->pfl, S->tiles, S->ntiles});
 }
 
 // ------------------------------------------------------------------------------------------------------------ chain
@@ -181,7 +72,7 @@ __device__ __forceinline__ void chain(int p, int col, uint32_t* sp, const float*
                                       const int* __restrict__ pidx, const float* __restrict__ wts, float* run,
                                       float* park, OutT* part, int ld) {
   const int fl = pfl[p], row = fl / kTopK, k = fl % kTopK;
-  uint32_t s = ld_acq(sp);
+  uint32_t s = ld_acquire(sp);
   bool own = (s & 15u) == uint32_t(k);
   if (!own) {  // park, then tell the chain; if it reached k meanwhile (its owner let go at k), it is ours after all
     float* pk = park + (size_t)p * kLatent + col;
@@ -209,7 +100,7 @@ __device__ __forceinline__ void chain(int p, int col, uint32_t* sp, const float*
   }
   int j = k + 1;
   for (;;) {
-    s = ld_acq(sp);
+    s = ld_acquire(sp);
     while (j < kTopK && (s >> (8 + j) & 1u)) {  // parked successors, in slot order
       const float wj = wts[row * kTopK + j];
       const float* pk = park + (size_t)pidx[row * kTopK + j] * kLatent + col;
@@ -364,9 +255,7 @@ void run(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const uint8_t* x
   (void)attr;
   const int P = M * kTopK;
   const int bound = cdiv(P, kNP) + std::min(P, kExperts);
-  k_plan65a<<<kPC, 256, 0, s>>>(ids, P, S->phist);
-  k_plan65b<<<kPC, kExperts, 0, s>>>(ids, P, S->phist, S->cnt, S->off, S->act, S->nact, S->prow, S->pidx, S->pfl,
-                                     S->tiles, S->ntiles);
+  plan(S, ids, P, s);
   CUDA_CHECK(cudaGetLastError());
   p037::k_mm37<true><<<dim3(8, bound), 256, kSmem, s>>>(E->up, E->ups, xq, xs, S->off, S->tiles, S->ntiles, S->prow,
                                                          S->hq, S->hs, nullptr);

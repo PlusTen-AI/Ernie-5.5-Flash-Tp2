@@ -1,8 +1,8 @@
-// p040_hca_vha_out.cuh — P040 hca_vha_row (included by hca.cu): hca_vha_out with one CTA per row instead of one per
+// p040_hca_vha_out.cuh — P2200 hca_vha_row (included by hca.cu): hca_vha_out with one CTA per row instead of one per
 // (row, head). The base re-reads the row's 32 KB of z for each of its 32 heads (4 GB per layer at M = 4096); here a
 // thread keeps z[·][its 8 dims] in registers and runs all 32 heads. Arithmetic unchanged (same FMA chain over the 16
 // ranks, bf16 rounding, inverse RoPE with the same angles, FP8 1×128 over the same 16 lanes) → bit-identical.
-// With POST (P042 hca_post) the same CTA also stores the row's ring entry and compressor state (hca_ring_store, k_state).
+// With POST (P2201 hca_post) the same CTA also stores the row's ring entry and compressor state (hca_ring_store, k_state).
 #pragma once
 
 namespace e55 {

@@ -1,5 +1,5 @@
 // Test binding for P114 lin_pair / P115 lin_small (kernels/linear p114_lin_pair.cuh): the checkpoint's router / HCA
-// compressor (12-bit copy only, as the engine uploads them), their P078 column halves (views, as model.cc lin_rows),
+// compressor (12-bit copy only, as the engine uploads them), their P700 column halves (views, as model.cc lin_rows),
 // the DSA indexer k ‖ weights_proj (bf16) and lm_head (12-bit only); outputs for bitwise comparison, and cold per-call
 // timing (L2 flushed by reading a large buffer before every call; CUDA events around the call alone).
 #include <ATen/ATen.h>
@@ -29,7 +29,7 @@ int lin(const std::vector<std::string>& names, int mode) {
   g_view.push_back(false);
   return int(g_lin.size()) - 1;
 }
-// rows [r0, r0 + n) of handle h as a Lin of its own (model.cc lin_rows, P078)
+// rows [r0, r0 + n) of handle h as a Lin of its own (model.cc lin_rows, P700)
 int rows(int h, int r0, int n) {
   const e55::Lin L = g_lin.at(h);
   e55::Lin v = L;

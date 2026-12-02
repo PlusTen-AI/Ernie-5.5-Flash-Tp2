@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""test_markov_back.py — P161 markov_back / P163 markov_pipe on one GPU (node B): the sampled Markov sweep (k_markov,
-P082 e4m3 w2) run backwards and in CTA parts gives every q value and argmax partial bit for bit as the one forward
-launch; and the µs of a 7-step chain of sweeps (one item / four items) forward every step vs alternating (L2 reuse),
-one launch vs 2 / 4 parts (CUDA events, warm). Synthetic weights at the draft's shapes (Vh = 100608, rank 256).
+"""test_markov_back.py — P3105 markov_back on one GPU (node B): the sampled Markov sweep (k_markov, P3100 e4m3 w2) run
+backwards gives every q value and argmax partial bit for bit as the forward launch; and the µs of a 7-step chain of
+sweeps (one item / four items) forward every step vs alternating (L2 reuse) (CUDA events, warm). Synthetic weights at
+the draft's shapes (Vh = 100608, rank 256).
   tools/agent.sh dec --gpu python3 engine/tests/test_markov_back.py"""
 import os
 import sys
@@ -27,10 +27,8 @@ mm = torch.tensor([1.0, 0.5, -0.25, 2.0, 0.0, 0.0, 0.0, 0.0], device=dev)
 ok = True
 
 
-def run(K, g_parts, back, out, part):
-    base = run.base[:K]
-    for g0, ng in g_parts:
-        E.markov(base, run.brow, run.seq, run.prev, w1t, w2q, w2s, mm, K, out, run.orow, part, g0, ng, back)
+def run(K, back, out, part):
+    E.markov(run.base[:K], run.brow, run.seq, run.prev, w1t, w2q, w2s, mm, K, out, run.orow, part, back)
 
 
 run.base = torch.randn(16, Vh, device=dev) * 4
@@ -40,31 +38,26 @@ run.orow = torch.arange(16, dtype=torch.int32, device=dev)
 run.prev = torch.randint(0, V, (16,), dtype=torch.int32, device=dev)
 
 
-def parts(n):
-    return [(NB * c // n, NB * (c + 1) // n - NB * c // n) for c in range(n)]
-
-
 for K in (1, 4):
     ref_o = torch.empty(K, Vh, device=dev)
     ref_p = torch.empty(K * NB * 2, device=dev)
-    run(K, [(0, NB)], False, ref_o, ref_p)
+    run(K, False, ref_o, ref_p)
     for back in (False, True):
-        for n in (1, 2, 4):
-            o = torch.full((K, Vh), float("nan"), device=dev)
-            p = torch.full((K * NB * 2,), float("nan"), device=dev)
-            run(K, parts(n), back, o, p)
-            same = torch.equal(o.view(torch.int32), ref_o.view(torch.int32)) and \
-                torch.equal(p.view(torch.int32), ref_p.view(torch.int32))
-            ok &= same
-            print(f"[markov] K {K} · {'backwards' if back else 'forwards'} · {n} part(s): q rows and partials "
-                  f"{'bitwise equal' if same else 'DIFFER'} to one forward launch", flush=True)
+        o = torch.full((K, Vh), float("nan"), device=dev)
+        p = torch.full((K * NB * 2,), float("nan"), device=dev)
+        run(K, back, o, p)
+        same = torch.equal(o.view(torch.int32), ref_o.view(torch.int32)) and \
+            torch.equal(p.view(torch.int32), ref_p.view(torch.int32))
+        ok &= same
+        print(f"[markov] K {K} · {'backwards' if back else 'forwards'}: q rows and partials "
+              f"{'bitwise equal' if same else 'DIFFER'} to one forward launch", flush=True)
 torch.cuda.synchronize()
 
 # timing: 7 steps a chain, the L2 cold before each chain (a 64 MB sweep of other memory)
 flush = torch.empty(64 << 20, dtype=torch.uint8, device=dev)
 
 
-def chain_ms(K, alt, n, reps=20):
+def chain_ms(K, alt, reps=20):
     o = torch.empty(K, Vh, device=dev)
     p = torch.empty(K * NB * 2, device=dev)
     ev = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
@@ -73,7 +66,7 @@ def chain_ms(K, alt, n, reps=20):
         flush.add_(1)
         ev[0].record()
         for i in range(7):
-            run(K, parts(n), alt and (i & 1) == 1, o, p)
+            run(K, alt and (i & 1) == 1, o, p)
         ev[1].record()
         torch.cuda.synchronize()
         if r >= 3:
@@ -82,8 +75,7 @@ def chain_ms(K, alt, n, reps=20):
 
 
 for K in (1, 4):
-    res = {(alt, n): chain_ms(K, alt, n) for alt in (False, True) for n in (1, 2, 4)}
+    res = {alt: chain_ms(K, alt) for alt in (False, True)}
     print(f"[markov] K {K} · µs a step (7-step chain, warm launches, cold L2 at the chain's start): " +
-          " · ".join(f"{'alternating' if alt else 'forwards'} {n} part(s) {v:.1f}" for (alt, n), v in res.items()),
-          flush=True)
+          " · ".join(f"{'alternating' if alt else 'forwards'} {v:.1f}" for alt, v in res.items()), flush=True)
 print(f"[markov] all: {'PASS' if ok else 'FAIL'}", flush=True)

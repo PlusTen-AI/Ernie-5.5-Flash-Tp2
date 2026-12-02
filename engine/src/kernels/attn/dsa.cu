@@ -6,6 +6,7 @@
 #include "core/log.h"
 #include "kernels/attn/attn_common.cuh"
 #include "kernels/gemm/mma.cuh"
+#include "kernels/latent/flat.cuh"  // the base attention (dsa_attn)
 #include "core/step_kind.h"
 #include "model/patches.h"
 
@@ -389,7 +390,7 @@ __global__ void __launch_bounds__(512) k_topk(const RowMeta* __restrict__ meta, 
 // expanded once) — k_idx_logits' loads, MMA chains, head sums and order per key on the row's own candidates (local rows:
 // its select's list, or every own candidate when they are ≤ kIdxTop), so the logits are bit for bit the ones its select
 // compared
-// small (P240, after P153's records): only the rows with ≤ kIdxTop own candidates
+// small (P2107, after P2105's records): only the rows with ≤ kIdxTop own candidates
 template <int TPC>
 __global__ void __launch_bounds__(128) k_dsa_cand(const uint8_t* __restrict__ qf4, const uint8_t* __restrict__ qs,
                                                   const float* __restrict__ wts, const RowMeta* __restrict__ meta,
@@ -652,184 +653,56 @@ __global__ void __launch_bounds__(64) k_merge_v(const bf16* v0, long ldv0, const
       make_uint2(pack_bf16x2(__fdiv_rn(y[0], den), __fdiv_rn(y[1], den)), pack_bf16x2(__fdiv_rn(y[2], den), __fdiv_rn(y[3], den)));
 }
 
-// P140 dsa_sel_split: k_topk's (P046's, P091's) list entries kIdxTop … and count of row r — one CTA of kWindow threads
-static_assert(kWindow == 128, "k_select_tail: one thread per window entry");
-__global__ void __launch_bounds__(128) k_select_tail(const RowMeta* __restrict__ meta, int* list, int* cnt) {
-  const int r = blockIdx.x, tid = threadIdx.x;
-  const int p = meta[r].pos, ncand = p - kWindow + 1;
-  int* out = list + (size_t)r * kMaxKeys;
-  if (ncand <= kIdxTop) {
-    for (int i = kIdxTop + tid; i <= p; i += kWindow) out[i] = i;
-    if (tid == 0) cnt[r] = p + 1;
-  } else {
-    out[kIdxTop + tid] = p - kWindow + 1 + tid;
-    if (tid == 0) cnt[r] = kIdxTop + kWindow;
+// ---- sparse MLA attention: the latent library's flat skeleton (kernels/latent/flat.cuh) with the DSA keys --------
+// Keys of row r: its list entries 0 … cnt − 1 (local cache rows, position order); 576 dims (kv_c 512 from e4m3 × the
+// fp32 scale of its 128-dim tile, exact in bf16; k_pe 64 bf16), scale 256^-0.5, the sink (or this rank's partial).
+struct DsaSrc {
+  struct Params {
+    const bf16* q;
+    const int* list;
+    const int* cnt;
+    const RowMeta* meta;
+    DsaCache c;
+  };
+  struct Row {
+    RowMeta mt;
+    int nk;
+    const int* lst;
+  };
+  static constexpr int kQk = kQK, kUnroll = 4;
+  __device__ __forceinline__ static Row row(const Params& P, int r) {
+    return {P.meta[r], P.cnt[r], P.list + (size_t)r * kMaxKeys};
   }
-}
-
-// ---- sparse MLA attention ----------------------------------------------------------------------------------------
-struct MlaSmem {
-  bf16 q[kLH][kQS];
-  bf16 k[kKT][kQS];
-  float s[kLH][kKT + 1];
-  bf16 p[kLH][kKT + 8];
-  float m[kLH], l[kLH], fac[kLH];
+  __device__ __forceinline__ static int nkeys(const Params& P, int r) { return P.cnt[r]; }
+  __device__ __forceinline__ static const bf16* q(const Params& P, int r) { return P.q + (size_t)r * kLH * kQK; }
+  __device__ __forceinline__ static float scale() { return 0.0625f; }  // 256^-0.5
+  // thread (key, part): kv_c dims 64·part …, k_pe dims 8·part …
+  __device__ __forceinline__ static void fill(const Params& P, const Row& rw, int key, int kend, int part, bf16* dst) {
+    if (key < kend) {
+      const uint8_t* row = P.c.mla + ((size_t)rw.mt.slot * P.c.ctx + rw.lst[key]) * kMR;
+      const float sc = reinterpret_cast<const float*>(row + kKvLora)[part >> 1];
+#pragma unroll
+      for (int j = 0; j < 64; j += 8) {
+        const uint2 u = *reinterpret_cast<const uint2*>(row + 64 * part + j);
+        float v[8];
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+          __nv_fp8_e4m3 a, b;
+          a.__x = (u.x >> (8 * e)) & 0xFF, b.__x = (u.y >> (8 * e)) & 0xFF;
+          v[e] = float(a) * sc, v[4 + e] = float(b) * sc;
+        }
+        store_bf16x8(dst + 64 * part + j, v);
+      }
+      *reinterpret_cast<uint4*>(dst + kKvLora + 8 * part) =
+          *reinterpret_cast<const uint4*>(row + kKvLora + 16 + 16 * part);
+    } else {
+      for (int j = 0; j < 64; j += 8) *reinterpret_cast<uint4*>(dst + 64 * part + j) = make_uint4(0, 0, 0, 0);
+      *reinterpret_cast<uint4*>(dst + kKvLora + 8 * part) = make_uint4(0, 0, 0, 0);
+    }
+  }
 };
-
-__global__ void __launch_bounds__(256) k_mla_attn(const bf16* __restrict__ q, const int* __restrict__ list,
-                                                  const int* __restrict__ cnt, const RowMeta* __restrict__ meta,
-                                                  DsaCache c, int row0, int nch, float* ws) {
-  extern __shared__ __align__(16) uint8_t smraw[];
-  MlaSmem& S = *reinterpret_cast<MlaSmem*>(smraw);
-  const int r = row0 + blockIdx.x, ch = blockIdx.y;
-  const RowMeta mt = meta[r];
-  const int nk = cnt[r], kbeg = ch * kChunk;
-  if (kbeg >= nk) return;
-  const int kend = min(nk, kbeg + kChunk);
-  const int* lst = list + (size_t)r * kMaxKeys;
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  for (int i = tid; i < kLH * kQK / 8; i += 256) {
-    const int h = i / (kQK / 8), c8 = i % (kQK / 8);
-    *reinterpret_cast<uint4*>(&S.q[h][c8 * 8]) = *reinterpret_cast<const uint4*>(q + ((size_t)r * kLH + h) * kQK + c8 * 8);
-  }
-  if (tid < kLH) S.m[tid] = -INFINITY, S.l[tid] = 0.f;
-  float o[2][8][4];
-#pragma unroll
-  for (int a = 0; a < 2; a++)
-#pragma unroll
-    for (int b = 0; b < 8; b++) o[a][b][0] = o[a][b][1] = o[a][b][2] = o[a][b][3] = 0.f;
-  const float scale = 0.0625f;  // 256^-0.5
-  for (int k0 = kbeg; k0 < kend; k0 += kKT) {
-    __syncthreads();
-    {  // thread (key tid/8, part tid%8): kv_c dims 64·part …, k_pe dims 8·part …
-      const int kk = tid >> 3, part = tid & 7, key = k0 + kk;
-      bf16* dst = S.k[kk];
-      if (key < kend) {
-        const uint8_t* row = c.mla + ((size_t)mt.slot * c.ctx + lst[key]) * kMR;
-        const float sc = reinterpret_cast<const float*>(row + kKvLora)[part >> 1];
-#pragma unroll
-        for (int j = 0; j < 64; j += 8) {
-          const uint2 u = *reinterpret_cast<const uint2*>(row + 64 * part + j);
-          float v[8];
-#pragma unroll
-          for (int e = 0; e < 4; e++) {
-            __nv_fp8_e4m3 a, b;
-            a.__x = (u.x >> (8 * e)) & 0xFF, b.__x = (u.y >> (8 * e)) & 0xFF;
-            v[e] = float(a) * sc, v[4 + e] = float(b) * sc;
-          }
-          store_bf16x8(dst + 64 * part + j, v);
-        }
-        *reinterpret_cast<uint4*>(dst + kKvLora + 8 * part) =
-            *reinterpret_cast<const uint4*>(row + kKvLora + 16 + 16 * part);
-      } else {
-        for (int j = 0; j < 64; j += 8) *reinterpret_cast<uint4*>(dst + 64 * part + j) = make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(dst + kKvLora + 8 * part) = make_uint4(0, 0, 0, 0);
-      }
-    }
-    __syncthreads();
-    {
-      const int mt16 = warp >> 2, nt8 = warp & 3;
-      float sacc[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll 4
-      for (int kk = 0; kk < kQK / 16; kk++) {
-        uint32_t a0, a1, a2, a3, b0, b1;
-        ldsm_x4(a0, a1, a2, a3, &S.q[16 * mt16 + (lane & 15)][16 * kk + (lane >> 4) * 8]);
-        ldsm_x2(b0, b1, &S.k[8 * nt8 + (lane & 7)][16 * kk + ((lane >> 3) & 1) * 8]);
-        mma_bf16(sacc, a0, a1, a2, a3, b0, b1);
-      }
-      const int g = lane >> 2, t = lane & 3;
-#pragma unroll
-      for (int i = 0; i < 4; i++) {
-        const int h = 16 * mt16 + g + (i >= 2 ? 8 : 0), kk = 8 * nt8 + 2 * t + (i & 1);
-        S.s[h][kk] = k0 + kk < kend ? sacc[i] * scale : -INFINITY;
-      }
-    }
-    __syncthreads();
-    if (tid < kLH) {
-      const int h = tid;
-      float mx = S.m[h];
-      for (int j = 0; j < kKT; j++) mx = fmaxf(mx, S.s[h][j]);
-      const float f = expf(S.m[h] - mx);
-      float sum = 0.f;
-      for (int j = 0; j < kKT; j++) {
-        const float e = expf(S.s[h][j] - mx);
-        sum += e;
-        S.p[h][j] = __float2bfloat16_rn(e);
-      }
-      S.l[h] = S.l[h] * f + sum;
-      S.m[h] = mx;
-      S.fac[h] = f;
-    }
-    __syncthreads();
-    {
-      const int g = lane >> 2;
-#pragma unroll
-      for (int a = 0; a < 2; a++) {
-        const float f0 = S.fac[16 * a + g], f1 = S.fac[16 * a + g + 8];
-#pragma unroll
-        for (int b = 0; b < 8; b++) o[a][b][0] *= f0, o[a][b][1] *= f0, o[a][b][2] *= f1, o[a][b][3] *= f1;
-      }
-#pragma unroll
-      for (int ks = 0; ks < kKT / 16; ks++)
-#pragma unroll
-        for (int a = 0; a < 2; a++) {
-          uint32_t a0, a1, a2, a3;
-          ldsm_x4(a0, a1, a2, a3, &S.p[16 * a + (lane & 15)][16 * ks + (lane >> 4) * 8]);
-#pragma unroll
-          for (int b = 0; b < 8; b++) {
-            uint32_t b0, b1;
-            ldsm_x2_t(b0, b1, &S.k[16 * ks + (lane & 15)][64 * warp + 8 * b]);
-            mma_bf16(o[a][b], a0, a1, a2, a3, b0, b1);
-          }
-        }
-    }
-  }
-  __syncthreads();
-  float* w = ws + ((size_t)blockIdx.x * nch + ch) * (2 * kLH + kLH * kKvLora);
-  if (tid < kLH) w[tid] = S.m[tid], w[kLH + tid] = S.l[tid];
-  float* wo = w + 2 * kLH;
-  const int g = lane >> 2, t = lane & 3;
-#pragma unroll
-  for (int a = 0; a < 2; a++)
-#pragma unroll
-    for (int b = 0; b < 8; b++) {
-      const int h0 = 16 * a + g, d = 64 * warp + 8 * b + 2 * t;
-      wo[h0 * kKvLora + d] = o[a][b][0], wo[h0 * kKvLora + d + 1] = o[a][b][1];
-      wo[(h0 + 8) * kKvLora + d] = o[a][b][2], wo[(h0 + 8) * kKvLora + d + 1] = o[a][b][3];
-    }
-}
-
-__global__ void __launch_bounds__(256) k_mla_merge(const int* __restrict__ cnt, const float* __restrict__ sink,
-                                                   int row0, int nch, const float* __restrict__ ws, bf16* o, DsaPart P) {
-  const int r = row0 + blockIdx.x, tid = threadIdx.x, h = tid >> 3, part = tid & 7;
-  const int n = (cnt[r] + kChunk - 1) / kChunk;
-  const bool fin = !P.f32 && !P.o;  // final (with the sink) or this rank's partial (DsaPart)
-  if (!fin && n == 0) return;
-  const size_t stride = 2 * kLH + kLH * kKvLora;
-  const float* w = ws + (size_t)blockIdx.x * nch * stride;
-  float M = fin ? sink[h] : -INFINITY;
-  for (int c = 0; c < n; c++) M = fmaxf(M, w[c * stride + h]);
-  float den = 0.f;
-  for (int c = 0; c < n; c++) den += expf(w[c * stride + h] - M) * w[c * stride + kLH + h];
-  if (fin) den += expf(sink[h] - M);
-  float* sl = P.f32 ? P.f32 + (size_t)r * kDsaSlab : nullptr;
-  if (part == 0 && sl) sl[h] = M, sl[kLH + h] = den;
-  if (part == 0 && P.lse) P.lse[(size_t)r * P.ldl + h] = M + logf(den);
-  for (int d = part * 64; d < part * 64 + 64; d += 2) {
-    float a = 0.f, b = 0.f;
-    for (int c = 0; c < n; c++) {
-      const float f = expf(w[c * stride + h] - M);
-      const float* x = w + c * stride + 2 * kLH + h * kKvLora + d;
-      a += f * x[0], b += f * x[1];
-    }
-    if (sl) {
-      sl[2 * kLH + h * kKvLora + d] = a, sl[2 * kLH + h * kKvLora + d + 1] = b;
-      continue;
-    }
-    bf16* dst = P.o ? P.o + (size_t)r * P.ldo + h * kKvLora + d : o + ((size_t)r * kLH + h) * kKvLora + d;
-    *reinterpret_cast<uint32_t*>(dst) = pack_bf16x2(__fdiv_rn(a, den), __fdiv_rn(b, den));
-  }
-}
+static_assert(kLH == latent::flat::kH && kChunk == latent::flat::kChunk && kKT == latent::flat::kKT &&
+              kKvLora == latent::flat::kV && kDsaSlab == latent::flat::kSlab, "DSA's base attention is the flat skeleton's shape");
 
 // o' = bf16(o + V z), y = bf16(o' · gate): grid (M, 32), 256 threads = dims
 __global__ void k_vha_gate(const bf16* __restrict__ o, const float* __restrict__ z, const float* __restrict__ V,
@@ -843,18 +716,18 @@ __global__ void k_vha_gate(const bf16* __restrict__ o, const float* __restrict__
   y[i] = __float2bfloat16_rn(v * __bfloat162float(gate[i]));
 }
 
-#include "kernels/attn/p045_attn.cuh"  // P045 dsa_attn_fast
-#include "kernels/attn/p046_select.cuh"  // P046 dsa_select_fast
-#include "kernels/attn/p047_vha.cuh"     // P047 dsa_vha_fast
-#include "kernels/attn/p048_bmm.cuh"     // P048 dsa_bmm_dec
-#include "kernels/attn/p071_dsa_ws.cuh"   // P071 dsa_attn_ws
-#include "kernels/attn/p073_bmm_f8.cuh"   // P073 dsa_bmm_f8
-#include "kernels/attn/p091_select_pf.cuh"  // P091 dsa_select_pf
-#include "kernels/attn/p092_attn_pf.cuh"    // P092 dsa_attn_pf
-#include "kernels/attn/p093_bmm_pf.cuh"     // P093 dsa_bmm_pf
-#include "kernels/attn/p110_attn_ep.cuh"    // P110 dsa_attn_ep
-#include "kernels/attn/p153_select_long.cuh"  // P153 dsa_select_long
-#include "kernels/attn/p242_vha_q.cuh"        // P242 dsa_vha_q
+#include "kernels/attn/p045_attn.cuh"  // P2002 dsa_attn_fast
+#include "kernels/attn/p046_select.cuh"  // P2100 dsa_select_fast
+#include "kernels/attn/p047_vha.cuh"     // P2203 dsa_vha_fast
+#include "kernels/attn/p048_bmm.cuh"     // P2003 dsa_bmm_dec
+#include "kernels/attn/p071_dsa_ws.cuh"   // P2005 dsa_attn_ws
+#include "kernels/attn/p073_bmm_f8.cuh"   // P2006 dsa_bmm_f8
+#include "kernels/attn/p091_select_pf.cuh"  // P2101 dsa_select_pf
+#include "kernels/attn/p092_attn_pf.cuh"    // P2008 dsa_attn_pf
+#include "kernels/attn/p093_bmm_pf.cuh"     // P2009 dsa_bmm_pf
+#include "kernels/attn/p110_attn_ep.cuh"    // P2010 dsa_attn_ep
+#include "kernels/attn/p153_select_long.cuh"  // P2105 dsa_select_long
+#include "kernels/attn/p242_vha_q.cuh"        // P1018 dsa_vha_q
 
 }  // namespace
 
@@ -890,9 +763,9 @@ bool dsa_bmm_f8(const bf16* x, long xm, long xh, const uint8_t* w8, const float*
 
 void dsa_idx_prep(const bf16* kw, const bf16* qi, const bf16* knw, const bf16* knb, const RowMeta* meta,
                   const float* inv8, int M, DsaCache c, uint8_t* qf4, uint8_t* qs, float* wts, cudaStream_t s,
-                  bool q, int ldqi) {
+                  int ldqi) {
   if (M <= 0) return;
-  k_idx_prep<<<dim3(M, q ? 65 : 1), 128, 0, s>>>(kw, qi, knw, knb, meta, inv8, c, qf4, qs, wts, ldqi);  // (y = 0: K, weights)
+  k_idx_prep<<<dim3(M, 65), 128, 0, s>>>(kw, qi, knw, knb, meta, inv8, c, qf4, qs, wts, ldqi);  // (y = 0: K, weights)
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -900,11 +773,11 @@ int dsa_select(const uint8_t* qf4, const uint8_t* qs, const float* wts, const Ro
                int max_pos, int* list, int* cnt, float* ws, size_t ws_bytes, cudaStream_t s, DsaCand* cand,
                const RowMeta* gmeta) {
   if (M <= 0) return 0;
-  // P240 dsa_sel_rec: the prefill selects (P091 / P153) write the selection records themselves
+  // P2107 dsa_sel_rec: the prefill selects (P2101 / P2105) write the selection records themselves
   DsaCand* rec = cand && gmeta && c.split && patch::on(patch::dsa_sel_rec) ? cand : nullptr;
   if (patch::on(patch::dsa_select_long) && p153::run(qf4, qs, wts, meta, c, M, max_pos, list, cnt, ws, ws_bytes, s, rec))
     return rec ? 2 : 0;
-  // P221 dsa_sel_v32: a decode / verify step's 17 … 64 rows on P046 with 1024-key splits (P091 / P046's rpc 8 × 4096:
+  // P2106 dsa_sel_v32: a decode / verify step's 17 … 64 rows on P2100 with 1024-key splits (P2101 / P2100's rpc 8 × 4096:
   // 12 CTAs at 4 × 8 rows and 9.6K candidates); the same lists
   if (patch::on(patch::dsa_select_pf) && !p046::v32(M) &&
       p091::run(qf4, qs, wts, meta, c, M, max_pos, list, cnt, ws, ws_bytes, s, gmeta, rec))
@@ -926,13 +799,7 @@ int dsa_select(const uint8_t* qf4, const uint8_t* qs, const float* wts, const Ro
   return 0;
 }
 
-void dsa_select_cfg(int rpc, int kr) { p046::g_rpc = rpc, p046::g_kr = kr; }  // tests: P046's grid forced (0: rule)
-
-void dsa_select_tail(const RowMeta* meta, int M, int* list, int* cnt, cudaStream_t s) {
-  if (M <= 0) return;
-  k_select_tail<<<M, kWindow, 0, s>>>(meta, list, cnt);
-  CUDA_CHECK(cudaGetLastError());
-}
+void dsa_select_cfg(int rpc, int kr) { p046::g_rpc = rpc, p046::g_kr = kr; }  // tests: P2100's grid forced (0: rule)
 
 void dsa_attn(const bf16* q576, const int* list, const int* cnt, const RowMeta* meta, DsaCache c, const float* sink,
               int M, int max_keys, bf16* olat, float* ws, size_t ws_bytes, cudaStream_t s, const DsaPart* part) {
@@ -964,16 +831,19 @@ void dsa_attn(const bf16* q576, const int* list, const int* cnt, const RowMeta* 
   const size_t per_row = (size_t)nch * (2 * kLH + kLH * kKvLora) * 4;
   const int pass = int(std::min<size_t>(M, ws_bytes / per_row));
   if (pass < 1) qlog::fail("dsa", "attention workspace too small");
+  constexpr int smem = int(sizeof(latent::flat::Smem<DsaSrc::kQk>));
   static bool attr = false;
   if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(k_mla_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(MlaSmem))));
+    CUDA_CHECK(cudaFuncSetAttribute(latent::k_flat<DsaSrc>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     attr = true;
   }
+  const DsaSrc::Params A{q576, list, cnt, meta, c};
+  const latent::flat::Out out{P.f32, P.o, P.lse, P.ldo, P.ldl};
   for (int r0 = 0; r0 < M; r0 += pass) {
     const int n = std::min(pass, M - r0);
-    k_mla_attn<<<dim3(n, nch), 256, sizeof(MlaSmem), s>>>(q576, list, cnt, meta, c, r0, nch, ws);
+    latent::k_flat<DsaSrc><<<dim3(n, nch), 256, smem, s>>>(A, r0, nch, ws);
     CUDA_CHECK(cudaGetLastError());
-    k_mla_merge<<<n, 256, 0, s>>>(cnt, sink, r0, nch, ws, olat, P);
+    latent::k_flat_merge<DsaSrc><<<n, 256, 0, s>>>(A, sink, r0, nch, ws, olat, out);
     CUDA_CHECK(cudaGetLastError());
   }
 }

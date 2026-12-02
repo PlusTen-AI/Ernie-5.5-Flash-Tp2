@@ -5,7 +5,7 @@ TP2 (both ranks the same calls; rank 0 prints and saves):
   tools/tp2.sh pfchk python3 /work/src/engine/tests/pf_check.py [--prompts /work/results/ref/v3/prompts.json]
 One long prompt on slot 0 (prompts.json's "long", tools/ref/prompts.py --long; else doc_long + en_tools repeated to
 --len tokens), logits at probe rows — 0, 1, every 2048 bound ± 1, every 1024th row from 114,688 (HCA rows with ≥ 5 key
-chunks: where the base takes P150 / P172), the last row — plus each step's last row. Per state of the prefill-rule
+chunks: where the base takes P2011 / P2012), the last row — plus each step's last row. Per state of the prefill-rule
 patches (--states on,off: "on" is the check, "off" the control that the base holds the same):
   c8192   chunks of 8192 (the server's); P146 checkpoints at --ck (a chunk end) and at the prompt's end
   rest    the --ck checkpoint restored, the rest read as 1 row (a 1-row prefill chunk: the prefill kernels), 2047,

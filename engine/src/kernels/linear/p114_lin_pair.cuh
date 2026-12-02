@@ -1,8 +1,8 @@
-// p114_lin_pair.cuh — the decode linear (M ≤ 32; P193: ≤ 64) for small grids: P114 lin_pair, P115 lin_small, P165
-// lin_small2 and P193 lin_small64. Included by linear.cu inside its anonymous namespace (Fmt, cp16, cp16z, cp_commit,
+// p114_lin_pair.cuh — the decode linear (M ≤ 32; P772: ≤ 64) for small grids: P114 lin_pair, P115 lin_small, P165
+// lin_small2 and P772 lin_small64. Included by linear.cu inside its anonymous namespace (Fmt, cp16, cp16z, cp_commit,
 // cp_wait, mma, p013). The base lin_kernel stays and runs whenever both switches are off or a call is not covered here.
 //
-//   · P114 lin_pair: the P078 column halves of the router (r0h, r1h) and of the compressor (cvh, cgh) — two views
+//   · P114 lin_pair: the P700 column halves of the router (r0h, r1h) and of the compressor (cvh, cgh) — two views
 //     of one Lin, same K and split — as one launch (lin_forward_f32_pair): the parts' row blocks side by side in one
 //     grid, each storing to its own output. The second half streams with the first instead of behind its launch (P061
 //     lets it start early, but its griddepcontrol.wait holds its pipeline until the first has ended).
@@ -19,7 +19,7 @@
 //   · P671 lin_parts: up to kParts Lins of one K and split, each with its own input (lin_forward_parts: e.g. a block's
 //     small projections of one x, then their second stages on the first stages' outputs) as one launch — the parts'
 //     row blocks side by side, each warp staging its own part's x; up to two waves of lin_kernel's CTAs.
-//   · P193 lin_small64: the same kernels (P115 / P165 and P114's pairs; not P671's parts) up to 64 rows (≤ 8 n8 tiles of
+//   · P772 lin_small64: the same kernels (P115 / P165 and P114's pairs; not P671's parts) up to 64 rows (≤ 8 n8 tiles of
 //     rows, verify / draft steps of 5–8 sequences) instead of lin_kernel there — the same per-warp chains (an MMA column
 //     is one row's chain). Off: ≤ 32 rows, as before.
 //
@@ -253,7 +253,7 @@ void set_smem(std::integer_sequence<int, I...>) {
   (set_smem1<FMT, I + 1, false, CK>(), ...);
 }
 void init() {
-  constexpr auto nts = std::make_integer_sequence<int, 8>{};  // NT 1 … 8 (P193: up to 64 rows)
+  constexpr auto nts = std::make_integer_sequence<int, 8>{};  // NT 1 … 8 (P772: up to 64 rows)
   set_smem<kPack12, 4>(nts), set_smem<kPack12, 2>(nts), set_smem<WMat::BF16, 2>(nts);
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
@@ -285,7 +285,7 @@ inline int warps_of(const Lin* const* Ls, int n) {
   return 4;
 }
 
-// rows takes() allows: 32, or 64 with P193 lin_small64
+// rows takes() allows: 32, or 64 with P772 lin_small64
 inline int max_rows() { return patch::on(patch::lin_small64) ? 64 : 32; }
 
 // may these Lins (same x) run here as one launch at M rows? same format route, K, split; ≤ max_rows() rows; one wave
@@ -344,7 +344,7 @@ void forward_parts_x(const Lin* const* Ls, void* const* ys, const int* ldy, cons
     case 2: return go(std::integral_constant<int, 2>{});
     case 3: return go(std::integral_constant<int, 3>{});
     case 4: return go(std::integral_constant<int, 4>{});
-    case 5: return go(std::integral_constant<int, 5>{});  // 33 … 64 rows: P193 lin_small64 (takes())
+    case 5: return go(std::integral_constant<int, 5>{});  // 33 … 64 rows: P772 lin_small64 (takes())
     case 6: return go(std::integral_constant<int, 6>{});
     case 7: return go(std::integral_constant<int, 7>{});
     default: return go(std::integral_constant<int, 8>{});

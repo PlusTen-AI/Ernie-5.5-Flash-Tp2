@@ -21,7 +21,7 @@ MXFP4 kernels, DSpark speculative decoding, two-rail RDMA between the Sparks. No
 
 ```
 ┌─────────────────────────────────────────────────────────────┬────────────────────────────┐
-│ ERNIE 5.5 Flash on 2x DGX Spark · 131K-token agent context  │                 plus 1.0.0 │
+│ ERNIE 5.5 Flash on 2x DGX Spark · 131K-token agent context  │                 plus 1.1.0 │
 ├─────────────────────────────────────────────────────────────┼────────────────────────────┤
 │ one agent writing                                           │                 58.6 tok/s │
 │   code · JSON · counting                                    │         70 · 70 · 97 tok/s │
@@ -48,7 +48,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.0.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.1.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves the [`ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) checkpoint (`de3ffd3e`)
 at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. The weights
 run as Baidu ships them: block FP8 linears and MXFP4 routed experts (W4A8), FP8 KV caches, an FP4 indexer. Rank 0
@@ -308,34 +308,34 @@ looks like a special token is encoded as text, so only the template's own marker
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 112 numbered patches, one line each, 98 on by
-default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
-arithmetic must be bitwise equal to the base (patch_check); the DSpark ones change only the drafts or how many are
-verified, never the output distribution. The one exception is the prefill rule: a prefill kernel (P210) may sum in its
-own order, keeping the reference's rounding points, determinism and batch / chunk invariance, and passes the reference
-gate at the noise floor instead; decode, verify and draft steps keep their bits, and a step's kind, not its size,
-chooses the kernel.
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 101 numbered patches, one line each, 98 on by
+default. Numbers are one list across the plus engines (common 1–999, formats 1000s, blocks 2000s, drafters 3000s,
+model-only 4000s); each renumbered line of patches.def ends with its earlier number (was P…). The base implementation
+always stays; a patch adds a variant and has an off switch. A patch that changes arithmetic must be bitwise equal to
+the base (patch_check); the DSpark ones change only the drafts or how many are verified, never the output distribution.
+The one exception is the prefill rule: a prefill kernel (P2014) may sum in its own order, keeping the reference's
+rounding points, determinism and batch / chunk invariance, and passes the reference gate at the noise floor instead;
+decode, verify and draft steps keep their bits, and a step's kind, not its size, chooses the kernel.
 
 | Patches | What they do |
 | --- | --- |
-| 1–19 | Two-rail RDMA all-reduce, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, block verification, sampling from each vocabulary half's top-64 |
-| 30–37 | FP8 block GEMMs for decode and prefill, fused activation quantization, PDL launches; MoE W4A8 decode and prefill kernels, fast routing |
-| 40–51 | HCA attention, compressor and VHA; DSA attention, indexer select and W_UK / W_UV; mHC kernels |
-| 60–79 | Fusions around the GEMMs, the decode MoE as one persistent launch, prefill in lanes with async all-reduces, RDMA all-gathers, split weights for small steps |
-| 80–83 | DSpark draft: lm_head and Markov weights as low-precision copies (drafts only) |
-| 86–110 | Prefill: MoE combine, HCA / DSA prefill attention, sequence-parallel residual, attention output by all-to-all, 128×128 FP8 tiles, mHC prefill |
-| 114–125 | Decode linears, the RDMA small-call path, the DSpark confidence gate and caps, the KV pool |
-| 129–143 | DSpark draft attention and Markov chain, copy-engine staging, the shared expert sequence-parallel, the indexer split across ranks, the joint verify length |
-| 146–153 | Prefix checkpoints; long-context HCA attention and indexer select |
-| 160–180 | The sampled draft pass, mHC on verify steps, copy drafts, long-context HCA rescheduled, a zero-copy attention exchange |
-| 190–200 | Verify / draft steps of 5–16 sequences: the one-launch MoE, split weights, mHC, router / compressor and FP8 GEMMs at 33 … 128 rows |
-| 210 | Prefill HCA attention as one online softmax over a row's keys (the prefill rule) |
-| 220–221 | 4-sequence verify steps: the large FP8 shapes at 17 … 32 rows, the DSA select of 17 … 64 rows |
-| 240–242 | Prefill DSA under the position split: selection records, the next lane's selection ahead, o_proj's input quantized by the merge |
-| 380–382, 670–671 | The common layer's decode PDL, graph-ordered RDMA calls and grouped linears (off: ERNIE's step does not take these paths) |
+| 1–168 | The common layer: two-rail RDMA all-reduce, all-gathers, the small-call path and copy-engine staging, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, decode linears, block verification, sampling from each vocabulary half's top-64, prefill in lanes with async all-reduces, the KV pool, prefix checkpoints, copy drafts |
+| 261 | Sequence-parallel residual: the lanes' all-reduce as a reduce-scatter of two halves |
+| 380, 670–671 | The common layer's decode PDL and grouped linears (off: ERNIE's step does not take these paths) |
+| 700–707 | Split weights for small steps (up to 64 rows), the vocabulary-split embedding, attention output by all-to-all and its lane order, the shared expert sequence-parallel, a zero-copy attention exchange |
+| 770–772 | 12-bit copies of the attention projections and of lm_head only (no bf16 copy), small-step linears up to 64 rows |
+| 800–805 | Candidate records instead of logit all-gathers, the NVFP4 draft lm_head (drafts only), the DSpark confidence gate, caps and the joint verify length |
+| 1000–1018 | FP8 block GEMMs: decode and prefill kernels, 128×128 tiles and their epilogues, fused activation quantization and ops, PDL launches, several GEMMs of one input in one launch, verify-size shapes (17 … 128 rows), o_proj's input quantized by the VHA gate |
+| 2000–2014 | HCA and DSA attention: tensor-core and warp-specialized kernels for decode and prefill, W_UK / W_UV, long-context HCA; P2014 runs prefill HCA attention as one online softmax over a row's keys (the prefill rule) |
+| 2100–2107 | The DSA indexer select: decode, prefill, wide and long-context rows, verify steps of 17 … 64 rows, selection records |
+| 2200–2204 | The HCA compressor and VHA, the HCA chain in three launches |
+| 2400–2406 | mHC kernels for decode, verify (up to 64 rows) and prefill |
+| 2600, 2700–2705 | MoE W4A8: fast routing, decode and prefill kernels, combine in the down epilogue, the decode MoE as one persistent launch (up to 64 rows) |
+| 3100–3106 | DSpark draft: Markov weights as a low-precision copy, draft attention and chain, the sampled draft pass, draft q rows in place |
+| 4101 | Prefill DSA under the position split: the next lane's selection ahead |
 
-Off by default (measured, not faster here): 74, 80, 83, 132, 160, 163, 180, 194; retired (no effect under the KV
-position split): 140, 141; the common layer's paths ERNIE's step does not take: 380, 382, 670, 671.
+Off by default: the common layer's paths ERNIE's step does not take (380, 670, 671). Patches measured as noise or a
+loss with no use left were removed (the plus tree keeps their record).
 
 ## Layout
 

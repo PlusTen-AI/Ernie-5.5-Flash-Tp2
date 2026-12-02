@@ -5,7 +5,7 @@ Three conversations: a short Korean question (~100 tokens), an English tool-use 
 question (~3K: past the DSA indexer's 2,048 + 128 window, so its top-k really selects; 20+ HCA compressed entries).
 --long [N]: also "long", a question about this repository's own sources and docs (README, docs, engine/src, server,
 tools — sorted, each under a "=== path ===" line) cut to at most N tokens (default 139,264 = 17 × 8192): its rows past
-114,688 read ≥ 5 HCA key chunks (the base's long-context prefill kernels P150 / P172; the prefill-rule P210 takes
+114,688 read ≥ 5 HCA key chunks (the base's long-context prefill kernels P2011 / P2012; the prefill-rule P2014 takes
 every prefill row). Written once and kept (the sources change): --add puts only "long" into an existing <out.json>,
 its other prompts (and so their dumps) untouched."""
 import argparse

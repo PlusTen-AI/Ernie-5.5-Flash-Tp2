@@ -1,14 +1,14 @@
-// p089_hca_pre_pf.cuh — P089 hca_pre_pf: hca_pre at prefill sizes (M > 64). Included by hca.cu after
-// p042_hca_fuse.cuh (uses P044's shared-memory layout and its 8-lane KV-row store).
+// p089_hca_pre_pf.cuh — P2204 hca_pre_pf: hca_pre at prefill sizes (M > 64). Included by hca.cu after
+// p042_hca_fuse.cuh (uses P2202's shared-memory layout and its 8-lane KV-row store).
 //
-// The base pre stage (P042 k_pre) gives every row a 512-thread CTA; the few rows that close a group (one per 128 rows)
+// The base pre stage (P2201 k_pre) gives every row a 512-thread CTA; the few rows that close a group (one per 128 rows)
 // walk their group's 128 compressor rows three times with one load in flight per thread (0.07 / 0.12 ms at M = 1024 /
 // 4096, almost all of it those walks). Here: 8-CTA clusters, cluster y owns rows [128y, 128y + 128): every CTA writes
 // 16 of its KV rows (k_kv_rows), then the cluster finds the range's group-closing rows (meta, the same on all 8 CTAs) and
-// runs P044's compressor on each — CTA x owns dims 64x …, stages the group's 128 scores / kv of its dims in shared
+// runs P2202's compressor on each — CTA x owns dims 64x …, stages the group's 128 scores / kv of its dims in shared
 // memory (all loads in flight), keeps every per-dim chain of the base in order (max, Σ expf sequential, Σ (e / sum) · kv
 // sequential), the 16 RMS warp sums meet in L2 behind one cluster barrier, then CTA x writes its 64 dims of the entry.
-// Same bits as k_compress / k_kv_rows (P044's arithmetic, checked there against the base).
+// Same bits as k_compress / k_kv_rows (P2202's arithmetic, checked there against the base).
 #pragma once
 
 namespace e55 {

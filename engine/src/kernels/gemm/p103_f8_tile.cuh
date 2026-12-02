@@ -1,5 +1,5 @@
-// p103_f8_tile.cuh — P103 f8_tile: the FP8 block GEMM for prefill (M ≥ 256), selected by patch::on(f8_tile) before
-// P031; P104 f8_tile_epi: P060's epilogues (σ, + e, the MXFP8 copy) and z ⊙ gate → the next GEMM's FP8 activation
+// p103_f8_tile.cuh — P1007 f8_tile: the FP8 block GEMM for prefill (M ≥ 256), selected by patch::on(f8_tile) before
+// P1001; P1008 f8_tile_epi: P1005's epilogues (σ, + e, the MXFP8 copy) and z ⊙ gate → the next GEMM's FP8 activation
 // (kEpiMulQ128) in this kernel's store instead of a k_epi / k_prep launch. Included by fp8.cu inside its anonymous
 // namespace after p031 (mma, cp_async from mma.cuh; ldsm_x4 from p031; sigmoid_bf16 / bf16r from p060).
 //
@@ -10,21 +10,21 @@
 // rounding; the epilogues are p060::k_epi's / k_prep's expressions on the same bf16 values (σ, h + e, amax over the
 // same 32 / 128 values, act_scale_e8, quant_e4m3). Only the schedule differs:
 //   · CTA tile 128 weight rows × 128 tokens, 4 warps as 2 × 2 with a 64 × 64 warp tile (4 × 8 MMA tiles: each A
-//     fragment used 8 times, each B fragment 4 times from registers), 2 CTAs per SM — half P031's shared / L2 bytes
+//     fragment used 8 times, each B fragment 4 times from registers), 2 CTAs per SM — half P1001's shared / L2 bytes
 //     per MMA (Pico's prefill tile, DeepSeekV4.1-Flash-Pico kernels/prefill.cu, MIT: the idea, not its code);
 //   · a K split of 2 as a thread-block cluster: CTA z of the cluster runs chain z of the same tile; the other rank
 //     passes its half of the partial tile through L2 (the caller's workspace, discarded after use) to the owner warps,
 //     which add in split order (p0 + p1; fp32 addition is commutative, so p0 + p_1 on either rank is the base's sum) —
 //     no 128-register running sum, and twice the CTAs to fill the GPU at small M. (The code takes any S; split 4 stays
-//     on P031: its 3 partial quarter tiles a CTA through L2 cost more than the larger tile saves — qkv M = 1024
+//     on P1001: its 3 partial quarter tiles a CTA through L2 cost more than the larger tile saves — qkv M = 1024
 //     0.109 → 0.122 ms measured; DSMEM instead of L2 measured ~80 GB/s);
 //   · both operands through a 3-stage cp.async pipeline, 64 k bytes a stage (weights 8 tiles × 2 k32 blocks as
 //     packed, tokens [128][64 B] XOR-swizzled for ldmatrix); the scales as 32-bit words of four k128 groups, staged
 //     per 512 k beside the pipeline and held in registers for those 8 stages;
-//   · programmatic launch (P033 f8_pdl): the first weight stages are requested before griddepcontrol.wait, the
+//   · programmatic launch (P1003 f8_pdl): the first weight stages are requested before griddepcontrol.wait, the
 //     activation after it; grouped raster (8 token tiles sweep the weight tiles: activations reused from L2);
-//     P105 f8_tile_chain (late): the wait after the main loop instead — for sibling GEMMs on one activation;
-//   · epilogue per owner warp through shared memory, 16-byte coalesced stores, the P104 op on the way out.
+//     P1009 f8_tile_chain (late): the wait after the main loop instead — for sibling GEMMs on one activation;
+//   · epilogue per owner warp through shared memory, 16-byte coalesced stores, the P1008 op on the way out.
 #pragma once
 
 namespace p103 {
@@ -51,7 +51,7 @@ struct Args {
   int M, NT, MT;  // NT weight-row tiles of 128, MT token tiles of 128
   void* y;        // may be null with kEpiMulQ128 (only the FP8 copy is wanted)
   int ldy;
-  int epi;        // F8Epi (P104); kEpiNone without it
+  int epi;        // F8Epi (P1008); kEpiNone without it
   const bf16* e;  // kEpiAdd: + e; kEpiMulQ128: ⊙ e
   int lde;
   uint8_t* q;     // kEpiQ32 / kEpiMulQ128: e4m3 [M][ldq], scales [M][ldq / group]
@@ -59,13 +59,10 @@ struct Args {
   int ldq;
   bool vec, evec;  // y / e rows 16-byte aligned
   float* ws32;     // split > 1: the partials' exchange, ≥ ws_bytes()
-  bool late;       // P105 f8_tile_chain: griddepcontrol.wait after the main loop instead of before the activation
+  bool late;       // P1009 f8_tile_chain: griddepcontrol.wait after the main loop instead of before the activation
 };
 
-__device__ __forceinline__ void cp_async4(void* smem, const void* gmem, bool ok) {
-  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(s), "l"(gmem), "r"(ok ? 4 : 0));
-}
+__device__ __forceinline__ void cp_async4(void* smem, const void* gmem, bool ok) { gk::cp4(smem, gmem, ok); }
 
 // the token half's two warps (named barriers 1 / 2 by immediate: a barrier id in a register makes ptxas reserve all
 // 16, one CTA per SM)
@@ -196,7 +193,7 @@ __global__ void __launch_bounds__(NTH, 2) k_tile(Args a) {
   }
   cp_async_wait<0>();
   __syncthreads();
-  // P105: a sibling GEMM on the previous one's activation (nothing of it read or written) ran its main loop under the
+  // P1009: a sibling GEMM on the previous one's activation (nothing of it read or written) ran its main loop under the
   // previous GEMM's last wave; it waits here, before its first write, so it cannot complete before its predecessor
   if (a.late) asm volatile("griddepcontrol.wait;\n" ::: "memory");
 
@@ -391,7 +388,7 @@ void launch(const Args& a, cudaStream_t s) {
     at[na].val.clusterDim.x = S, at[na].val.clusterDim.y = 1, at[na].val.clusterDim.z = 1;
     na++;
   }
-  if (e55::patch::on(e55::patch::f8_pdl)) {  // P033: may start while the previous kernel runs (waits in the kernel)
+  if (e55::patch::on(e55::patch::f8_pdl)) {  // P1003: may start while the previous kernel runs (waits in the kernel)
     at[na].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[na].val.programmaticStreamSerializationAllowed = 1;
     na++;
@@ -415,13 +412,13 @@ inline bool ok(const F8Lin& L, int M, const F8Act& x, long gx, long gs, const fl
   if (x.ld % 512 || reinterpret_cast<uintptr_t>(x.q) % 16 || reinterpret_cast<uintptr_t>(x.s) % 4) return false;
   return gx % 16 == 0 && gs % 4 == 0;
 }
-// a plain GEMM (no P104 epilogue / P105 chain to keep) takes P103 unless split 2 with K ≤ 1024 below 2048 rows: 8 stages
-// a chain leave the L2 exchange too large a share (shared down 4096 × 1024: M = 512 / 1024 0.057 / 0.100 ms on P031,
-// 0.059 / 0.104 on P103; M = 2048 / 4096 0.215 / 0.426 → 0.206 / 0.405)
+// a plain GEMM (no P1008 epilogue / P1009 chain to keep) takes P1007 unless split 2 with K ≤ 1024 below 2048 rows: 8 stages
+// a chain leave the L2 exchange too large a share (shared down 4096 × 1024: M = 512 / 1024 0.057 / 0.100 ms on P1001,
+// 0.059 / 0.104 on P1007; M = 2048 / 4096 0.215 / 0.426 → 0.206 / 0.405)
 inline bool prefer(const F8Lin& L, int M) { return !(L.split == 2 && L.k <= 1024 && M < 2048); }
-// with P104's epilogue op (bf16 out): kEpiQ32 needs n % 32, kEpiMulQ128 n % 128 (the 128-row group in one CTA), the
+// with P1008's epilogue op (bf16 out): kEpiQ32 needs n % 32, kEpiMulQ128 n % 128 (the 128-row group in one CTA), the
 // ⊙ operand's rows 16-byte aligned. (fp8.cu takes kEpiMulQ128 only at M ≥ 2048: wo_a → o_proj measured 0.326 / 0.561
-// → 0.346 / 0.585 ms at M = 512 / 1024 against P103 + P060's k_prep, 1.135 / 2.235 → 1.111 / 2.135 at 2048 / 4096.)
+// → 0.346 / 0.585 ms at M = 512 / 1024 against P1007 + P1005's k_prep, 1.135 / 2.235 → 1.111 / 2.135 at 2048 / 4096.)
 inline bool epi_ok(const F8Lin& L, int epi, const bf16* e, int lde) {
   if (epi == kEpiQ32) return L.n % 32 == 0;
   if (epi == kEpiMulQ128)

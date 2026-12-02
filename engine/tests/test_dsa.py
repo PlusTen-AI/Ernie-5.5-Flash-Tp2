@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """test_dsa.py — the DSA attention chain (kernels/attn/dsa.cu: MLA cache rows, indexer prep, q_pe, W_UK / W_UV batched
-GEMMs, top-k selection, sparse MLA attention, VHA + gate) base vs patches P045–P048, on one real DSA layer's weights
+GEMMs, top-k selection, sparse MLA attention, VHA + gate) base vs patches P2002–P2003, on one real DSA layer's weights
 (kv_b_proj → W_UK / W_UV, softmax_offset sink, indexer k_norm, kv_a_layernorm, VHA V; rank 0) and realistic random rows
 at the real shapes; the caches' history filled through the base kernels.
   python3 engine/tests/test_dsa.py --model /models/ERNIE-5.5-Flash-Preview --table /work/cache/table.tsv
 First the DSA RoPE against vLLM's bf16 cos_sin_cache formula. Per shape: every output of the chain (caches, q576,
 selected key lists + counts, attention latent, W_UV output, gated output) compared bit for bit, then ms per stage
 base → patch (CUDA events, median; decode cold: L2 flushed before every run). Extra cases: ties (7 distinct indexer
-keys: the top-2048 boundary inside a run of equal logits) and wide key-scale spreads (P046's k32 fallback path)."""
+keys: the top-2048 boundary inside a run of equal logits) and wide key-scale spreads (P2100's k32 fallback path)."""
 import argparse
 import json
 import os
@@ -31,25 +31,21 @@ ap.add_argument("--base-only", action="store_true")
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--prefill", action="store_true",
                 help="session-5 prefill round, step 2: dsa_attn at M ∈ {1024, 2048} × chunk position ∈ {0, 16384, 49152}, "
-                     "current default → + P110: bitwise check, then ms")
+                     "current default → + P2010: bitwise check, then ms")
 ap.add_argument("--shapes", default="", help="--prefill subset, e.g. 1024@16384,2048@0")
 ap.add_argument("--wide", action="store_true",
-                help="session 6: P142 dsa_select_wide — dsa_select at ≥ 65536 candidates, P046 (P142 off) vs P091, "
+                help="session 6: P2104 dsa_select_wide — dsa_select at ≥ 65536 candidates, P2100 (P2104 off) vs P2101, "
                      "bitwise (random rows; one equal key everywhere and three distinct keys: the 32-bit count path), "
                      "then ms of 4096 rows at 131072")
-ap.add_argument("--split", action="store_true",
-                help="session 6: P140 / P141 as model.cc runs them on a P094 lane, both ranks emulated on one GPU (own "
-                     "rows' query side and select, the peer's first 2048 list entries copied, dsa_select_tail, the "
-                     "attention own rows then the peer's) against the whole lane, bitwise")
 ap.add_argument("--long", action="store_true",
-                help="session 6: P153 dsa_select_long — the k64 FP4 MMA's peak (pure MMA loop, dsa_peak.cu), then "
-                     "dsa_select of one 1024-row call at --sizes candidates (P153 off → on: ms, TFLOPS and ps a "
+                help="session 6: P2105 dsa_select_long — the k64 FP4 MMA's peak (pure MMA loop, dsa_peak.cu), then "
+                     "dsa_select of one 1024-row call at --sizes candidates (P2105 off → on: ms, TFLOPS and ps a "
                      "row·candidate of the logits work, lists + counts bitwise), dsa_attn of one 2048-row call at "
-                     "131072 / 1040000 (current), and P153's correctness cases (ties, wide spreads, two slots, row "
+                     "131072 / 1040000 (current), and P2105's correctness cases (ties, wide spreads, two slots, row "
                      "passes of a small workspace)")
 ap.add_argument("--verify", action="store_true",
-                help="P221 dsa_sel_v32 — dsa_select of verify steps (B sequences × 8 rows at ~9.6K, B = 3 / 4 / 8): "
-                     "today (P091 / P046 rpc 8 at ≥ 32 rows) vs P221 and P046's grid forced (rows a CTA × keys a "
+                help="P2106 dsa_sel_v32 — dsa_select of verify steps (B sequences × 8 rows at ~9.6K, B = 3 / 4 / 8): "
+                     "today (P2101 / P2100 rpc 8 at ≥ 32 rows) vs P2106 and P2100's grid forced (rows a CTA × keys a "
                      "split): lists + counts bitwise, then cold ms")
 ap.add_argument("--sizes", default="16384,131072,524288,1040000", help="--long: candidates of the first row")
 ap.add_argument("--no-peak", action="store_true")
@@ -80,7 +76,7 @@ def get(name):
 
 pre = f"model.layers.{a.layer}.self_attn."
 ix = pre + "core_attention.indexer."
-kvb8 = get(pre + "kv_b_proj.weight").view(torch.uint8)[:32 * 448].contiguous()  # rank 0's rows (P073)
+kvb8 = get(pre + "kv_b_proj.weight").view(torch.uint8)[:32 * 448].contiguous()  # rank 0's rows (P2006)
 kvs = get(pre + "kv_b_proj.weight_scale_inv").float()
 kvb = kvb8.view(torch.float8_e4m3fn).float()
 kvd = kvb * kvs.repeat_interleave(128, 0)[:kvb.shape[0]].repeat_interleave(128, 1)[:, :kvb.shape[1]]
@@ -92,7 +88,7 @@ W = dict(
     kvan=get(pre + "kv_a_layernorm.weight").float(),
     knw=get(ix + "k_norm.weight").bfloat16().contiguous(), knb=get(ix + "k_norm.bias").bfloat16().contiguous(),
     V=get(pre + "vha_postmix_V").float()[:32].contiguous(),
-    uk8=kvb8.view(32, 448, 512)[:, :192, :].transpose(1, 2).contiguous(),  # P073: [h][k_lat][i] e4m3 bytes
+    uk8=kvb8.view(32, 448, 512)[:, :192, :].transpose(1, 2).contiguous(),  # P2006: [h][k_lat][i] e4m3 bytes
     uv8=kvb8.view(32, 448, 512)[:, 192:, :].contiguous(),                  # [h][n][k_lat]
     kvs=kvs[:32 * 448 // 128].contiguous())
 assert torch.equal(W["wuk"].float(), kvd[:, :192, :].transpose(1, 2)), "kv_b_proj not exact in bf16"
@@ -260,12 +256,12 @@ CASES = [  # built lazily (history fill)
     ("ties M=4 ctx ~5000", [(0, 5000, 1), (1, 5001, 1), (2, 2300, 1), (3, 4100, 1)], dict(seed=2, ties=7)),
     ("spread M=4 ctx ~6000", [(0, 6000, 1), (1, 6001, 1), (2, 3000, 1), (3, 7000, 1)], dict(seed=5, kspread=4)),
     ("spread prefill 512 at 8192", [(0, 8192, 512)], dict(seed=6, kspread=3)),
-    ("ties prefill 512 at 8192", [(0, 8192, 512)], dict(seed=7, ties=600)),  # P091: equal keys inside its kept-aside set
-    ("ties7 prefill 256 at 4096", [(0, 4096, 256)], dict(seed=8, ties=7)),   # P091: too many equal keys → third pass
+    ("ties prefill 512 at 8192", [(0, 8192, 512)], dict(seed=7, ties=600)),  # P2101: equal keys inside its kept-aside set
+    ("ties7 prefill 256 at 4096", [(0, 4096, 256)], dict(seed=8, ties=7)),   # P2101: too many equal keys → third pass
     ("prefill 4096 at 0", [(0, 0, 4096)], dict(seed=3)),
     ("prefill 4096 at 16384", [(0, 16384, 4096)], dict(seed=4)),
 ]
-if a.prefill:  # session 5 step 2: P110 against the current default (every older patch at its default)
+if a.prefill:  # session 5 step 2: P2010 against the current default (every older patch at its default)
     NEWP = {"dsa_attn_ep": ("attn",)}
     TIMED = ("attn",)
 
@@ -304,7 +300,7 @@ if a.prefill:  # session 5 step 2: P110 against the current default (every older
     print("[dsa prefill]", "all OK" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 
-if a.wide:  # session 6: P142 dsa_select_wide (every other patch at its default; P153 off: it would take these calls)
+if a.wide:  # session 6: P2104 dsa_select_wide (every other patch at its default; P2105 off: it would take these calls)
     m.patch("dsa_select_long", False)
     ok = True
     for name, seqs, kw, timed in [("prefill 4096 at 131072", [(0, 131072, 4096)], dict(seed=31), True),
@@ -323,7 +319,7 @@ if a.wide:  # session 6: P142 dsa_select_wide (every other patch at its default;
             res[on] = (t["list"].clone(), t["cnt"].clone())
         same = torch.equal(res[0][0], res[1][0]) and torch.equal(res[0][1], res[1][1])
         ok &= same
-        line = f"[wide {name}] lists + counts " + ("bit-identical to P046's" if same else "DIFFER")
+        line = f"[wide {name}] lists + counts " + ("bit-identical to P2100's" if same else "DIFFER")
         if timed and not a.no_time:
             ms = {}
             for on in (False, True):
@@ -335,8 +331,8 @@ if a.wide:  # session 6: P142 dsa_select_wide (every other patch at its default;
     print("[dsa wide]", "all OK" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 
-if a.verify:  # P221 dsa_sel_v32 (every other patch at its default)
-    CFG = [("today", False, 0, 0), ("P221", True, 0, 0), ("rpc1 kr512", True, 1, 512), ("rpc1 kr1024", True, 1, 1024),
+if a.verify:  # P2106 dsa_sel_v32 (every other patch at its default)
+    CFG = [("today", False, 0, 0), ("P2106", True, 0, 0), ("rpc1 kr512", True, 1, 512), ("rpc1 kr1024", True, 1, 1024),
            ("rpc8 kr512", True, 8, 512), ("rpc8 kr1024", True, 8, 1024)]
     ok = True
     for B in (3, 4, 8):
@@ -366,50 +362,7 @@ if a.verify:  # P221 dsa_sel_v32 (every other patch at its default)
     print("[dsa verify]", "all OK" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 
-if a.split:  # session 6: P140 dsa_sel_split + P141 dsa_q_own (every patch at its default)
-    ok = True
-    for name, seqs in [("lane 2048 at 49152", [(0, 49152, 2048)]), ("odd lane 2047 at 1100", [(0, 1100, 2047)]),
-                       ("two sequences 1024 at 3000 + 1024 at 0", [(0, 3000, 1024), (1, 0, 1024)])]:
-        c = Case(name, seqs, seed=21)
-        M, r = c.M, c.r
-        ref = c.fresh()
-        run(stages(c, ref))
-        h = (M + 1) // 2
-        own = [(0, h), (h, M - h)]  # rank → its rows (a, n); rank 1's half of an odd lane ends in the scratch row
-        t = [c.fresh(), c.fresh()]
-        for k in (0, 1):  # each rank: caches, its rows' query side (P141), q576, its rows' select
-            x, (o, n) = t[k], own[k]
-            m.mla_rows(r["kvn"], r["kpe"], c.meta, INV, x["mla"], x["idx"])
-            for p0, pn in ((0, o), (o + n, M - o - n)):
-                if pn:
-                    m.idx_prep_k(r["kw"][p0:p0 + pn], W["knw"], W["knb"], c.meta[p0:p0 + pn], INV, x["mla"], x["idx"],
-                                 x["wts"][p0:p0 + pn])
-            m.idx_prep(r["kw"][o:o + n], r["qi"][o:o + n], W["knw"], W["knb"], c.meta[o:o + n], INV, x["mla"], x["idx"],
-                       x["qf4"][o:o + n], x["qs"][o:o + n], x["wts"][o:o + n])
-            m.q_pe(r["q"], c.meta, INV, x["q576"])
-            m.bmm_f8(r["q"], 0, 8192, 256, W["uk8"], W["kvs"], 0, 32, 512, 192, M, x["q576"], 0, 32 * 576, 576) or \
-                m.bmm(r["q"], 0, 8192, 256, W["wuk"], 32, 512, 192, M, x["q576"], 0, 32 * 576, 576)
-            m.select(x["qf4"][o:o + n], x["qs"][o:o + n], x["wts"][o:o + n], c.meta[o:o + n], x["mla"], x["idx"],
-                     c.max_pos, x["list"][o:o + n], x["cnt"][o:o + n], WS)
-        for k in (0, 1):  # the exchange, then the tail and the attention (own rows, then the peer's)
-            x, (o, n), (po, pn) = t[k], own[k], own[1 - k]
-            x["list"][po:po + pn, :2048] = t[1 - k]["list"][po:po + pn, :2048]
-            m.sel_tail(c.meta[po:po + pn], x["list"][po:po + pn], x["cnt"][po:po + pn])
-            for ro, rn in ((o, n), (po, pn)):
-                m.attn(x["q576"][ro:ro + rn], x["list"][ro:ro + rn], x["cnt"][ro:ro + rn], c.meta[ro:ro + rn], x["mla"],
-                       x["idx"], W["sink"], c.max_keys, x["olat"][ro:ro + rn], WS)
-        torch.cuda.synchronize()
-        for k in (0, 1):
-            x, (o, n) = t[k], own[k]
-            bad = [f for f in ("mla", "idx", "q576", "wts", "list", "cnt", "olat") if not torch.equal(ref[f], x[f])]
-            bad += [f + " (own rows)" for f in ("qf4", "qs") if not torch.equal(ref[f][o:o + n], x[f][o:o + n])]
-            ok &= not bad
-            print(f"[split {name}] rank {k}: " + ("caches, lists, counts, attention bit-identical to the whole lane"
-                                                  if not bad else "DIFFERS: " + ", ".join(bad)), flush=True)
-    print("[dsa split]", "all OK" if ok else "FAILED")
-    sys.exit(0 if ok else 1)
-
-if a.long:  # session 6: P153 dsa_select_long (every other patch at its default)
+if a.long:  # session 6: P2105 dsa_select_long (every other patch at its default)
     ok = True
     PN = "dsa_select_long"
     if not a.no_peak:  # the k64 mxf4 MMA's peak: pure register loop, all SMs, a few occupancies / chain counts
@@ -488,7 +441,7 @@ if a.long:  # session 6: P153 dsa_select_long (every other patch at its default)
             print(f"[long {N}] dsa_attn 2048 rows (top-2048 + window): {ta:8.2f} ms", flush=True)
         del c, t, st
         torch.cuda.empty_cache()
-    if not a.no_cases:  # P153's correctness cases: lists + counts P153 off vs on
+    if not a.no_cases:  # P2105's correctness cases: lists + counts P2105 off vs on
         for name, seqs, kw, wsz in [
                 ("ties1 256 at 131072", [(0, 131072, 256)], dict(seed=61, ties=1), None),
                 ("ties3 256 at 140000", [(0, 140000, 256)], dict(seed=62, ties=3), None),

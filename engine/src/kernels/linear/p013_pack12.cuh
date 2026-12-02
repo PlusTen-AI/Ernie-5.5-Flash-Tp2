@@ -1,6 +1,6 @@
 // p013_pack12.cuh — P013 lin_pack12: a lossless 12-bit copy of a bf16 weight matrix, read by the decode kernel
 // (lin_kernel, M ≤ 64) when patch::on(lin_pack12). The bf16 copy stays: M > 64 (prefill kernels) and the patch off read
-// it — unless the Lin was made 12-bit only (P097 / P098, kPack12Only: every M reads this copy, M > 64 through
+// it — unless the Lin was made 12-bit only (P771 / P098, kPack12Only: every M reads this copy, M > 64 through
 // p098_lin12_prefill.cuh). Included by linear.cu inside its anonymous namespace (parallel_for, Fmt).
 //
 // Format. bf16 = s · e[8] · m[7]. Its low byte (e & 1 · m) is kept verbatim; its high byte (s · e >> 1) as a nibble

@@ -68,7 +68,7 @@ void attn_fused(torch::Tensor q, torch::Tensor rows, torch::Tensor meta, torch::
                       inv.data_ptr<float>(), U.data_ptr<float>(), int(meta.size(0)), max_keys, B(o),
                       zp.data_ptr<float>(), ws.data_ptr<float>(), size_t(ws.numel()) * 4, st());
 }
-void hca_cap(int cap) { e55::hca_attn_long2_tune(0, cap); }  // P172 on at most cap CTAs (0: every SM)
+void hca_cap(int cap) { e55::hca_attn_long2_tune(0, cap); }  // P2012 on at most cap CTAs (0: every SM)
 
 // ---- MoE (rank 0's experts of one layer)
 std::unique_ptr<e55::Weights> g_w;

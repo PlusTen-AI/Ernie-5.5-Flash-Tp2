@@ -1,8 +1,8 @@
-// p042_hca_fuse.cuh — P042 hca_fuse (included by hca.cu): the HCA chain in three kernels instead of nine (model.cc):
+// p042_hca_fuse.cuh — P2201 hca_fuse (included by hca.cu): the HCA chain in three kernels instead of nine (model.cc):
 //   hca_pre        = hca_kv_rows + the group-closing rows of hca_compress (one launch; the state update moves to
 //                    hca_post, after every reader of the old state);
-//   hca_attn_fused = hca_q_prep (on load, q is not written back) + hca_attn (P041) + vha_partial;
-//   hca_post       = hca_vha_out (P040) + hca_ring_store + the state update.
+//   hca_attn_fused = hca_q_prep (on load, q is not written back) + hca_attn (P2000) + vha_partial;
+//   hca_post       = hca_vha_out (P2200) + hca_ring_store + the state update.
 // Same arithmetic as each base stage → bit-identical outputs and caches.
 #pragma once
 
@@ -72,7 +72,7 @@ __global__ void __launch_bounds__(512) k_pre(const bf16* __restrict__ kv, int ld
   compress_row(ckv, ape, nw, mt, inv, c);
 }
 
-// P100 a2a_attn: hca_post's ring store and compressor state update alone, for every row of the step (KV is replicated:
+// P703 a2a_attn: hca_post's ring store and compressor state update alone, for every row of the step (KV is replicated:
 // both ranks keep it); the VHA part runs on each row's owner (hca_vha_out). The code of p040's POST CTA: same bytes.
 __global__ void __launch_bounds__(64) k_post_state(const RowMeta* __restrict__ meta, const uint8_t* __restrict__ rows,
                                                    const float* __restrict__ ckv, const float* __restrict__ ape,
@@ -91,7 +91,7 @@ __global__ void __launch_bounds__(64) k_post_state(const RowMeta* __restrict__ m
   }
 }
 
-// P100 a2a_attn: the row owner's VHA for all 64 heads, one CTA per row (thread i: dims 8i … 8i+7). z = fl(zp + Σ_h
+// P703 a2a_attn: the row owner's VHA for all 64 heads, one CTA per row (thread i: dims 8i … 8i+7). z = fl(zp + Σ_h
 // U_peer[h]·o_peer[h]) — hca.cu k_vha_partial's fma chain over the peer's 32 heads, then the VHA all-reduce's one fp32
 // add — kept in registers, then p040 k_vha_out's per-head body (HPB 32: V from shared memory) for this rank's heads
 // (V_own → q_own groups) and the peer's (V_peer → q_peer): the bytes of misc vha_z + hca_vha_out twice, without z's
@@ -182,7 +182,7 @@ __global__ void __launch_bounds__(64) k_vha_own(const bf16* __restrict__ om, con
   }
 }
 
-// ---- P044 hca_compress_dec: decode (M ≤ 64) pre stage as one 8-CTA cluster per row -------------------------------
+// ---- P2202 hca_compress_dec: decode (M ≤ 64) pre stage as one 8-CTA cluster per row -------------------------------
 // CTA x = 0 also writes the row's KV row (k_kv_rows). A group-closing row's compressor runs over the cluster: CTA x owns
 // dims 64x … 64x+63 (= base warps 2x, 2x+1 of k_compress), stages the group's 128 scores / kv of its dims in shared
 // memory, and keeps every per-dim chain of the base in order (max, Σ expf sequential, Σ (e / sum) · kv sequential); the

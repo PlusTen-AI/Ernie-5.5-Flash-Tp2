@@ -1,8 +1,8 @@
-// p060_fuse_ops.cuh — P060 f8_fuse_ops: the step's small ops around the FP8 GEMMs (misc rmsnorm / mul_bf16 / situ_bf16
+// p060_fuse_ops.cuh — P1005 f8_fuse_ops: the step's small ops around the FP8 GEMMs (misc rmsnorm / mul_bf16 / situ_bf16
 // before a GEMM, sigmoid_inplace / add_bf16 / act_quant (group 32) after one) without their own launches and round
 // trips, selected by patch::on(f8_fuse_ops) in model.cc; the base kernels stay. Included by fp8.cu inside its anonymous
 // namespace before p030 (whose kernel uses the device helpers here).
-//   M ≤ 8 (P032's fused activation): the op in the GEMM's prologue (p030 k_dec, PRO), the side RMSNorm (kv norm) as an
+//   M ≤ 8 (P1002's fused activation): the op in the GEMM's prologue (p030 k_dec, PRO), the side RMSNorm (kv norm) as an
 //         extra unit of the GEMM launch (Aux), the epilogue in the GEMM's store (put_out).
 //   M > 8: one launch computes the op and quantizes the result (k_prep: the bytes act_quant would have written from the
 //         misc kernel's output; the side RMSNorm in the same launch); the epilogue in p030's store where p030 runs

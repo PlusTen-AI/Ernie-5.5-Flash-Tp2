@@ -12,7 +12,9 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   The server, the tests and `engine/tests/fake_engine.py` + `server/test_sched.py` (no GPU) are common.
 - `models/<folder>/plus.toml`: the names (short, env prefix `<env>_<SECTION>_<KEY>`, project, served, ckpt, image,
   container) — read at run time (server/names.py, tools/names.sh, the build's `-DPLUS_NS` / `-DPLUS_ENVP`); nothing is
-  renamed. patches.def entries are `<env>_PATCH(…)`. Patch numbers start fresh; ids carried from `base` keep their names.
+  renamed. patches.def entries are `<env>_PATCH(…)`. Patch numbers are one list across the plus engines (`docs/patches.tsv` at the
+  tree root, rules in `docs/patches.md`): ids carried from `base` keep their numbers and names, the model's own take the
+  next free number of their range (formats 1000s, blocks 2000s, drafters 3000s, model-only 4000s) — never a retired one.
 - `models/<folder>/CLAUDE.md` from `ENGINE-TEMPLATE.md`: date and name fields now; the model fields after step 1.
 - `tools/export.sh <folder> <out>` (the plus tree's) writes the model's repo: the common layer + the model folder.
 
@@ -88,6 +90,19 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   groups off / on with a bitwise check (`--ab 'a,b;c;+d'`, `--pf-ab`), the serving shape (`--slots --ctx-max --pool`);
   `--seqs 1,4` → `conc_prof.py` (B sequences' draft rounds, verify by width, the `decode.verify_ms` table).
 - `patch_check.py --base` keeps the `+name` entries of `XX_PATCHES` (a base with a by-design change switched on).
+- `engine/tests/patch_screen.py`: a new model's (or a changed library's) runtime patches in one TP2 process, one load,
+  ~15 min: `XX_TREE=<t> XX_GPU_LOCK=1 tools/tp2.sh screen python3 engine/tests/patch_screen.py`. Each patch not in
+  `server/model.py` `PATCH_FIXED` (init / load / server: listed with its state, not measured) is flipped from its
+  current state and timed A / B / A (median of ~1 s of graph replays, 10–50) on a c 1 and a c 4 verify step at 8K, plus one
+  `server.chunk` prefill chunk when its name or description says prefill; its logits are compared bitwise with the
+  current state's in the same run. Noise = 2 × the spread of the run's A2 − A1; a Δ beyond it is measured once more
+  and counts only when both agree in sign beyond it. Classes:
+  bug (bits differ), fix candidate (on slower: look at its shape-bound constants for this model — not a drop), gain,
+  neutral (within noise; the branch is not instrumented), not exercised (drafter / accept / server path). The plan's
+  minutes are printed first and a plan over `--budget` (30) stops. It writes no default: the table
+  (`<work>/results/patch-screen/<label>.tsv`) is for a person to decide. GLM 12-02: 56 patches in 13.2 min; noise
+  0.88 % of a 68 / 112 ms verify step, 0.41 % of an 8K chunk — decode patches worth a few 0.1 ms read neutral; two lone
+  ~2 % decode outliers (switches only prefill reads) are why a Δ beyond the noise is measured twice.
 
 ## Lessons from finished engines
 - Prefix checkpoints: a save at the cap re-maps chunks (VMM unmap / map / access a chunk) — save over the dropped

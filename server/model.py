@@ -33,14 +33,14 @@ PROMPTS_FALLBACK = "/work/results/ref/v3/prompts.json"
 DRAFT_PREFIXES = ()
 CHAT_THINKING = True
 
-# P143 verify_joint (decode.verify = "cost"): ms of a DSpark round, measured 2026-11-25 on TP2 at context ≈ 9.4K: the
+# P805 verify_joint (decode.verify = "cost"): ms of a DSpark round, measured 2026-11-25 on TP2 at context ≈ 9.4K: the
 # verify target step by sequences B and total rows R — (R, ms) points (B = 1: step_prof --verify; B = 4: sampled rounds),
 # linear in R between them and along the end segments past them — and the rest of a round (the draft's context rows,
 # accept, commit, the next drafts at depth 7, the scheduler: start to start less the target step, sampled rounds at
 # T 1.0 / top_p 0.95) by B. B = 8 and 16 measured too (2026-11-28); a B between two measured ones is linear between them.
 ROUND_VERIFY_MS = {1: ((1, 32.0), (4, 43.3), (8, 57.1)),
                    4: ((4, 48.9), (8, 65.6), (12, 77.9), (16, 90.8), (24, 113.3), (32, 128.5)),
-                   # B = 8 / 16 (0.6.0, round cost with P190–P193 + P200, ≈ 9.6K context)
+                   # B = 8 / 16 (0.6.0, round cost with P2705–P772 + P1012, ≈ 9.6K context)
                    8: ((8, 66.3), (16, 92.3), (24, 110.2), (32, 129.3), (48, 162.3), (64, 181.7)),
                    16: ((16, 94.8), (32, 133.3), (48, 160.4), (64, 184.2), (96, 231.0), (128, 255.8))}
 ROUND_REST_MS = ((1, 5.9), (4, 11.0), (8, 17.0), (16, 26.6))
@@ -74,9 +74,9 @@ def round_cost(slots, rmax, verify=None, rest=None):
 
 
 def draft_args(S):
-    """draft_init's args (the engine binding, engine/tests/bind/engine.cpp): block, the verify gate and P143's tables —
-    0.7.0's scheduler settings. decode.verify "cost" (P143): the round cost table and B = 1's by verified drafts, gate
-    −1 (the engine chooses the round's lengths together); "gate" (P121): decode.gate a sequence. S None (tests,
+    """draft_init's args (the engine binding, engine/tests/bind/engine.cpp): block, the verify gate and P805's tables —
+    0.7.0's scheduler settings. decode.verify "cost" (P805): the round cost table and B = 1's by verified drafts, gate
+    −1 (the engine chooses the round's lengths together); "gate" (P803): decode.gate a sequence. S None (tests,
     engine/tests/ext.after_init): the block only — every draft verified (gate 0), no tables."""
     if S is None:
         return {"block": DRAFTS, "gate": 0.0}
@@ -92,11 +92,11 @@ def draft_args(S):
 
 
 def verify_note(S):
-    """the start line's words for how a round's drafts are verified (main.py): decode.verify "cost" — P143 chooses the
-    round's lengths together by the cost table; "gate" — P121, each sequence by decode.gate"""
+    """the start line's words for how a round's drafts are verified (main.py): decode.verify "cost" — P805 chooses the
+    round's lengths together by the cost table; "gate" — P803, each sequence by decode.gate"""
     dc = S["decode"]
-    return ("verify lengths by cost (P143)" if dc["verify"] == "cost"
-            else f"verify gate {float(dc['gate'])} a sequence (P121)")
+    return ("verify lengths by cost (P805)" if dc["verify"] == "cost"
+            else f"verify gate {float(dc['gate'])} a sequence (P803)")
 
 def init_extra(S):
     """init's cfg.extra: none."""
