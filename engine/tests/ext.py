@@ -22,17 +22,43 @@ def engine_sources():
 ENGINE_LDFLAGS = ["-lnccl", "-libverbs", "-lcuda"]  # what the whole engine links against (as CMakeLists)
 
 
-def stale(family, sources=()):
-    """Why load() will compile: "first build" (nothing built here yet), "sources changed" (a source or header newer
-    than the built module), or None (the cached module is used)."""
+def _inputs(family, sources=()):
+    """What a family's module is built from: its binding, its sources and every engine header."""
     import glob
+    return [os.path.join(ROOT, "tests", "bind", f"{family}.cpp")] + [os.path.join(ROOT, s) for s in sources] + \
+        sorted(f for p in ("*.h", "*.cuh") for f in glob.glob(os.path.join(ROOT, "src", "**", p), recursive=True))
+
+
+def _hashes(files):
+    import hashlib
+    out = {}
+    for f in files:
+        with open(f, "rb") as h:
+            out[os.path.relpath(f, ROOT)] = hashlib.sha256(h.read()).hexdigest()
+    return out
+
+
+def _changed(family, files):
+    """The inputs whose content differs from the last build's (inputs.json beside the module; all of them when it is
+    missing). ninja rebuilds by modification time, and rsync keeps each file's time from the Mac, so a change older
+    than the last build would otherwise be skipped: these files get the current time before the build."""
+    import json
+    try:
+        with open(os.path.join(CACHE, family, "inputs.json")) as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        old = None
+    now = _hashes(files)
+    return [f for f in files if old is None or old.get(os.path.relpath(f, ROOT)) != now[os.path.relpath(f, ROOT)]], now
+
+
+def stale(family, sources=()):
+    """Why load() will compile: "first build" (nothing built here yet), "sources changed" (a source or header whose
+    content differs from the last build's), or None (the cached module is used)."""
     so = os.path.join(CACHE, family, f"e55_{family}.so")
     if not os.path.exists(so):
         return "first build"
-    t = os.path.getmtime(so)
-    files = [os.path.join(ROOT, "tests", "bind", f"{family}.cpp")] + [os.path.join(ROOT, s) for s in sources] + \
-        [f for p in ("*.h", "*.cuh") for f in glob.glob(os.path.join(ROOT, "src", "**", p), recursive=True)]
-    return "sources changed" if any(os.path.getmtime(f) > t for f in files) else None
+    return "sources changed" if _changed(family, _inputs(family, sources))[0] else None
 
 
 def load(family, sources=(), log=None, ldflags=()):
@@ -41,6 +67,9 @@ def load(family, sources=(), log=None, ldflags=()):
         return _mods[family]
     os.makedirs(os.path.join(CACHE, family), exist_ok=True)
     srcs = [os.path.join(ROOT, "tests", "bind", f"{family}.cpp")] + [os.path.join(ROOT, s) for s in sources]
+    changed, hashes = _changed(family, _inputs(family, sources))
+    for f in changed:  # newer than any object built from it, whatever time rsync gave it
+        os.utime(f, None)
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
@@ -52,5 +81,8 @@ def load(family, sources=(), log=None, ldflags=()):
         if log:
             with open(log, "a") as f:
                 f.write(buf.getvalue())
+    import json
+    with open(os.path.join(CACHE, family, "inputs.json"), "w") as f:  # what this module was built from
+        json.dump(hashes, f)
     _mods[family] = m
     return m

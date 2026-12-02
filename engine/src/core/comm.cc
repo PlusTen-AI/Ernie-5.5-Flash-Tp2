@@ -2,10 +2,12 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -58,6 +60,15 @@ Comm::Comm(int rank, const std::string& head_ip, int port) : rank_(rank) {
     int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, 1)) qlog::fail("comm", "cannot listen on %s:%d", head_ip.c_str(), port);
+    // rank 1 may still be compiling or loading: wait up to E55_BOOT_TIMEOUT_S (default 900 s), then stop instead of
+    // waiting forever for a rank 1 that died before it connected
+    const char* bt = std::getenv("E55_BOOT_TIMEOUT_S");
+    const int wait_s = bt ? std::max(1, std::atoi(bt)) : 900;
+    pollfd pf{ls, POLLIN, 0};
+    int pr;
+    do pr = poll(&pf, 1, wait_s * 1000);
+    while (pr < 0 && errno == EINTR);
+    if (pr != 1) qlog::fail("comm", "rank 1 did not connect to %s:%d within %d s (E55_BOOT_TIMEOUT_S)", head_ip.c_str(), port, wait_s);
     int fd = accept(ls, nullptr, nullptr);
     send_all(fd, &id, sizeof id);
     close(fd);

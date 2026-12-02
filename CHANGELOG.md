@@ -14,6 +14,7 @@ One line per change. The newest heading is the engine's version (shown on the se
 - `./start.sh download`: an interrupted download resumes when run again (a marker file in the folder while it fills; `./start.sh` refuses a folder that still has it), a `SOURCE` file names the repository and full commit, a full 40-character revision skips the commit lookup
 - the development server (tools/dev.sh) runs each node's `ernie55-plus:dev` image instead of building and copying the deployed tag
 - server_check needle: answer up to 1,024 tokens (was 64)
+- tools: a test module is rebuilt by its inputs' content (inputs.json beside it; a changed file gets the current time before ninja runs), not by modification time alone — rsync keeps the Mac's times, so an edit older than the last build was skipped; rank 0 stops after E55_BOOT_TIMEOUT_S (900 s) when rank 1 never connects (NCCL bootstrap) and after 300 s at the RDMA bootstrap, instead of waiting forever
 - measured, not kept: L2 prefetch under the decode collectives (base P350 form, its side stream started by the collective's programmatic event): verify 1 × 8 / 4 × 8 −0.2 … +1.8 ms, a DSpark draft round at B = 1 +0.03 ms — most windows already stream the next GEMM's weights (PDL), the side kernel costs ~2 µs a window in the eager step
 
 ## 0.6.0

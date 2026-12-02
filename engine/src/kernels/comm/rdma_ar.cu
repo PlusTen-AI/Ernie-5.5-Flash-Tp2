@@ -5,6 +5,7 @@
 #include <cuda.h>  // P131: stream memory operation types (the entry points are taken at run time: no -lcuda)
 #include <infiniband/verbs.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/socket.h>
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -602,6 +604,11 @@ int tcp_pair(int rank, const std::string& ip, int port) {
     int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, 1)) qlog::fail("rdma", "cannot listen on %s:%d", ip.c_str(), port);
+    pollfd pf{ls, POLLIN, 0};  // rank 1 connects right after NCCL's init: 300 s (its own retry), then stop
+    int pr;
+    do pr = poll(&pf, 1, 300 * 1000);
+    while (pr < 0 && errno == EINTR);
+    if (pr != 1) qlog::fail("rdma", "rank 1 did not connect to %s:%d within 300 s", ip.c_str(), port);
     int fd = accept(ls, nullptr, nullptr);
     close(ls);
     return fd;
