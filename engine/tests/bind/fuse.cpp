@@ -1,5 +1,5 @@
 // Test binding for the decode-path fusions (tests/test_fuse.py): P060 f8_fuse_ops (kernels/gemm p030: norms / gates /
-// SiTU / sum inside the FP8 GEMM launches) against the separate kernels (kernels/misc), on real checkpoint weights —
+// SiTU / sum inside the FP8 GEMM launches) against the separate kernels (kernels/glue), on real checkpoint weights —
 // the decode step's sequences of model.cc (HCA / DSA attention projections, MoE shared expert + fc2, dense FFN) run
 // base or fused, outputs returned for bitwise comparison, and timed back to back over several layers (cold weights);
 // P061 lin_pdl / P062 lin12 (kernels/linear): the router / compressor linears; P063 sparse_wire (kernels/sample P019):
@@ -13,7 +13,7 @@
 #include "core/log.h"
 #include "kernels/gemm/fp8.h"
 #include "kernels/linear/linear.h"
-#include "kernels/misc/misc.h"
+#include "kernels/glue/glue.h"
 #include "kernels/sample/sample.h"
 #include "model/patches.h"
 

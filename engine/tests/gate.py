@@ -48,6 +48,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "ref"))
 import ernie_ref as ref  # noqa: E402
 import ext  # noqa: E402
+import iface  # noqa: E402  # (server/, on the path through ext)
 import pf_rule  # noqa: E402
 
 ap = argparse.ArgumentParser()
@@ -109,7 +110,7 @@ LR = max([512] + [len(rows_in(ref.sel_positions(len(prompts[n])), c0, c1)) for n
 LR = -(-LR // 64) * 64
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
 say(f"[gate] rank {a.rank} · engine built · {time.time() - t0:.0f} s · compares: {CMP}")
-E.init(a.model, a.table, a.rank, a.head_ip, 2, ctx, max_rows, LR, a.port)
+E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, 2, ctx, max_rows, LR))
 start = {n: E.patch_on(n) for n in PF}
 PASSES = {"both": [("off", False), ("on", True)], "off": [("off", False)], "on": [("on", True)],
           "as-is": [("asis", None)]}[a.pf]
@@ -156,7 +157,7 @@ def read_A(ids, sel):
     for c0, c1 in steps_of(T):
         rows = rows_in(sel, c0, c1)
         E.set_taps(rows)
-        lg = E.step(ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0], False, rows, prefill=True)
+        lg = E.step(iface.LAST, ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0], False, rows)
         if rows:
             lgs.append(lg)
             tp.append(E.taps(len(rows))[:4])
@@ -177,9 +178,9 @@ def read_B(ids):
     t = time.time()
     while pos < cut:
         n = min(1000, cut - pos)
-        E.fill(ids[pos:pos + n], list(range(pos, pos + n)), [0], [0, n])  # (prefill kind)
+        E.fill(iface.PROMPT, ids[pos:pos + n], list(range(pos, pos + n)), [0], [0, n], [])  # (prefill kind)
         pos += n
-    outs = [E.step([ids[p]], [p], [0], [0, 1], False)[0] for p in range(cut, T)]  # (decode kind)
+    outs = [E.step(iface.DECODE, [ids[p]], [p], [0], [0, 1], False)[0] for p in range(cut, T)]  # (decode kind)
     torch.cuda.synchronize()
     return torch.stack(outs), cut, time.time() - t
 
@@ -313,7 +314,7 @@ if a.isolate:
     T = len(ids)
     E.reset(0)
     E.set_taps(list(range(T)))
-    E.step(ids, list(range(T)), [0], [0, T], False, prefill=True)
+    E.step(iface.LAST, ids, list(range(T)), [0], [0, T], False)
     iso = [int(x) for x in a.isolate.split(",")]
     need = sorted({x for L in iso for x in (L - 1, L) if x >= 0})
     r, at, ff, rt, rm, po, cb = E.taps(T, need)  # only the layers the checks read
@@ -369,7 +370,7 @@ if a.gen:
     for name in names:
         ids = list(prompts[name])
         E.reset(0)
-        lg = E.step(ids, list(range(len(ids))), [0], [0, len(ids)], False, prefill=True)
+        lg = E.step(iface.LAST, ids, list(range(len(ids))), [0], [0, len(ids)], False)
         out = []
         t = time.time()
         for i in range(a.gen):
@@ -377,7 +378,7 @@ if a.gen:
             out.append(nxt)
             if nxt in (2, 8):
                 break
-            lg = E.step([nxt], [len(ids) + i], [0], [0, 1], False)
+            lg = E.step(iface.DECODE, [nxt], [len(ids) + i], [0], [0, 1], False)
         dt = time.time() - t
         say(f"[gate] greedy {name}: {len(out)} tokens · {len(out) / dt:.1f} tok/s (plain decode)")
         say(tk.decode(out, skip_special_tokens=False))

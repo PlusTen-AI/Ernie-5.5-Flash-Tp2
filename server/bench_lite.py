@@ -1,5 +1,5 @@
 """Bench-like measurement against the running server (stdlib only; from the Mac): python3 server/bench_lite.py [URL]
-Mirrors the bench's settings (llm docs bench §3–§4): thinking on (reasoning_effort unset → high, ERNIE's template default), no sampling values
+Mirrors the bench's settings (llm docs bench §3–§4): thinking on (reasoning_effort unset → high, the template's default), no sampling values
 sent (server defaults), seed 1 (1..n at once), answers run to their natural end (max_tokens cap 8192).
   decode 1 … 4 at once — context ≈ --ctx tokens (a fixed document + one question), decode tok/s per stream = completion
                           tokens after the first one / time after the first token; decode steps from /metrics
@@ -32,7 +32,10 @@ ap.add_argument("--ctx", type=int, default=8192, help="approx. prompt tokens for
 ap.add_argument("--streams", default="1,2,3,4", help="decode: streams at once, one case each (comma list)")
 ap.add_argument("--read", type=int, default=131072, help="approx. prompt tokens for the read / next-turn cases")
 ap.add_argument("--cap", type=int, default=8192)
-ap.add_argument("--only", default="decode,read", help="decode, read, agent, together (comma list)")
+ap.add_argument("--only", default="decode,read", help="decode, read, agent, together, items (comma list)")
+ap.add_argument("--items", default="", help="items: the bench's decode-items.json (llm bench data/) — its tasks by id")
+ap.add_argument("--item-ids", default="coding,prose", help="items: which tasks (comma list)")
+ap.add_argument("--effort", default="", help="reasoning_effort sent with every request (empty = none sent)")
 ap.add_argument("--n", type=int, default=4, help="together: conversations writing at once")
 ap.add_argument("--window", type=float, default=90.0, help="together: seconds from the last stream's first token")
 a = ap.parse_args()
@@ -61,17 +64,18 @@ def metrics():
     for line in urllib.request.urlopen(BASE.rsplit("/v1", 1)[0] + "/metrics", timeout=10).read().decode().splitlines():
         if line and not line.startswith("#"):
             k, v = line.rsplit(" ", 1)
-            m[k if k.startswith("e55_") else k.split("{")[0]] = float(v)
+            m[k if not k.startswith("vllm:") else k.split("{")[0]] = float(v)  # the engine's own: labels kept
     return m
 
 
 def rounds(d):
     """per batch size from /metrics deltas: decode steps, ms inside the step, ms between step starts (no prefill chunk
     in between)"""
-    keys = sorted({k.split("{")[1] for k in d if k.startswith("e55_decode_steps")})
+    keys = sorted({k.split("{")[1] for k in d if "_decode_steps_total{" in k})
+    pre = next((k.split("decode_steps_total{")[0] for k in d if "_decode_steps_total{" in k), "")  # <short>_
     out = []
     for lab in keys:
-        g = lambda n: d.get(f"e55_decode_{n}_total{{{lab}", 0)  # noqa: E731
+        g = lambda n: d.get(f"{pre}decode_{n}_total{{{lab}", 0)  # noqa: E731
         n = g("steps")
         if n < 1:
             continue
@@ -84,6 +88,8 @@ def rounds(d):
 def stream(messages, max_tokens, seed, out, i):
     body = {"model": MODEL, "messages": messages, "max_tokens": max_tokens, "seed": seed, "stream": True,
             "stream_options": {"include_usage": True}}
+    if a.effort:
+        body["reasoning_effort"] = a.effort
     req = urllib.request.Request(BASE + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     t0, first, usage, txt = time.time(), None, None, ""
     for line in urllib.request.urlopen(req, timeout=3600):
@@ -263,3 +269,28 @@ if "together" in a.only:
     say(f"together steps {n}", rounds(d))
     (say if idle - 0.5 <= 5 else warn)(f"together close {n}", f"server stops {max(idle - 0.5, 0):.1f} s after the "
                                                               f"close (bench: within 5 s)")
+
+if "items" in a.only:
+    # the bench's Decode by item, short: per task one prompt (a --ctx document + the task) read once (max_tokens 1),
+    # then 1 and 4 at once from the cache (seed 1..n); per stream = (tokens − 1) / time after its first token,
+    # together = Σ per stream (the streams start within a second, the prompt being cached); accept from /metrics
+    tasks = {x["id"]: x["task"] for x in json.load(open(a.items))["items"]}
+    for tid in [x for x in a.item_ids.split(",") if x]:
+        m = fitted(a.ctx, uuid.uuid4().hex[:12], "\n\n" + tasks[tid])
+        warm = [None]
+        stream(m, 1, 1, warm, 0)
+        for n in [int(x) for x in a.streams.split(",") if x]:
+            out = [None] * n
+            m0 = metrics()
+            th = [threading.Thread(target=stream, args=(m, a.cap, i + 1, out, i)) for i in range(n)]
+            [t.start() for t in th]
+            [t.join() for t in th]
+            m1 = metrics()
+            d = {k: m1.get(k, 0) - m0.get(k, 0) for k in m1}
+            rates = [(o["usage"]["completion_tokens"] - 1) / (o["end"] - o["first"]) for o in out]
+            dr, ac = d.get("vllm:spec_decode_num_draft_tokens_total", 0), d.get("vllm:spec_decode_num_accepted_tokens_total", 0)
+            rn = d.get("vllm:spec_decode_num_drafts_total", 0)
+            acc = f" · accept {100 * ac / dr:.0f}% · {1 + ac / rn:.2f} tokens/round" if dr and rn else ""
+            say(f"{tid} {n} at once", f"context {out[0]['usage']['prompt_tokens']:,} · output "
+                                      f"{', '.join(str(o['usage']['completion_tokens']) for o in out)} · per stream "
+                                      f"{', '.join(f'{x:.1f}' for x in rates)} · together {sum(rates):.1f} tok/s{acc}")

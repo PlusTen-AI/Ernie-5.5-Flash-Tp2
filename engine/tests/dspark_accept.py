@@ -104,6 +104,7 @@ PROMPTS = {
 # ---------------------------------------------------------------------------------------------------- phase 1
 def gen():
     import ext
+    import iface  # (server/, on the path through ext)
     from chat import Chat, normalize_tools
     why = ext.stale("engine", ext.engine_sources())
     if why:
@@ -111,7 +112,7 @@ def gen():
         sys.exit(3)
     t0 = time.time()
     E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-    E.init(a.model, a.table, a.rank, a.head_ip, 1, 4096, 4096, 1, a.port)
+    E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, 1, 4096, 4096, 1))
     say(f"[dspark] engine up · {time.time() - t0:.0f} s")
     chat = Chat(a.model)
     os.makedirs(a.data, exist_ok=True)
@@ -124,7 +125,7 @@ def gen():
         E.reset(0)
         seq = list(ids)
         t = time.time()
-        lg = E.step(ids, list(range(T)), [0], [0, T], False)
+        lg = E.step(iface.DECODE, ids, list(range(T)), [0], [0, T], False)
         te, forced = -1, False
         while True:
             nxt = int(lg[0].argmax())
@@ -135,7 +136,7 @@ def gen():
                 te = len(seq) - 1
             if nxt in chat.eos or (te >= 0 and len(seq) - 1 - te >= a.answer + MAXN + 2) or len(seq) >= 4000:
                 break
-            lg = E.step([nxt], [len(seq) - 1], [0], [0, 1], False)
+            lg = E.step(iface.DECODE, [nxt], [len(seq) - 1], [0], [0, 1], False)
         dt = time.time() - t
         M = len(seq)
         # segments: anchors [s0, s1); every token the walk verifies (up to anchor + MAXN) lies below L
@@ -151,7 +152,7 @@ def gen():
         E.reset(0)
         E.set_taps(rows)
         n1 = rows[-1] + 1
-        E.fill(seq[:n1], list(range(n1)), [0], [0, n1])
+        E.fill(iface.PROMPT, seq[:n1], list(range(n1)), [0], [0, n1], [])
         n = len(rows)
         res = E.taps(n, [39, 40, 41, 42])
         aux = res[0].mean(2)  # [4, n, H] bf16: vLLM's aux_recon.mean(dim=1) on the bf16 residual

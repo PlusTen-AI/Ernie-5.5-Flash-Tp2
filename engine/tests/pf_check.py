@@ -28,6 +28,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ext  # noqa: E402
+import iface  # noqa: E402  # (server/, on the path through ext)
 import pf_rule  # noqa: E402
 import torch  # noqa: E402
 
@@ -68,7 +69,7 @@ assert a.ck % CH == 0 and 0 < a.ck < T, "--ck: a chunk end inside the prompt"
 probe = {0, 1, T - 1} | {x for k in range(2048, T, 2048) for x in (k - 1, k, k + 1) if x < T} | set(range(114688, T, 1024))
 t0 = time.time()
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build-pfc{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-E.init(a.model, a.table, a.rank, a.head_ip, 2, T + 256, CH, 128, a.port)
+E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, 2, T + 256, CH, 128))
 E.kv_pool_init(a.reserve, 0.0, False)
 CK = E.ckpt_on()
 if CK:
@@ -91,7 +92,7 @@ def read(pieces, at=0, ck_after=None):
     while p < T:
         n = min(pieces[min(i, len(pieces) - 1)], T - p)
         rows = sorted({q - p for q in probe if p <= q < p + n} | {n - 1})
-        lg = E.step(ids[p:p + n], list(range(p, p + n)), [0], [0, n], False, rows, prefill=True).cpu()
+        lg = E.step(iface.LAST, ids[p:p + n], list(range(p, p + n)), [0], [0, n], False, rows).cpu()
         for j, r in enumerate(rows):
             got[p + r] = lg[j]
         p += n
@@ -125,10 +126,10 @@ def dec_stage():
         E.ckpt_restore(0, 1)
         p, lg = T, []
         for i in range(4):
-            lg.append(E.step([toks[i]], [p], [0], [0, 1], False).cpu())
+            lg.append(E.step(iface.DECODE, [toks[i]], [p], [0], [0, 1], False).cpu())
             p += 1
         for n, o in ((8, 4), (64, 12)):  # (64: a copy round's most rows for one sequence; the server sends no more)
-            lg.append(E.step(toks[o:o + n], list(range(p, p + n)), [0], [0, n], True).cpu())
+            lg.append(E.step(iface.DECODE, toks[o:o + n], list(range(p, p + n)), [0], [0, n], True).cpu())
             p += n
         outs[on] = torch.cat(lg)
     set_pf(True)

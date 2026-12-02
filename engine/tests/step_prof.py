@@ -68,6 +68,13 @@ def say(*x):
 
 ctxs = [int(x) for x in a.ctx.split(",")]
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
+import iface  # noqa: E402  (server/, on the path through ext)
+
+
+def fill(ids, pos, slot, ss):  # iface 1: a prompt chunk (prefill kernels), no logits
+    E.fill(iface.PROMPT, ids, pos, slot, ss, [])
+
+
 PF = [int(x) for x in a.prefill_at.split(",") if x]
 ROWS = [int(x) for x in a.rows.split(",")]
 VR = [int(x) for x in a.verify.split(",") if x]
@@ -75,9 +82,9 @@ LANES = [int(x) for x in a.lanes.split(",") if x]
 AB = [x for x in a.ab.split(";") if x]
 VBS = [max(1, int(x)) for x in a.vseqs.split(",") if x]
 VB = max(VBS)
-E.init(a.model, a.table, a.rank, a.head_ip, VB,
-       max(ctxs + [x + max(ROWS) for x in PF]) + 2 * a.steps + 8 + max(VR + [0]) + (8192 if a.nsys else 0),
-       max(ROWS + [4096]), max(VR + [1]) * VB, a.port)
+E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, VB,
+                 max(ctxs + [x + max(ROWS) for x in PF]) + 2 * a.steps + 8 + max(VR + [0]) + (8192 if a.nsys else 0),
+                 max(ROWS + [4096]), max(VR + [1]) * VB))
 base = json.load(open(a.prompts))["doc_long"]
 
 GROUPS = [("attention", ("hca_", "dsa_", "vha_", "mul_bf16", "sigmoid")), ("FP8 GEMM", ("f8_forward", "act")),
@@ -97,24 +104,26 @@ if a.nsys:
     E.reset(0)
     for c0 in range(0, ctx - 1, 4096):
         c1 = min(ctx - 1, c0 + 4096)
-        E.fill(ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0])
+        fill(ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0])
     p, tok = ctx - 1, ids[ctx - 1]
     for _ in range(4):  # warm-up
-        tok = E.run([tok], [p], [0], [0, 1], [0.0], [0], [1.0], [0.0], [1], [p + 1], [1.0], [0.0], [0.0])[0]
+        tok = E.run(iface.DECODE, [tok], [p], [0], [0, 1], [0.0], [0], [1.0], [0.0], [1], [p + 1], [1.0], [0.0],
+                    [0.0])[0]
         p += 1
     torch.cuda.synchronize()
     torch.cuda.cudart().cudaProfilerStart()
     torch.cuda.nvtx.range_push("decode")
     t = time.time()
     for _ in range(a.steps):
-        tok = E.run([tok], [p], [0], [0, 1], [0.0], [0], [1.0], [0.0], [1], [p + 1], [1.0], [0.0], [0.0])[0]
+        tok = E.run(iface.DECODE, [tok], [p], [0], [0, 1], [0.0], [0], [1.0], [0.0], [1], [p + 1], [1.0], [0.0],
+                    [0.0])[0]
         p += 1
     torch.cuda.synchronize()
     dt = time.time() - t
     torch.cuda.nvtx.range_pop()
     torch.cuda.nvtx.range_push("prefill")
     t = time.time()
-    E.fill(ids[p:p + 4096], list(range(p, p + 4096)), [0], [0, 4096])
+    fill(ids[p:p + 4096], list(range(p, p + 4096)), [0], [0, 4096])
     torch.cuda.synchronize()
     dp = time.time() - t
     torch.cuda.nvtx.range_pop()
@@ -125,7 +134,7 @@ if a.nsys:
     E.sync_mode(2)
     E.prof()
     p += 4096
-    E.fill(ids[p:p + 4096], list(range(p, p + 4096)), [0], [0, 4096])
+    fill(ids[p:p + 4096], list(range(p, p + 4096)), [0], [0, 4096])
     rows = E.prof()
     E.sync_mode(0)
     g = collections.Counter()
@@ -144,14 +153,15 @@ for ctx in ctxs:
     E.reset(0)
     for c0 in range(0, ctx - 1, 4096):
         c1 = min(ctx - 1, c0 + 4096)
-        E.fill(ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0])
+        fill(ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0])
     p = ctx - 1
     tok = ids[p]
 
     def decode(n):
         global p, tok
         for _ in range(n):
-            tok = E.run([tok], [p], [0], [0, 1], [0.0], [0], [1.0], [0.0], [1], [p + 1], [1.0], [0.0], [0.0])[0]
+            tok = E.run(iface.DECODE, [tok], [p], [0], [0, 1], [0.0], [0], [1.0], [0.0], [1], [p + 1], [1.0],
+                        [0.0], [0.0])[0]
             p += 1
 
     decode(2)  # warm-up
@@ -181,15 +191,16 @@ for ctx in ctxs:
         E.reset(b)
         for c0 in range(0, p, 4096):
             c1 = min(p, c0 + 4096)
-            E.fill(ib[c0:c1], list(range(c0, c1)), [b], [0, c1 - c0])
+            fill(ib[c0:c1], list(range(c0, c1)), [b], [0, c1 - c0])
         VS.append(ib[p:])
     for nb, nv in [(nb, nv) for nb in VBS for nv in VR]:
         def vstep(k):
             for _ in range(k):
                 for b in range(nb):
                     E.set_history(b, p)
-                E.step([t for v in VS[:nb] for t in v[:nv]], [q for _ in range(nb) for q in range(p, p + nv)],
-                            list(range(nb)), [b * nv for b in range(nb + 1)], True)
+                E.step(iface.VERIFY, [t for v in VS[:nb] for t in v[:nv]],
+                       [q for _ in range(nb) for q in range(p, p + nv)], list(range(nb)),
+                       [b * nv for b in range(nb + 1)], True)
         for var in [""] + AB:  # the defaults, then each --ab variant (patches switched in this process)
             for x in [x for x in var.split(",") if x]:
                 E.patch(x[1:], x[0] == "+")
@@ -217,7 +228,7 @@ for ctx in ctxs:
             for x in [x for x in var.split(",") if x]:  # back to the defaults
                 E.patch(x[1:], x[0] != "+")
     if a.experts and VR:  # (last: dspark_init adds the draft's context rows to every later step)
-        E.dspark_init()
+        E.draft_init("dspark", {"block": 15})
         for nv in VR:
             E.expert_count(True)
             vstep(2)
@@ -235,7 +246,7 @@ for start in PF if ABP else []:
     E.reset(0)
     for c0 in range(0, start, 4096):
         c1 = min(start, c0 + 4096)
-        E.fill(ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0])
+        fill(ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0])
     res = collections.defaultdict(list)
     for rnd in range(a.ab_rounds):
         for var in [""] + ABP:
@@ -244,7 +255,7 @@ for start in PF if ABP else []:
             E.set_history(0, start)
             torch.cuda.synchronize()
             t = time.time()
-            E.fill(ids[start:start + nr], list(range(start, start + nr)), [0], [0, nr])
+            fill(ids[start:start + nr], list(range(start, start + nr)), [0], [0, nr])
             torch.cuda.synchronize()
             res[var].append(1e3 * (time.time() - t))
             for x in [x for x in var.split(",") if x]:  # back to the defaults
@@ -265,13 +276,13 @@ for start, nr, lanes in [(p, r, L) for L in [0] + LANES for p in (PF if not L el
         E.reset(0)
         for c0 in range(0, start, 4096):
             c1 = min(start, c0 + 4096)
-            E.fill(ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0])
+            fill(ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0])
         torch.cuda.synchronize()
         if staged:
             E.sync_mode(2)
             E.prof()
         t = time.time()
-        E.fill(ids[start:start + nr], list(range(start, start + nr)), [0], [0, nr])
+        fill(ids[start:start + nr], list(range(start, start + nr)), [0], [0, nr])
         torch.cuda.synchronize()
         dt = 1e3 * (time.time() - t)
         if not staged:

@@ -5,7 +5,7 @@
 # searched too (the same pattern, e-mail addresses, session links); the only addresses let through are the author's
 # GitHub noreply address (git config user.email) and the co-author line's noreply@anthropic.com. Any hit fails. Korean text is counted (info).
 set -uo pipefail
-cd "$(dirname "$0")/.." && . tools/qlog.sh
+cd "$(dirname "$0")/.." && . tools/qlog.sh && . tools/names.sh
 [ -f tools/site.local.sh ] || bad public "tools/site.local.sh missing — its PRIVATE pattern is what this checks"
 . tools/site.local.sh
 [ -n "${PRIVATE:-}" ] || bad public "PRIVATE is empty in tools/site.local.sh"

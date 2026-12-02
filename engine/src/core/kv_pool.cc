@@ -3,7 +3,7 @@
 
 #include "core/log.h"
 
-namespace e55 {
+namespace PLUS_NS {
 namespace {
 void ck(CUresult r, const char* what) {
   if (r == CUDA_SUCCESS) return;
@@ -179,4 +179,4 @@ size_t KvPool::sole(int id) const {
   return n;
 }
 
-}  // namespace e55
+}  // namespace PLUS_NS

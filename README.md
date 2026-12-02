@@ -21,7 +21,7 @@ MXFP4 kernels, DSpark speculative decoding, two-rail RDMA between the Sparks. No
 
 ```
 ┌─────────────────────────────────────────────────────────────┬────────────────────────────┐
-│ ERNIE 5.5 Flash on 2x DGX Spark · 131K-token agent context  │                 plus 0.7.0 │
+│ ERNIE 5.5 Flash on 2x DGX Spark · 131K-token agent context  │                 plus 1.0.0 │
 ├─────────────────────────────────────────────────────────────┼────────────────────────────┤
 │ one agent writing                                           │                 58.6 tok/s │
 │   code · JSON · counting                                    │         70 · 70 · 97 tok/s │
@@ -48,7 +48,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 0.7.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.0.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves the [`ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) checkpoint (`de3ffd3e`)
 at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. The weights
 run as Baidu ships them: block FP8 linears and MXFP4 routed experts (W4A8), FP8 KV caches, an FP4 indexer. Rank 0
@@ -209,7 +209,8 @@ curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/jso
 
 ## How it starts
 
-1. **Settings**: `serve.toml`, then `serve.local.toml`, then `E55_<SECTION>_<KEY>` variables, then `--set`.
+1. **Settings**: `serve.toml`, then `serve.model.toml`, then `serve.local.toml`, then `E55_<SECTION>_<KEY>` variables,
+   then `--set`.
 2. **The worker** gets the head's copy of the repo at the same path.
 3. **The link**: the route to `worker_addr` gives the interface, this node's address, the RDMA device and its RoCE v2
    GID; the port's other half is found on both nodes and used as a second rail.
@@ -245,31 +246,35 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
   running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
   `finish_reason: length` only when the pool is full. A prompt no pool could hold gets a 400.
-- **Prefix checkpoints**: before every prompt's last row and every 8,192 prefill tokens a slot keeps what cannot step
-  back (HCA window rings, the open compressor group, the draft's context rows) in the pool. A prompt that leaves the
-  history part-way (an agent that drops the last reply's reasoning, an edited earlier message) restores the longest
-  one at or below the common prefix: a 33K-token turn's first token 9.49 s → 0.19 s, bitwise a full prefill's; the
-  same prompt sent again reads one row.
+- **Prefix checkpoints**: before every prompt's last row, at the start of its last message, 1,024 tokens before its
+  end and every 8,192 prefill tokens, what cannot step back (HCA window rings, the open compressor group, the draft's
+  context rows) is kept in the pool — 32 checkpoints all slots share, least recently used first out. A prompt that
+  leaves the history part-way (an agent that drops the last reply's reasoning, an edited earlier message) restores
+  the longest one below the common prefix: a 33K-token turn's first token 9.49 s → 0.19 s, bitwise a full
+  prefill's; the same prompt sent again reads one row.
 - While either node's free memory is under `memory_floor_gib` (4), new requests wait and `/health` says so.
 
 ## Settings
 
-`serve.toml` holds every setting with its default and an explanation; put only what differs in `serve.local.toml`
-([serve.local.toml.example](serve.local.toml.example)).
+`serve.toml` holds every common setting with its default and an explanation, `serve.model.toml` this model's
+defaults and its own settings; put only what differs in `serve.local.toml`
+([serve.local.toml.example](serve.local.toml.example)). 0.7.0's names `decode.dspark` and `decode.block` still work
+(in `serve.local.toml`, as `E55_DECODE_DSPARK` / `E55_DECODE_BLOCK` and with `--set`).
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `cluster.worker` | **required** | The worker as ssh reaches it: `user@host` or a `~/.ssh/config` name |
 | `cluster.worker_addr` | the host of `worker` | The worker's address on the CX7 cable; one address is enough (the second rail is found) |
+| `cluster.world` | `2` | Ranks; this model's engine runs on two (the common layer also runs a ring of more nodes) |
 | `paths.weights` | **required** | The checkpoint folder, the same path on both nodes |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` (`/health`, `/metrics` stay open) |
 | `server.served_name` | `baidu/ERNIE-5.5-Flash` | The model name in the API |
 | `server.slots` | `4` | Requests served at the same time (1 … 16) |
 | `server.context`, `server.max_tokens` | `1048576`, `131072` | Tokens a request at most; reply tokens of a request that sends no `max_tokens` |
 | `server.decode_chunk` | `0` | Prompt rows a prefill step reads while others decode (0 = the whole chunk; ≥ 512: smoother streams, slower prompt) |
-| `server.memory_free_gib`, `server.kv_pool_gib` | `15`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
-| `server.checkpoints`, `server.checkpoint_every` | `8`, `8192` | Prefix checkpoints a slot keeps, and how often a prefill takes one |
-| `decode.dspark`, `decode.block` | `true`, `7` | DSpark, and draft tokens a round (`false`: plain decoding, the draft not loaded) |
+| `server.memory_free_gib`, `server.kv_pool_gib` | `12`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
+| `server.checkpoints`, `server.checkpoint_every` | `32`, `8192` | Prefix checkpoints all slots share (least recently used go first), and how often a prefill takes one at a chunk end |
+| `decode.draft`, `decode.drafts` | `true`, `7` | DSpark, and draft tokens a round, 1 … 15 (`false`: plain decoding, the draft not loaded); were `decode.dspark`, `decode.block` |
 | `decode.verify` | `cost` | How many drafts a round verifies: by the measured round cost, or `gate` (confidence ≥ `decode.gate`) |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `64`, `8` | Copy drafts for a request decoding alone |
 | `thinking.budget_low` / `_medium` / `_high` | `0` | Thinking-token budget per effort level (0 = none); a request's `thinking_budget` wins |
@@ -303,7 +308,7 @@ looks like a special token is encoded as text, so only the template's own marker
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 103 numbered patches, one line each, 95 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 112 numbered patches, one line each, 98 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the DSpark ones change only the drafts or how many are
 verified, never the output distribution. The one exception is the prefill rule: a prefill kernel (P210) may sum in its
@@ -325,19 +330,29 @@ chooses the kernel.
 | 160–180 | The sampled draft pass, mHC on verify steps, copy drafts, long-context HCA rescheduled, a zero-copy attention exchange |
 | 190–200 | Verify / draft steps of 5–16 sequences: the one-launch MoE, split weights, mHC, router / compressor and FP8 GEMMs at 33 … 128 rows |
 | 210 | Prefill HCA attention as one online softmax over a row's keys (the prefill rule) |
+| 220–221 | 4-sequence verify steps: the large FP8 shapes at 17 … 32 rows, the DSA select of 17 … 64 rows |
+| 240–242 | Prefill DSA under the position split: selection records, the next lane's selection ahead, o_proj's input quantized by the merge |
+| 380–382, 670–671 | The common layer's decode PDL, graph-ordered RDMA calls and grouped linears (off: ERNIE's step does not take these paths) |
 
-Off by default (measured, not faster here): 74, 80, 83, 132, 160, 163, 180, 194.
+Off by default (measured, not faster here): 74, 80, 83, 132, 160, 163, 180, 194; retired (no effect under the KV
+position split): 140, 141; the common layer's paths ERNIE's step does not take: 380, 382, 670, 671.
 
 ## Layout
 
-- `engine/src` — the engine: `core` (weights, communication, the KV pool), `model` (the step, DSpark, `patches.def`),
-  `kernels/<family>` (gemm, moe, attn, mhc, linear, dspark, comm, sample). Built at the first start of each machine.
+- `engine/src` — the engine: `core` (weights, communication, the KV pool, the engine interface), `model` (the step,
+  DSpark, `patches.def`), `kernels/<family>` (gemm, moe, attn, mhc, linear, dspark, glue, comm, sample, misc). Built
+  at the first start of each machine.
 - `engine/tests` — the gate, patch_check, wide_check and the kernel tests (development).
 - `server` — the HTTP front, the scheduler (DSpark and copy rounds, prefix checkpoints, admission by the pool), the
-  command link between the ranks, settings, `control.py` (what `start.sh` / `stop.sh` run), `ernie_proto/` (Baidu's
+  command link between the ranks, settings, `control.py` (what `start.sh` / `stop.sh` run), `chat.py` (the chat
+  front), `model.py` and `chat_model.py` (the model's server hooks and its chat protocol), `ernie_proto/` (Baidu's
   template and parser).
 - `docker/Dockerfile` — the image; `tools/tensor_table.py` — the checkpoint's placement over the two ranks.
-- `docs/model.md` — the model's math; `docs/design.md` — how the engine computes it; [CHANGELOG.md](CHANGELOG.md).
+- `docs/model.md` — the model's math; `docs/design.md` — how the engine computes it; `docs/iface.md` — the engine
+  interface the server calls; [CHANGELOG.md](CHANGELOG.md).
+- The engine core, the `comm` / `linear` / `misc` / `sample` kernels, most of `server/`, `checks/` and `tools/` are a
+  common layer shared with the other GB10 engines of this family (ERNIE keeps its own weight placement and step
+  profiler); `plus.toml` holds this engine's names (environment prefix, image, container, served name).
 
 ## Troubleshooting
 

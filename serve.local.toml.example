@@ -1,6 +1,7 @@
 # serve.local.toml — your pair of machines. Copy this file to serve.local.toml (git ignores it) and fill it in.
-# Only what differs from serve.toml goes here; ./start.sh check tells you what is missing. serve.toml holds every
-# setting with its default and explanation; a value here wins over it (and E55_<SECTION>_<KEY> or --set wins over both).
+# Only what differs from serve.toml / serve.model.toml goes here; ./start.sh check tells you what is missing. They
+# hold every setting with its default and explanation; a value here wins over them (and E55_<SECTION>_<KEY> or
+# --set wins over all).
 
 [cluster]
 # Required. How the head node reaches the worker by ssh (key login, no password): "user@host" or a ~/.ssh/config name.
@@ -25,12 +26,12 @@ weights = "/home/user/models/ERNIE-5.5-Flash/ERNIE-5.5-Flash-Preview"
 # slots = 4                         # requests served at the same time
 # context = 1048576                 # tokens a request at most (prompt + output)
 # max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
-# memory_free_gib = 15              # memory left free on each machine after the KV pool
+# memory_free_gib = 12              # memory left free on each machine after the KV pool
 # kv_pool_gib = 0                   # cap on the KV pool (0 = all the room)
 
 # [decode]
-# dspark = true                     # DSpark speculative decoding (false = plain decoding, the draft not loaded)
-# block = 7                         # draft tokens per round (the model card: up to 7 at low concurrency, 2–3 at high)
+# draft = true                      # DSpark speculative decoding (false = plain decoding, the draft not loaded)
+# drafts = 7                        # draft tokens a round, 1 … 15 (0.7.0's decode.dspark / decode.block still work)
 # copy = true                       # copy drafts when a reply repeats text of its history (file rewrites, echoed code)
 
 # [thinking]

@@ -1,6 +1,7 @@
 """Checks against a running server — no reference data needed, stdlib only (Python >= 3.8), any machine that reaches
 the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,thinking,needle]
                                             [--needle 1000000] [--key KEY]
+(the default --only adds media when the model takes images / video: server/model.py MEDIA)
 
   smoke     /v1/models · /health · chat (non-stream, greedy) · chat stream with thinking (reasoning_content / content
             split, usage chunk) · a next turn carrying the reply's reasoning · four at once · a closed stream stops the
@@ -10,10 +11,15 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
             /tokenize /detokenize /version /v1/models/{id}
   tools     OpenAI tools: tool_choice required / named (thinking on and off) / auto with typed arguments / none · a
             named tool that is not offered → 400 · streamed tool-call deltas · parallel_tool_calls false → one call
-  thinking  ERNIE's controls: chat_template_kwargs {"enable_thinking": false} · reasoning_effort low / medium / high
-            and none named · a bad effort → 400 · include_reasoning false · thinking budgets · a loop prompt
-  exact     (only when named in --only) four prompts greedy: alone, all four at once, alone again → the same text; seeded sampling: alone, alone again
-            every time (the engine is deterministic for a seed and batch-invariant)
+  thinking  the effort controls: thinking off by chat_template_kwargs {"enable_thinking": false}, reasoning_effort
+            none and THINK_OFF (MODEL: server/model.py, the template's own off forms) ·
+            on by reasoning_effort low / medium / max and none named (reasoning tokens shown: low / medium carry the
+            server's budgets) · a bad effort → 400 · include_reasoning false · thinking budgets · a loop prompt
+  media     (MODEL: only when the model takes images / video, server/model.py MEDIA) test media made here, sent as data: URLs: a 448×224
+            PNG with a code to read · a second image with another code, the same question → its own code, the first
+            image's rows not reused · a 6 s clip (224×224, 2 fps) showing three digits in turn → the digits in order
+  exact     (only when named in --only) four prompts with seeds: sampled alone and alone again (a restored prefix) →
+            the same text; greedy alone, all four at once, alone again → the same text (deterministic, batch-invariant)
   reuse     (only when named in --only: phase 1 keeps no prefix cache) a five-turn conversation over a ~6K-token
             document: from the second turn on, ≥ 90% of each prompt is reused
   needle    one request per --needle length (cut to the server's context): three short facts hidden at 10% / 50% /
@@ -23,17 +29,42 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
 Requests have thinking off (chat_template_kwargs enable_thinking false) unless a case is about thinking.
 One line per case; exit code 1 if any case fails."""
 import argparse
+import base64
 import json
+import os
 import random
+import re
+import struct
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
+
+# MODEL: the model's expectations, server/model.py (stdlib, no side effects; beside this folder in the repo):
+#   MEDIA: the media the model reads ("image", "video"); () = text only (the media case is then not in the default
+#     --only). IMAGE_ROWS: the prompt rows of the 448×224 test image (the model's processor) — "image 2" checks that
+#     reuse stops before them; 0 = not checked.
+#   THINK_OFF: the chat template's own ways to turn thinking off, as (case name, request fields), checked beside the
+#     common ones (enable_thinking false, reasoning_effort none) — e.g. ("kwargs reasoning_effort <off>",
+#     {"chat_template_kwargs": {"reasoning_effort": "<off>"}}).
+#   REUSE_SHORT: how many rows of the first turn's prompt a next turn (the reply sent back) may read again — 1 when the
+#     template renders the earlier reply otherwise than it was generated (P146's checkpoint before a prompt's last row),
+#     0 when it keeps the reply as generated (the history continues past the prompt's end).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server"))
+try:
+    import model as _model
+except ImportError:  # (this file alone, outside the repo: the text-only defaults)
+    _model = None
+MEDIA = tuple(getattr(_model, "MEDIA", ()))
+IMAGE_ROWS = int(getattr(_model, "IMAGE_ROWS", 0))
+THINK_OFF = tuple(getattr(_model, "THINK_OFF", ()))
+REUSE_SHORT = int(getattr(_model, "REUSE_SHORT", 1))
 
 ap = argparse.ArgumentParser()
 ap.add_argument("url", nargs="?", default="http://127.0.0.1:8888/v1")
-ap.add_argument("--only", default="smoke,api,tools,thinking,needle")
+ap.add_argument("--only", default="smoke,api,tools,thinking," + ("media," if MEDIA else "") + "needle")
 ap.add_argument("--needle", default="1000000", help="prompt lengths in tokens (approximate; cut to the context)")
 ap.add_argument("--key", default=None, help="the server's API key (server.api_key); sent with every request")
 a = ap.parse_args()
@@ -161,15 +192,18 @@ def smoke():
         f"{usage and usage['completion_tokens']} tokens · "
         f"{(usage['completion_tokens'] if usage else 0) / max(dt - (first or 0), 1e-6):.1f} tok/s")
 
-    # the next turn sends the reply back with its reasoning; reuse is shown, not required (phase 1: no prefix cache)
+    # the next turn sends the reply back with its reasoning — reused: at least the first prompt but REUSE_SHORT rows
+    # (MODEL: a template that renders the earlier reply otherwise, e.g. with an empty think block, leaves the history at
+    # the first prompt's end: P146's checkpoint before its last row; one that keeps it: the prompt-end checkpoint)
     turn2 = b["messages"] + [{"role": "assistant", "content": content, "reasoning_content": reasoning},
                              {"role": "user", "content": "And 97?"}]
     t0 = time.time()
     u = chat(turn2, reasoning_effort="low", max_tokens=1)["usage"]
     cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-    say(u["prompt_tokens"] > 0, "next turn", f"prompt {u['prompt_tokens']} · reused {cached} "
-                                             f"({100 * cached / max(u['prompt_tokens'], 1):.0f}%) · first token "
-                                             f"{time.time() - t0:.2f} s")
+    p1 = usage["prompt_tokens"] if usage else 0
+    say(u["prompt_tokens"] > 0 and p1 > 0 and cached >= p1 - REUSE_SHORT, "next turn",
+        f"prompt {u['prompt_tokens']} · reused {cached} ({100 * cached / max(u['prompt_tokens'], 1):.0f}%; needs ≥ the "
+        f"first turn's {p1}{f' − {REUSE_SHORT}' if REUSE_SHORT else ''}) · first token {time.time() - t0:.2f} s")
 
     res = [None] * 4
 
@@ -300,6 +334,24 @@ def tools():
     args = [json.loads(t["function"]["arguments"]) for t in m.get("tool_calls") or []]
     say(c == 200 and bool(args) and all(isinstance(v, int) for x in args for v in x.values()), "auto typed",
         f"{args} · finish {j['choices'][0]['finish_reason'] if c == 200 else c}")
+    # the next turn: the call sent back as generated (with its reasoning: with tools the template keeps it) + the tool's
+    # result — the slot's history continues (reused: the first prompt + the reply but its end token), at least the
+    # first prompt but REUSE_SHORT rows (P146's checkpoints) when the re-rendered reply is not token for token the
+    # generated one
+    if c == 200 and m.get("tool_calls"):
+        u1 = j["usage"]
+        back = [{"role": "user", "content": "Add 2 and 40 using the tool."},
+                {"role": "assistant", "content": m.get("content") or "", "reasoning_content": m.get("reasoning_content"),
+                 "tool_calls": m["tool_calls"]}] + \
+               [{"role": "tool", "tool_call_id": t["id"], "content": "42"} for t in m["tool_calls"]]
+        c2, j2 = ask(back, tools=TOOLS, reasoning_effort="low", max_tokens=1, seed=3)
+        u = j2.get("usage", {}) if c2 == 200 else {}
+        cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+        p1, n2 = u1["prompt_tokens"], u.get("prompt_tokens", 0)
+        hist = p1 + u1["completion_tokens"] - 1
+        where = "the whole history" if cached == hist else f"history {hist}, first prompt {p1}"
+        say(c2 == 200 and cached >= p1 - REUSE_SHORT, "tool turn",
+            f"prompt {n2} · reused {cached} ({100 * cached / max(n2, 1):.0f}%; {where}) · needs ≥ {p1 - REUSE_SHORT}")
     c, j = ask([{"role": "user", "content": "Add 2 and 40 using the tool."}], tools=TOOLS, tool_choice="none",
                max_tokens=1500, seed=3)
     m = j["choices"][0]["message"] if c == 200 else {}
@@ -310,7 +362,7 @@ def tools():
         f"{c} {j.get('error', {}).get('message')}")
 
     # streaming: reasoning field, tool deltas, usage
-    # (the template's default effort: at low ERNIE may leave the thinking empty)
+    # (the template's default effort: at low the model may leave the thinking empty)
     b = body([{"role": "user", "content": "Add 5 and 6 with the tool."}], tools=TOOLS, reasoning_effort="high",
              stream_options={"include_usage": True}, max_tokens=1500)
     keys, fin, usage, tdel = set(), None, None, []
@@ -320,7 +372,7 @@ def tools():
             keys |= set(c0["delta"])
             tdel += c0["delta"].get("tool_calls") or []
             fin = c0.get("finish_reason") or fin
-    # at T 1.0 ERNIE may close the thinking at once (the first token after the template's open think tag, a plain
+    # sampled, the model may close the thinking at once (the first token after the template's open think tag, a plain
     # draw): then there is nothing to stream there; when it thinks, the thinking must come as reasoning_content
     rt = ((usage or {}).get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
     say(bool(tdel) and fin == "tool_calls" and bool(usage) and (rt == 0 or "reasoning_content" in keys), "stream",
@@ -345,25 +397,30 @@ def tools():
 # ---- thinking -----------------------------------------------------------------------------------------------------
 def thinking():
     def think(content, **kw):
-        """A request with only what the case names (no effort named: the template's default, high)."""
+        """A request with only what the case names (no effort named: the template's default)."""
         b = {"model": MODEL, "messages": [{"role": "user", "content": content}], "max_tokens": 2000, "seed": 7}
         b.update(kw)
         c, j = call("/chat/completions", b)
         return c, j, (j["choices"][0]["message"] if c == 200 else {})
 
-    c, j, m = think("What is 17 * 3? Answer with the number.", chat_template_kwargs={"enable_thinking": False})
-    say(c == 200 and not m.get("reasoning_content") and "51" in (m.get("content") or ""), "off",
-        f"enable_thinking false: {c} · reasoning {len(m.get('reasoning_content') or '')} chars · content "
-        f"{(m.get('content') or '')[:30]!r}")
-    for eff in (None, "low", "medium", "high"):
+    for name, kw in (("enable_thinking false", {"chat_template_kwargs": {"enable_thinking": False}}),
+                     ("reasoning_effort none", {"reasoning_effort": "none"}), *THINK_OFF):
+        c, j, m = think("What is 17 * 3? Answer with the number.", **kw)
+        say(c == 200 and not m.get("reasoning_content") and "51" in (m.get("content") or ""), "off",
+            f"{name}: {c} · reasoning {len(m.get('reasoning_content') or '')} chars · content "
+            f"{(m.get('content') or '')[:30]!r}")
+    for eff in (None, "low", "medium", "max"):
         c, j, m = think("What is 17 * 3?", **({"reasoning_effort": eff} if eff else {}))
+        rt = ((j.get("usage") or {}).get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
         say(c == 200 and bool(m.get("reasoning_content")) and bool(m.get("content")), "on",
-            f"reasoning_effort {eff or '(none named)'}: {c} · reasoning {len(m.get('reasoning_content') or '')} chars · "
-            f"content {(m.get('content') or '')[:30]!r} · out {j.get('usage', {}).get('completion_tokens')} tokens")
-    c, j, m = think("hi", reasoning_effort="turbo")
-    say(c == 400, "bad effort", f"{c} {json.dumps(j)[:100]}")
+            f"reasoning_effort {eff or '(none named)'}: {c} · reasoning {len(m.get('reasoning_content') or '')} chars "
+            f"({rt} tokens) · content {(m.get('content') or '')[:30]!r} · out "
+            f"{j.get('usage', {}).get('completion_tokens')} tokens")
+    for bad in ("turbo", "auto"):
+        c, j, m = think("hi", reasoning_effort=bad)
+        say(c == 400, "bad effort", f"{bad}: {c} {json.dumps(j)[:100]}")
 
-    c, j, m = think("What is 6*7?", reasoning_effort="low", include_reasoning=False)
+    c, j, m = think("What is 17*3?", include_reasoning=False)  # one the model thinks about at the default level
     rt = ((j.get("usage") or {}).get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
     say(c == 200 and m.get("reasoning_content") is None and rt > 0, "include_reasoning",
         f"reasoning_content {m.get('reasoning_content')!r} · reasoning_tokens {rt}")
@@ -389,33 +446,201 @@ def thinking():
                           "tokens (see the server's req line: thinking closed (loop)?)")
 
 
+# ---- media --------------------------------------------------------------------------------------------------------
+# (MODEL: MEDIA — only when the model takes images / video.) Test media made here: an RGB PNG, and an MP4 clip of
+# H.264 Baseline whose every frame is an IDR picture of I_PCM macroblocks (the samples as they are: no prediction, no
+# transform — the simplest stream a decoder reads).
+GLYPHS = {"0": "01110 10001 10011 10101 11001 10001 01110", "1": "00100 01100 00100 00100 00100 00100 01110",
+          "2": "01110 10001 00001 00010 00100 01000 11111", "3": "01110 10001 00001 00110 00001 10001 01110",
+          "4": "00010 00110 01010 10010 11111 00010 00010", "5": "11111 10000 11110 00001 00001 10001 01110",
+          "6": "00110 01000 10000 11110 10001 10001 01110", "7": "11111 00001 00010 00100 01000 01000 01000",
+          "8": "01110 10001 10001 01110 10001 10001 01110", "9": "01110 10001 10001 01111 00001 00010 01100",
+          "C": "01110 10001 10000 10000 10000 10001 01110", "D": "11100 10010 10001 10001 10001 10010 11100",
+          "E": "11111 10000 10000 11110 10000 10000 11111", "O": "01110 10001 10001 10001 10001 10001 01110"}
+
+
+def ink(w, h, text, scale):
+    """w × h rows of 0 / 1 (1 = ink): text in the 5 × 7 font, scale pixels a dot, centred"""
+    x0, y0, rows = (w - (6 * len(text) - 1) * scale) // 2, (h - 7 * scale) // 2, [bytearray(w) for _ in range(h)]
+    for k, ch in enumerate(text):
+        for r, dots in enumerate(GLYPHS.get(ch, "").split()):
+            for c, dot in enumerate(dots):
+                if dot == "1":
+                    x = x0 + (6 * k + c) * scale
+                    for y in range(y0 + r * scale, y0 + (r + 1) * scale):
+                        rows[y][x:x + scale] = b"\x01" * scale
+    return rows
+
+
+def png(w, h, text, scale=7):
+    """an RGB PNG: text in black on white"""
+    raw = b"".join(b"\x00" + b"".join(b"\x00\x00\x00" if v else b"\xff\xff\xff" for v in row)
+                   for row in ink(w, h, text, scale))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+class Bits:
+    """an H.264 RBSP: u(n, v), ue(v), byte-aligned raw bytes (out), → a NAL unit"""
+
+    def __init__(self):
+        self.out, self.acc, self.n = bytearray(), 0, 0
+
+    def u(self, n, v):
+        for i in reversed(range(n)):
+            self.acc, self.n = self.acc << 1 | (v >> i) & 1, self.n + 1
+            if self.n == 8:
+                self.out.append(self.acc)
+                self.acc = self.n = 0
+        return self
+
+    def ue(self, v):
+        k = (v + 1).bit_length()
+        return self.u(k - 1, 0).u(k, v + 1)
+
+    def align(self, stop=False):
+        """zero bits to the byte boundary (after rbsp_stop_one_bit when stop)"""
+        self.u(1, 1) if stop else None
+        while self.n:
+            self.u(1, 0)
+        return self
+
+    def nal(self, head):
+        """header byte + the RBSP with emulation prevention (00 00 then a byte ≤ 3: 03 between)"""
+        out, z = bytearray([head]), 0
+        for b in self.out:
+            if z >= 2 and b <= 3:
+                out.append(3)
+                z = 0
+            out.append(b)
+            z = z + 1 if b == 0 else 0
+        return bytes(out)
+
+
+def box(kind, *parts, full=None):
+    """an MP4 box; full = (version, flags) for a full box"""
+    data = (struct.pack(">I", full[0] << 24 | full[1]) if full else b"") + b"".join(parts)
+    return struct.pack(">I", 8 + len(data)) + kind + data
+
+
+def clip(w, h, texts, fps=2, each=4, scale=20):
+    """an MP4 (w, h multiples of 16): each text black on white for `each` frames, `fps` frames a second"""
+    sps = (Bits().u(8, 66).u(8, 0xC0).u(8, 30).ue(0)  # Baseline (constraint sets 0, 1), level 3.0, sps 0
+           .ue(0).ue(2).ue(1).u(1, 0)                 # frame_num 4 bits, POC type 2 (output = decode order), 1 ref
+           .ue(w // 16 - 1).ue(h // 16 - 1)           # size in macroblocks
+           .u(4, 0b1100).align(stop=True).nal(0x67))  # frames only, direct 8×8, no crop, no VUI
+    pps = (Bits().ue(0).ue(0).u(2, 0).ue(0).ue(0).ue(0).u(3, 0)  # CAVLC, one slice group, no weighted prediction
+           .ue(0).ue(0).ue(0)                                       # QP / QS / chroma offsets 0
+           .u(3, 0b100).align(stop=True).nal(0x68))                 # deblocking control in the slice header
+    luma = bytes([235, 16]) + bytes(254)                            # ink 0 / 1 → Y (video range white / black)
+    samples = []
+    for text in texts:
+        Y = [row.translate(luma) for row in ink(w, h, text, scale)]
+        mbs = [b"".join(bytes(Y[y + i][x:x + 16]) for i in range(16)) + b"\x80" * 128
+               for y in range(0, h, 16) for x in range(0, w, 16)]      # 16 × 16 luma, Cb / Cr 8 × 8 neutral
+        for _ in range(each):
+            b = Bits().ue(0).ue(7).ue(0).u(4, 0).ue(len(samples) % 2)   # first MB, I slice, pps, frame_num, idr id
+            b.u(2, 0).ue(0).ue(1)            # keep prior output, short-term · slice_qp_delta 0 · deblocking off
+            for mb in mbs:
+                b.ue(25).align()             # mb_type I_PCM, pcm_alignment_zero_bits
+                b.out += mb
+            f = b.align(stop=True).nal(0x65)
+            samples.append(struct.pack(">I", len(f)) + f)
+    n, ts, delta = len(samples), 1000, 1000 // fps
+    ftyp = box(b"ftyp", b"isom", struct.pack(">I", 512), b"isomiso2avc1mp41")
+    unity = struct.pack(">9I", 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000)
+    avcc = box(b"avcC", bytes([1, 66, 0xC0, 30, 0xFF, 0xE1]), struct.pack(">H", len(sps)), sps, b"\x01",
+               struct.pack(">H", len(pps)), pps)
+    avc1 = box(b"avc1", bytes(6), struct.pack(">H", 1), bytes(16),
+               struct.pack(">HHIIIH", w, h, 0x480000, 0x480000, 0, 1), bytes(32), struct.pack(">Hh", 24, -1), avcc)
+    stbl = box(b"stbl", box(b"stsd", struct.pack(">I", 1), avc1, full=(0, 0)),
+               box(b"stts", struct.pack(">III", 1, n, delta), full=(0, 0)),
+               box(b"stsc", struct.pack(">IIII", 1, 1, n, 1), full=(0, 0)),
+               box(b"stsz", struct.pack(">II", 0, n), *(struct.pack(">I", len(x)) for x in samples), full=(0, 0)),
+               box(b"stco", struct.pack(">II", 1, len(ftyp) + 8), full=(0, 0)))   # mdat's payload, after ftyp
+    minf = box(b"minf", box(b"vmhd", bytes(8), full=(0, 1)),
+               box(b"dinf", box(b"dref", struct.pack(">I", 1), box(b"url ", full=(0, 1)), full=(0, 0))), stbl)
+    mdia = box(b"mdia", box(b"mdhd", struct.pack(">IIIIHH", 0, 0, ts, n * delta, 0x55C4, 0), full=(0, 0)),
+               box(b"hdlr", bytes(4), b"vide", bytes(12), b"VideoHandler\x00", full=(0, 0)), minf)
+    tkhd = box(b"tkhd", struct.pack(">5I", 0, 0, 1, 0, n * delta), bytes(16), unity,
+               struct.pack(">II", w << 16, h << 16), full=(0, 3))
+    mvhd = box(b"mvhd", struct.pack(">5IH", 0, 0, ts, n * delta, 0x10000, 0x100), bytes(10), unity, bytes(24),
+               struct.pack(">I", 2), full=(0, 0))
+    return ftyp + box(b"mdat", *samples) + box(b"moov", mvhd, box(b"trak", tkhd, mdia))
+
+
+def media():
+    if not MEDIA:
+        say(True, "media", "skipped: the model reads text only (MEDIA)")
+        return
+
+    def look(part, question):
+        t0 = time.time()
+        c, j = ask([{"role": "user", "content": [part, {"type": "text", "text": question}]}], max_tokens=48,
+                   temperature=0)
+        txt = (j["choices"][0]["message"]["content"] or "") if c == 200 else ""
+        u = j.get("usage") or {}
+        return c, (txt if c == 200 else json.dumps(j)[:150]), u.get("prompt_tokens", 0), \
+            (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0), time.time() - t0
+
+    q = "What is the code written in the image? Reply with the code only."
+    for k, code in enumerate(("4719", "2583") if "image" in MEDIA else ()):
+        url = "data:image/png;base64," + base64.b64encode(png(448, 224, "CODE " + code)).decode()
+        c, txt, n, cached, dt = look({"type": "image_url", "image_url": {"url": url}}, q)
+        if not k:
+            say(c == 200 and code in txt, "image",
+                f"448×224 PNG 'CODE {code}': {c} · {txt!r} · prompt {n} · {dt:.2f} s")
+        else:  # the same tokens but the image's IMAGE_ROWS rows: reuse stops before them (its prompt ends after them)
+            lim = n - IMAGE_ROWS if IMAGE_ROWS else n
+            say(c == 200 and code in txt and "4719" not in txt and cached <= lim, "image 2",
+                f"'CODE {code}', the same question: {c} · {txt!r} · reused {cached} of {n}" +
+                (f" (≤ {lim}: not the first image's rows)" if IMAGE_ROWS else "") + f" · {dt:.2f} s")
+    if "video" not in MEDIA:
+        return
+    digits = "386"
+    mp4 = clip(224, 224, digits)
+    url = "data:video/mp4;base64," + base64.b64encode(mp4).decode()
+    c, txt, n, cached, dt = look({"type": "video_url", "video_url": {"url": url}},
+                                 "The video shows one digit at a time. Which digits appear, in order? Reply with the "
+                                 "digits only, separated by commas.")
+    got = re.findall(r"\d", txt) if c == 200 else []
+    seen = [d for i, d in enumerate(got) if not i or d != got[i - 1]]
+    say(c == 200 and "".join(seen) == digits, "video",
+        f"6 s 224×224 2 fps ({len(mp4) // 1024} KiB), {', '.join(digits)} in turn: {c} · {txt!r} · prompt {n} · "
+        f"{dt:.2f} s")
+
+
+
+
 # ---- exact --------------------------------------------------------------------------------------------------------
 def exact():
-    """Greedy: the same text alone, all four at once and alone again (the engine's bits do not depend on the batch).
-    Sampled with a seed: the same text alone and alone again. A sampled request at once with others may draw another
-    text from the same distribution: the DSpark rounds (joint verify lengths, copy drafts only alone) depend on the
-    batch, as speculative decoding in other serving engines does — only the distribution is kept, not the sample path."""
+    """the same request gives the same text: sampled with a seed, alone and alone again (a cold read, then a restored
+    prefix); greedy, also four at once (batch-invariant). (Sampled at once is not compared: a drafter may draft a lone
+    sequence's rounds otherwise than rounds of several — e.g. a chain that stops by its own rule — the same
+    distribution, other random draws.)"""
     prompts = ["Describe a lighthouse at night in four sentences.", "List five uses of copper and explain one.",
                "Write a short dialogue between a cat and a clock.", "Explain why ice floats, step by step."]
 
-    def run(i, out, greedy):
-        kw = {"temperature": 0.0} if greedy else {"seed": 100 + i}
-        out[i] = chat([{"role": "user", "content": prompts[i]}], max_tokens=160, **kw)["choices"][0]["message"]["content"]
-    res = {}
-    for greedy in (True, False):
+    def run(i, out, **kw):
+        r = chat([{"role": "user", "content": prompts[i]}], max_tokens=160, seed=100 + i, **kw)
+        out[i] = r["choices"][0]["message"]["content"]
+    for name, kw in (("sampled", {}), ("greedy", {"temperature": 0})):
         alone, together, again = [None] * 4, [None] * 4, [None] * 4
         for i in range(4):
-            run(i, alone, greedy)
-        if greedy:
-            th = [threading.Thread(target=run, args=(i, together, True)) for i in range(4)]
+            run(i, alone, **kw)
+        if kw:
+            th = [threading.Thread(target=run, args=(i, together), kwargs=kw) for i in range(4)]
             [t.start() for t in th]
             [t.join() for t in th]
         for i in range(4):
-            run(i, again, greedy)
-        res[greedy] = [alone[i] == again[i] and (not greedy or alone[i] == together[i]) for i in range(4)]
-    g, s = res[True], res[False]
-    say(all(g) and all(s), "exact", f"greedy 4 prompts × (alone, at once, alone again): {sum(g)}/4 identical · "
-                                    f"seeded sampling × (alone, alone again): {sum(s)}/4 identical")
+            run(i, again, **kw)
+        same = [alone[i] == again[i] and (not kw or alone[i] == together[i]) for i in range(4)]
+        diff = [i for i in range(4) if not same[i]]
+        say(all(same), "exact", f"{name}: 4 prompts × (alone, {'at once, ' if kw else ''}alone again): {sum(same)}/4 "
+                                "identical" + (f" · differs: {diff}" if diff else ""))
 
 
 # ---- filler text --------------------------------------------------------------------------------------------------
@@ -489,7 +714,7 @@ def needle():
 
 
 for name, fn in (("key", key), ("smoke", smoke), ("api", api), ("tools", tools), ("thinking", thinking),
-                 ("exact", exact), ("reuse", reuse), ("needle", needle)):
+                 ("media", media), ("exact", exact), ("reuse", reuse), ("needle", needle)):
     if name in only:
         try:
             fn()

@@ -10,7 +10,7 @@
 #include <cstring>
 
 #include "core/log.h"
-#include "kernels/misc/misc.h"
+#include "kernels/glue/glue.h"
 #include "kernels/sample/sample.h"
 #include "model/layer.h"
 #include "model/patches.h"
@@ -23,6 +23,14 @@ T* dmalloc(size_t n) {
   T* p = nullptr;
   CUDA_CHECK(cudaMalloc(&p, n * sizeof(T)));
   CUDA_CHECK(cudaMemset(p, 0, n * sizeof(T)));
+  return p;
+}
+// mem_free_gib's exchange [8], zeroed on the engine stream s: its first exchange (an H2D copy on s) is ordered after
+// the zeros (dmalloc's legacy-stream memset is not ordered with the non-blocking s)
+float* mem_alloc(cudaStream_t s) {
+  float* p = nullptr;
+  CUDA_CHECK(cudaMalloc(&p, 8 * sizeof(float)));
+  CUDA_CHECK(cudaMemsetAsync(p, 0, 8 * sizeof(float), s));
   return p;
 }
 float bf16_to_f(uint16_t b) {
@@ -419,7 +427,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
       d.ctx = int(dsa_cap_), d.split = 1, d.rank = r;
       dc_.push_back(d);
     }
-    mem_d_ = dmalloc<float>(8);
+    mem_d_ = mem_alloc(s_);
   } else {
     for (int i = 0; i < n_hca; i++) {
       HcaCache h;
@@ -685,6 +693,10 @@ size_t Engine::ckpt_held(int slot) const {
   return n;
 }
 
+size_t Engine::ckpt_chunks(int slot, int k) const {
+  return ck_.empty() ? 0 : pool_->mapped(ck_.at(slot).at(k).id) / KvPool::kChunk;
+}
+
 void Engine::ckpt_init(int per_slot) {
   if (!ckpt_on() || per_slot < 1) return;
   if (ck_.empty()) {  // address ranges only: an entry's chunks are mapped at its save
@@ -771,7 +783,7 @@ void Engine::ckpt_drop(int slot, int k) {
 }
 
 std::vector<double> Engine::mem_free_gib() {
-  if (!mem_d_) mem_d_ = dmalloc<float>(8);  // (P125 off: on the first call)
+  if (!mem_d_) mem_d_ = mem_alloc(s_);  // (P125 off: on the first call)
   const float v[2] = {float(mem_free_local()), 0.f};
   CUDA_CHECK(cudaMemcpyAsync(mem_d_, v, 8, cudaMemcpyHostToDevice, s_));
   comm_->all_gather_f32(mem_d_, mem_d_ + 4, 2, s_);  // [rank0 ‖ rank1], 2 floats each
@@ -1826,7 +1838,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   if (prefill && verify_) qlog::fail("step", "a verify step is a decode step (prefill = true)");
   // the step's kind for every kernel call below (core/step_kind.h): the caller's prefill flag, never M; back to the
   // previous kind (decode outside steps) when the step returns or throws
-  const StepKind kind(prefill);
+  const StepScope kind(prefill);
   std::vector<RowMeta> meta(M);
   int max_hca = 0, max_pos = 0, max_dsa = 0;
   for (int b = 0; b < B; b++) {

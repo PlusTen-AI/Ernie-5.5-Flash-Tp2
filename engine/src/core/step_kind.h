@@ -1,6 +1,6 @@
 // step_kind.h — the kind of the step being run: a prefill chunk, or a decode / verify / draft step. Host only.
 //
-// Who sets it: only the step's caller knows. Engine::step(…, prefill) sets it for the length of the step (StepKind
+// Who sets it: only the step's caller knows. Engine::step(…, prefill) sets it for the length of the step (StepScope
 // below, also on an exception); the server passes prefill = true for prompt chunks (fill, the prompt's last chunk
 // through step / run, forced-token injections) and false for decode steps; spec_round / spec_copy verify steps and
 // every draft pass (spec_draft, outside any step) run with it off. Outside a step it is off (decode).
@@ -29,12 +29,12 @@ inline bool step_prefill() { return step_prefill_ref(); }
 inline void set_step_prefill(bool on) { step_prefill_ref() = on; }
 
 // Scoped: the kind for one step, back to the previous kind when it ends (also when it throws, e.g. KvFull)
-struct StepKind {
+struct StepScope {
   bool prev;
-  explicit StepKind(bool prefill) : prev(step_prefill()) { set_step_prefill(prefill); }
-  ~StepKind() { set_step_prefill(prev); }
-  StepKind(const StepKind&) = delete;
-  StepKind& operator=(const StepKind&) = delete;
+  explicit StepScope(bool prefill) : prev(step_prefill()) { set_step_prefill(prefill); }
+  ~StepScope() { set_step_prefill(prev); }
+  StepScope(const StepScope&) = delete;
+  StepScope& operator=(const StepScope&) = delete;
 };
 
 }  // namespace e55

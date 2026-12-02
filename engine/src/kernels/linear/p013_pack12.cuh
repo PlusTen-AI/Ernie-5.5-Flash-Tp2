@@ -7,7 +7,7 @@
 // [s · c], c = (e >> 1) − b ∈ 0…7, with one b per row: b = max(max over the row of (e >> 1) − 7, 0). The window is the 16
 // exponents 2b … 2b+15, the row's largest at its top or one below. A value with e >> 1 < b (a small value, or ±0 or a
 // subnormal when b > 0) is an exception: nibble [s · 0], and its exact high byte goes to a side list of its 16-row tile.
-// Measured on this checkpoint's lm_head halves: 0.0128 % exceptions, 5.2 per tile (max 18), no zeros/subnormals/inf/NaN.
+// Measured on an earlier checkpoint's lm_head halves: 0.0128 % exceptions, 5.2 per tile (max 18), no zeros/subnormals/inf/NaN.
 // Layout per (16-row tile T, k32 block kb): 768 B (bf16: 1024), same lanes as the bf16 copy — lane (g, t) holds row
 // 16T+g, k 32kb+8t … +7 (values 0–7) and row 16T+g+8, same k (values 8–15):
 //   [lane·16, +16)       low bytes of values 0 … 15

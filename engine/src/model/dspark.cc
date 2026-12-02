@@ -33,7 +33,7 @@
 
 #include "core/log.h"
 #include "kernels/dspark/dspark.h"
-#include "kernels/misc/misc.h"
+#include "kernels/glue/glue.h"
 #include "kernels/sample/sample.h"
 #include "model/layer.h"
 #include "model/model.h"
@@ -699,7 +699,7 @@ void Engine::spec_draft(const std::vector<SpecSeq*>& seqs) {
   Dsp& d = *dsp_;
   const int B = int(seqs.size());
   if (B < 1 || B > kDspMaxN) qlog::fail("dspark", "spec_draft: %d sequences", B);
-  const StepKind kind(false);  // a draft pass is decode kind (core/step_kind.h): the target's decode-bit kernels
+  const StepScope kind(false);  // a draft pass is decode kind (core/step_kind.h): the target's decode-bit kernels
   std::vector<int> ids, rs, ri, r0(B), lasts(B);
   std::vector<RowMeta> meta;
   int maxN = 0;
@@ -954,7 +954,8 @@ void Engine::spec_round_cost(const std::vector<float>& ms, int rmax) {
   // in the last bit (a caller's measured ms) would part the ranks
   const size_t n = ms.size();
   std::vector<float> t(n);
-  float* dv = dmalloc<float>(3 * n);
+  float* dv = nullptr;  // (no zero fill: every element is written on s_ before it is read — a legacy-stream memset
+  CUDA_CHECK(cudaMalloc(&dv, 3 * n * sizeof(float)));  // would not be ordered with s_'s copy below)
   CUDA_CHECK(cudaMemcpyAsync(dv, ms.data(), n * 4, cudaMemcpyHostToDevice, s_));
   comm_->all_gather_f32(dv, dv + n, n, s_);  // [rank 0 ‖ rank 1]
   CUDA_CHECK(cudaMemcpyAsync(t.data(), dv + n, n * 4, cudaMemcpyDeviceToHost, s_));

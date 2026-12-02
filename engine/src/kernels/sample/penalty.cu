@@ -14,7 +14,7 @@
 #include "core/log.h"
 #include "kernels/sample/sample.h"
 
-namespace e55 {
+namespace PLUS_NS {
 namespace {
 
 constexpr int kPT = 256;                    // threads per CTA
@@ -150,4 +150,4 @@ void penalty_add(const PenSeq* seqs, int B, const int* tok, const int* t_start, 
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace e55
+}  // namespace PLUS_NS

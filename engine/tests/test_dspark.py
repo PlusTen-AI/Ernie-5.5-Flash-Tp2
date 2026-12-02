@@ -218,9 +218,9 @@ def prefill(slot, ids):
     for c0 in range(0, T, MAXR):
         c1 = min(T, c0 + MAXR)
         if c1 < T:
-            E.fill(ids[c0:c1], list(range(c0, c1)), [slot], [0, c1 - c0])
+            E.fill(iface.PROMPT, ids[c0:c1], list(range(c0, c1)), [slot], [0, c1 - c0], [])
         else:
-            lg = E.step(ids[c0:c1], list(range(c0, c1)), [slot], [0, c1 - c0], False)
+            lg = E.step(iface.DECODE, ids[c0:c1], list(range(c0, c1)), [slot], [0, c1 - c0], False)
     return lg[0]
 
 
@@ -341,7 +341,7 @@ def plain(slot, ids, think_cap, answer):
             te = len(seq) - 1
         if nxt in chat.eos or (te >= 0 and len(seq) - 1 - te >= answer) or len(seq) >= T + think_cap + answer + 8:
             break
-        lg = E.step([nxt], [len(seq) - 1], [slot], [0, 1], False)[0]
+        lg = E.step(iface.DECODE, [nxt], [len(seq) - 1], [slot], [0, 1], False)[0]
         lgs[len(seq) - 1] = lg
         steps += 1
     dt = (time.time() - t) / max(1, steps)
@@ -355,7 +355,7 @@ def spec_single(name, ids, ref, N, gate=0.0, temp=0.0, top_p=1.0, check=True):
     lg0 = prefill(0, ids)
     if check:
         assert torch.equal(lg0, lgs[T - 1]), "prefill logits differ"
-    tok = E.spec_begin(0, N, temp, SEED, 0, gate=gate, top_p=top_p)
+    tok = begin(0, N, temp, SEED, 0, gate=gate, top_p=top_p)
     out = list(ids) + [tok]
     st = {"think": [0, 0.0, 0], "answer": [0, 0.0, 0]}  # tokens, s, rounds
     cmp = dict(rows=0, bad=0, after_rej=0, after_rej_bad=0, cross_rej=0)
@@ -479,7 +479,7 @@ def curve():
             E.set_history(0, P0)
             torch.cuda.synchronize()
             t = time.time()
-            E.step(seq[P0:P0 + n], list(range(P0, P0 + n)), [0], [0, n], True)
+            E.step(iface.DECODE, seq[P0:P0 + n], list(range(P0, P0 + n)), [0], [0, n], True)
             torch.cuda.synchronize()
             ms.append((time.time() - t) * 1e3)
         ex, steps = E.expert_take()
@@ -531,7 +531,7 @@ def multi(names, kws, N, think_cap, answer, gate=0.0, temp=0.0, top_p=1.0, plain
     first = []
     for b in range(B):
         prefill(b, ids[b])
-        first.append(E.spec_begin(b, N, temp, SEED + b, 0, gate=gate, top_p=top_p, draft=False))
+        first.append(begin(b, N, temp, SEED + b, 0, gate=gate, top_p=top_p, draft=False))
     E.spec_draft(list(range(B)))
     out = [list(ids[b]) + [first[b]] for b in range(B)]
     T = [len(x) for x in ids]
@@ -615,7 +615,7 @@ def c4():
         torch.cuda.synchronize()
         t = time.time()
         for i in range(n):
-            lg = E.step(toks, [p + i for p in pos], [0, 1, 2, 3], [0, 1, 2, 3, 4], False)
+            lg = E.step(iface.DECODE, toks, [p + i for p in pos], [0, 1, 2, 3], [0, 1, 2, 3, 4], False)
             toks = [int(lg[b].argmax()) for b in range(4)]
         torch.cuda.synchronize()
         dt = (time.time() - t) / n
@@ -755,8 +755,9 @@ def draftms():
                 E.set_history(0, P)
                 g[(P, N)] = E.draft_at(0, seq[P], P, N)
         E.set_history(0, P0 - 1)  # one sampled draw: the target step at P0 − 1 again (the same bytes), then
-        E.step([seq[P0 - 1]], [P0 - 1], [0], [0, 1], False)  # spec_begin samples the token at P0 and drafts from it
-        tok = E.spec_begin(0, 7, 1.0, SEED, 0, top_p=0.95)
+        # spec_begin samples the token at P0 and drafts from it
+        E.step(iface.DECODE, [seq[P0 - 1]], [P0 - 1], [0], [0, 1], False)
+        tok = begin(0, 7, 1.0, SEED, 0, top_p=0.95)
         got.append((g, (tok, E.spec_drafts(0), E.spec_conf(0))))
     if len(got) == 2:
         (g0, s0), (g1, s1) = got
@@ -783,15 +784,27 @@ def draftms():
     E.reset(0)
 
 
+def begin(slot, depth, temp, seed, lrow, gate=0.0, draft=True, **kw):
+    """0.7.0's spec_begin (a depth and a gate per sequence) on the iface 1 binding: the first token, then (draft) this
+    depth's drafts"""
+    t = E.spec_begin(slot, temp, seed, lrow, draft=False, **kw)
+    E.spec_depth(slot, depth)
+    E.spec_gate(slot, gate)
+    if draft:
+        E.spec_draft([slot])
+    return t
+
+
 def tp2():
-    global E, chat
+    global E, chat, iface
     import ext
+    import iface  # (server/, on the path through ext)
     from chat import Chat
     t0 = time.time()
     E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-    E.init(a.model, a.table, a.rank, a.head_ip, 4, 8192, MAXR, 64, a.port)
+    E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, 4, 8192, MAXR, 64))
     f0 = torch.cuda.mem_get_info()[0] / 2**30
-    E.dspark_init()
+    E.draft_init("dspark", {"block": 7})
     f1 = torch.cuda.mem_get_info()[0] / 2**30
     print(f"[mem] rank{a.rank} · 4 slots × 8192 · rows {MAXR} · logit rows 64: engine {f0:.1f} GiB free · + draft "
           f"{f1:.1f} GiB free", flush=True)

@@ -19,6 +19,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ext  # noqa: E402
+import iface  # noqa: E402  # (server/, on the path through ext)
 import torch  # noqa: E402
 
 ap = argparse.ArgumentParser()
@@ -48,7 +49,7 @@ E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build-wide{a.rank}.log",
 if a.seqs:
     B, r = a.seqs, a.seq_rows
     n = [a.seq_base + b * a.seq_step for b in range(B)]
-    E.init(a.model, a.table, a.rank, a.head_ip, 2 * B, max(n) + r + 64, CH, B * r, a.port)
+    E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, 2 * B, max(n) + r + 64, CH, B * r))
     PJ = json.load(open(a.prompts))
     src = PJ["doc_long"] + PJ["en_tools"]
     src = src * ((max(n) + r + B * 997) // len(src) + 2)
@@ -59,23 +60,24 @@ if a.seqs:
             E.reset(sl)
             for c0 in range(0, n[b], CH):
                 c1 = min(c0 + CH, n[b])
-                E.fill(seqs[b][c0:c1], list(range(c0, c1)), [sl], [0, c1 - c0])
+                E.fill(iface.PROMPT, seqs[b][c0:c1], list(range(c0, c1)), [sl], [0, c1 - c0], [])
     say(f"[wide] {B} sequences × 2 slots prefilled ({n[0]:,} … {n[-1]:,} tokens) · {time.time() - t0:.0f} s")
     ids, pos, ss = [], [], [0]
     for b in range(B):
         ids += seqs[b][n[b]:n[b] + r]
         pos += list(range(n[b], n[b] + r))
         ss.append(ss[-1] + r)
-    wide = E.step(ids, pos, list(range(B)), ss, True).cpu()  # (decode kind: a verify step's rows)
+    wide = E.step(iface.DECODE, ids, pos, list(range(B)), ss, True).cpu()  # (decode kind: a verify step's rows)
     bad = []
     for b in range(B):
-        alone = E.step(seqs[b][n[b]:n[b] + r], list(range(n[b], n[b] + r)), [B + b], [0, r], True).cpu()
+        alone = E.step(iface.DECODE, seqs[b][n[b]:n[b] + r], list(range(n[b], n[b] + r)), [B + b], [0, r],
+                       True).cpu()
         bad += [b * r + i for i in range(r) if not torch.equal(wide[b * r + i], alone[i])]
     say(f"[wide] {B} × {r} = {B * r}-row step vs each sequence's {r} rows alone: " +
         (f"bitwise equal {B * r}/{B * r}" if not bad else f"DIFFER at rows {bad[:12]} ({len(bad)}/{B * r})"))
     E.close()
     sys.exit(0 if not bad else 1)
-E.init(a.model, a.table, a.rank, a.head_ip, 2, a.ctx + a.rows + 64, CH, a.rows, a.port)
+E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, 2, a.ctx + a.rows + 64, CH, a.rows))
 d = json.load(open(a.prompts))["doc_long"]
 T = (d * ((a.ctx + a.rows) // len(d) + 2))[:a.ctx + a.rows]
 t0 = time.time()
@@ -83,12 +85,12 @@ for s in (0, 1):
     E.reset(s)
     for c0 in range(0, a.ctx, CH):
         c1 = min(c0 + CH, a.ctx)
-        E.step(T[c0:c1], list(range(c0, c1)), [s], [0, c1 - c0], False)
+        E.step(iface.DECODE, T[c0:c1], list(range(c0, c1)), [s], [0, c1 - c0], False)
 say(f"[wide] two slots prefilled to {a.ctx:,} · {time.time() - t0:.0f} s")
 P = a.ctx
-wide = E.step(T[P:P + a.rows], list(range(P, P + a.rows)), [0], [0, a.rows], True).cpu()
+wide = E.step(iface.DECODE, T[P:P + a.rows], list(range(P, P + a.rows)), [0], [0, a.rows], True).cpu()
 bad = [i for i in range(a.rows)
-       if not torch.equal(wide[i], E.step([T[P + i]], [P + i], [1], [0, 1], False).cpu()[0])]
+       if not torch.equal(wide[i], E.step(iface.DECODE, [T[P + i]], [P + i], [1], [0, 1], False).cpu()[0])]
 say(f"[wide] {a.rows}-row step at {P:,} vs one-row steps: " + (f"bitwise equal {a.rows}/{a.rows}" if not bad else
     f"DIFFER at rows {bad[:12]} ({len(bad)}/{a.rows})"))
 E.close()

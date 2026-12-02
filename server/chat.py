@@ -1,51 +1,64 @@
-"""Chat side of the server: ERNIE's protocol as the checkpoint ships it (server/ernie_proto: encoding_ernie.py renders a
-conversation into segments, tokens.py turns segments into ids, decoding_ernie.py parses a completion), plus what the
-HTTP front needs around it: the request's thinking decision, tool normalisation, incremental detokenising and a
-streaming parser. Pure Python on the head node; the engine never sees text.
+"""Chat side of the server (common frame; the model's part is server/chat_model.py, docs/iface.md §2): the checkpoint's
+chat template rendered as Hugging Face renders it (server/proto/render.py), the rendered spans turned into ids
+(proto/tokens.py), plus what the HTTP front needs around it: the request's thinking decision, message / tool
+normalisation as vLLM hands them to the template, incremental detokenising (proto/stream.py) and a streaming parser.
+Pure Python on the head node; the engine never sees text.
 
-Client text never becomes a control token: the renderer marks only its own literals as control segments, and
-everything else is BPE-encoded without the added tokens (tokens.py) — the checkpoint's own rule, so
-server.plain_specials (true, the default) needs no quoting here. server.plain_specials = false: every segment's
-added-token text becomes the token, as a plain tokenizer over the rendered text would do (a client's written
-"<|ernie:im_end|>" too).
+Client text can never become a control token (server.plain_specials, default on): every client string is marked
+before rendering, and only the template's own text may hold added tokens; the text between two of them is one BPE run
+as in Hugging Face, so a prompt without special-looking text gets the plain tokenizer's ids.
 
-Parser (decoding_ernie.py's grammar, on token ids so a written marker stays text): the output starts in reasoning when
-thinking is on (the generation prompt ends with <ernie:think>), </ernie:think> switches to content, <ernie:tool_call>
-starts a tool block of <invoke name="…"><parameter name="…">value</parameter>…</invoke> that ends at
-</ernie:tool_call>; arguments are resolved against the tool's JSON schema as decoding_ernie does (string vs JSON
-value), raw strings when the schema cannot decide. <|ernie:im_end|> / <|ERNIE_MASK|> end the reply (generation_config
-eos 8 and 2; the scheduler stops there)."""
-import dataclasses
+Efforts (the common mapping): none / no_think / enable_thinking false → thinking off; a named effort → the level of
+chat_model.EFFORT_LEVEL (minimal / low → low; xhigh / max → the template's top level), none named →
+chat_model.EFFORT_DEFAULT (the template's default); anything else → 400. Each level has its [thinking] budget_<level>
+(0 = none). chat_model.template_vars turns the decision into the template's own variables; a template without an off
+switch (chat_model.OFF_CLOSES_THINK) gets the server's off: the generation prompt's open think block closed at once,
+as the template writes a turn without reasoning, so the reply starts in content.
+
+Parser: chat_model.Parser when the model has its own flow (its official reasoning / tool parsers ported token for
+token), else BlockParser below with the model's call grammar (chat_model.parse_call). Either turns a reply's token ids
+into events (kind, value): ("reasoning", text), ("content", text), ("tool_delta", chunk), ("tool", call). Added tokens
+marked special never show in text; the end tokens (generation_config eos) end the reply — the scheduler stops there.
+
+A protocol that is not a Jinja template (MODEL: chat_model.Chat, e.g. the checkpoint's own Python encoder) replaces
+the Jinja Chat with its own, with its request normalisation (end of this file).
+
+Media (MODEL: server/media.py, a model with image / video inputs): user messages' image / video parts are kept in
+order (Messages.media), the template writes their placeholders and encode_chat expands them (Prompt.media: the feature
+rows and the patch bytes, fed by the scheduler). A model without media.py refuses media parts."""
 import json
 import os
+from dataclasses import dataclass
 
-from tokenizers import Tokenizer
+import jinja2
 
-from ernie_proto import decoding_ernie as dec
-from ernie_proto.encoding_ernie import (CALL, CALL_END, END, MASK, START, THINK, THINK_END, EncodeSegment,
-                                        render_chat)
-from ernie_proto.tokens import SegmentTokenizer
+import chat_model as M  # MODEL: the template's markers, efforts and parser (server/chat_model.py)
+from proto import render as hr
+from proto.stream import Detok, add_call, qlog  # noqa: F401  (Detok: app.py's)
+from proto.tokens import SpanTokenizer
 
-try:
-    import qlog  # tools/qlog.py (the server puts tools/ on the path)
-except ImportError:  # pragma: no cover — chat.py used on its own
-    qlog = None
+try:  # MODEL: server/media.py, a model with image / video inputs
+    import media
+except ModuleNotFoundError as e:
+    if e.name != "media":
+        raise
+    media = None
 
-EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-EFFORT_ALIAS = {"minimal": "low", "xhigh": "high", "max": "high"}  # ERNIE's template: low / medium / high
-
-
-class TemplateError(ValueError):
-    pass
+TemplateError = hr.TemplateError
+EFFORTS = ("none", "no_think", "minimal", "low", "medium", "high", "xhigh", "max")
+EFFORT_LEVEL = M.EFFORT_LEVEL  # a named effort → the [thinking] budget_* level (and the template's, chat_model)
+TEXT_PARTS = ("text", "input_text", "output_text")
+MEDIA_PARTS = ("image_url", "image", "video_url", "video")  # (server/media.py; user messages)
+BILLING_HEADER = "x-anthropic-billing-header"  # vLLM drops this line of system text (it changes every request)
 
 
 def thinking_mode(body):
-    """Thinking on/off and level from any of the request forms clients use, read in one place so the template and
-    the parser see the same decision: reasoning_effort (OpenAI; as vLLM it overrides chat_template_kwargs'),
+    """Thinking on/off and budget level from any of the request forms clients use, read in one place so the template
+    and the parser see the same decision: reasoning_effort (OpenAI; as vLLM it overrides chat_template_kwargs'),
     chat_template_kwargs {enable_thinking (wins for on/off), reasoning_effort}, reasoning {enabled, effort}
     (OpenRouter style), think (Ollama style: bool or a level).
-    Effort "none" turns thinking off wherever it comes from. Levels: minimal → low, xhigh / max → high, unset → high.
-    Returns (enabled, level or None)."""
+    Effort none / no_think turns thinking off wherever it comes from. Levels (chat_model.EFFORT_LEVEL; the [thinking]
+    budget_* key), unset → chat_model.EFFORT_DEFAULT. Returns (enabled, level or None)."""
     kw = body.get("chat_template_kwargs") or {}
     if not isinstance(kw, dict):
         raise ValueError("chat_template_kwargs must be an object")
@@ -64,14 +77,15 @@ def thinking_mode(body):
         en = think
     else:
         en = True
-    if eff == "none":
+    if eff in ("none", "no_think"):
         en = False
-    return en, ((EFFORT_ALIAS.get(eff, eff) or "high") if en else None)
+    return en, (EFFORT_LEVEL.get(eff, M.EFFORT_DEFAULT) if en else None)
 
 
 def normalize_tools(tools):
-    """Tools as vLLM's request model dumps them: {"type": "function", "function": {name, description, parameters}}
-    (description / parameters null when absent; strict only when set; other keys dropped)."""
+    """Tools as vLLM's request model dumps them: {"type": "function", "function": {name, description, parameters,
+    strict / defer_loading when set}} (description / parameters null when absent, other keys dropped; a tool-level
+    defer_loading moves into the function, where the template reads it)."""
     if tools is None:
         return None
     if not isinstance(tools, list) or not tools:
@@ -79,199 +93,360 @@ def normalize_tools(tools):
                          "entirely.")
     out = []
     for t in tools:
-        f = (t or {}).get("function") or {}
-        if not isinstance(f.get("name"), str):
+        f = (t or {}).get("function") if isinstance(t, dict) else None
+        if not isinstance(f, dict) or not isinstance(f.get("name"), str):
             raise ValueError("each tool needs function.name")
+        if f.get("parameters") is not None and not isinstance(f["parameters"], dict):
+            raise ValueError("function.parameters must be an object")
         g = {"name": f["name"], "description": f.get("description"), "parameters": f.get("parameters")}
-        if f.get("strict") is not None:
-            g["strict"] = f["strict"]
+        for k in ("strict", "defer_loading"):
+            v = f.get(k) if f.get(k) is not None else (t.get(k) if k == "defer_loading" else None)
+            if v is not None:
+                g[k] = v
         out.append({"type": "function", "function": g})
     return out
 
 
+def _text(i, role, c, media_parts=None):
+    """A message's content as vLLM's "string" content format gives it to the template: text parts joined by "\\n".
+    With image / video parts (a model with media: user messages; collected in media_parts in authored order) the
+    content stays a list of parts in order (the template writes the placeholders). media_parts None: text only."""
+    if c is None:
+        return ""
+    if isinstance(c, str):
+        c = [c]
+    if not isinstance(c, list):
+        raise ValueError(f"messages[{i}].content must be a string or an array of content parts")
+    texts, parts = [], []
+    for p in c:
+        if isinstance(p, dict) and p.get("type") in MEDIA_PARTS and media_parts is not None:
+            if role != "user":
+                raise ValueError(f"messages[{i}]: image / video parts are read in user messages only")
+            media_parts.append(p)
+            parts.append({"type": p["type"]})
+            continue
+        if isinstance(p, str):
+            t = p
+        elif isinstance(p, dict) and p.get("type", "text") in TEXT_PARTS + ("refusal",):
+            t = p.get("refusal" if p.get("type") == "refusal" else "text")
+            if t is None:
+                continue
+            if not isinstance(t, str):
+                raise ValueError(f"messages[{i}]: text parts need a string")
+        elif media_parts is None:
+            raise ValueError(f"messages[{i}]: only text content parts are supported (this model reads text only)")
+        else:
+            kind = p.get("type") if isinstance(p, dict) else type(p).__name__
+            raise ValueError(f"messages[{i}]: unsupported content part type {kind!r}")
+        if role == "system" and t.startswith(BILLING_HEADER):
+            t = t.partition("\n")[2]
+            if not t:
+                continue
+        texts.append(t)
+        parts.append({"type": "text", "text": t})
+    if len(parts) != len(texts):
+        return parts
+    return "\n".join(texts)
+
+
+class Messages(list):
+    """normalize_messages' result: the conversation, and its image / video parts in authored order (.media)"""
+    media = ()
+
+
+class Prompt(list):
+    """Prompt token ids with their media (media.Plan: the feature rows and the patch bytes) — the scheduler reads
+    .media; slices are plain lists, `+` keeps it (a forced tool-call prefix)."""
+    media = None
+
+    def __add__(self, other):
+        p = Prompt(list.__add__(self, other))
+        p.media = self.media
+        return p
+
+
+def _tool_calls(i, calls):
+    """Assistant tool_calls as vLLM gives them to the template: arguments parsed from their JSON string into an object
+    (empty, invalid or not an object → {})."""
+    out = []
+    for tc in calls:
+        if not isinstance(tc, dict):
+            raise ValueError("assistant tool_calls entries must be objects.")
+        f = tc.get("function")
+        if tc.get("type", "function") != "function" or not isinstance(f, dict):
+            raise ValueError("chat completions only support assistant tool_calls of type 'function'.")
+        if not isinstance(f.get("name"), str):
+            raise ValueError(f"messages[{i}].tool_calls: each call needs function.name")
+        a = f.get("arguments")
+        if not a:
+            a = {}
+        elif isinstance(a, str):
+            try:
+                a = json.loads(a)
+            except ValueError:
+                a = {}
+        if not isinstance(a, dict):
+            a = {}
+        out.append(dict(tc, function=dict(f, arguments=a)))
+    return out
+
+
 def normalize_messages(messages):
-    """OpenAI chat messages → the renderer's: "developer" is a system message; text parts stay; media parts are
-    refused (this checkpoint reads text only); a null content is empty."""
+    """OpenAI chat messages → the conversation vLLM renders: content as one string, reasoning_content folded into
+    reasoning (both set), tool-call arguments as objects; "developer" messages become system ones and, when any is
+    sent, all system messages are merged into one at the front ("\\n\\n" between them) — vLLM's rule for a template
+    that does not name the developer role. Image / video parts of user messages → .media (the content keeps them; a
+    model without media refuses them)."""
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty array")
-    out = []
+    out, dev, mp = Messages(), False, ([] if media else None)
     for i, m in enumerate(messages):
-        if not isinstance(m, dict):
-            raise ValueError(f"messages[{i}] must be an object")
-        m = dict(m)
-        if m.get("role") == "developer":
-            m["role"] = "system"
+        if not isinstance(m, dict) or not isinstance(m.get("role"), str):
+            raise ValueError(f"messages[{i}] must be an object with a role")
+        role = m["role"]
         c = m.get("content")
-        if isinstance(c, list):
-            for p in c:
-                if not isinstance(p, dict) or p.get("type") not in ("text", "input_text"):
-                    raise ValueError(f"messages[{i}]: only text content parts are supported (this model reads text "
-                                     "only)")
-            m["content"] = [{"type": "text", "text": p.get("text", "")} for p in c]
-        elif c is None:
-            m["content"] = ""
-        out.append(m)
+        if role == "assistant" and isinstance(m.get("refusal"), str) and m["refusal"] and not c:
+            c = [{"type": "refusal", "refusal": m["refusal"]}]
+        n = {"role": role, "content": _text(i, role, c, mp)}
+        if role == "assistant":
+            rs = m.get("reasoning") if m.get("reasoning") is not None else m.get("reasoning_content")
+            if rs is not None:
+                if not isinstance(rs, str):
+                    raise ValueError(f"messages[{i}].reasoning must be a string")
+                n["reasoning"] = n["reasoning_content"] = rs
+            if m.get("tool_calls"):
+                if not isinstance(m["tool_calls"], list):
+                    raise ValueError(f"messages[{i}].tool_calls must be an array")
+                n["tool_calls"] = _tool_calls(i, m["tool_calls"])
+        elif role == "tool" and m.get("tool_call_id") is not None:
+            n["tool_call_id"] = m["tool_call_id"]
+        if isinstance(m.get("name"), str):
+            n["name"] = m["name"]
+        if role == "developer":
+            n["role"], dev = "system", True
+        out.append(n)
+    if dev and any(m["role"] == "system" for m in out[1:]):
+        sysc = [m["content"] for m in out if m["role"] == "system" and m["content"]]
+        out = Messages([{"role": "system", "content": "\n\n".join(sysc)}] + [m for m in out if m["role"] != "system"])
+    out.media = tuple(mp or ())
     return out
+
+
+@dataclass(frozen=True)
+class MRendered(hr.Rendered):
+    """A render with image / video parts: encode_chat expands their placeholders (server/media.py)."""
+    media: tuple = ()
 
 
 class Chat:
     def __init__(self, model_dir, plain_specials=True):
-        self.plain = plain_specials  # server.plain_specials (false: client text may hold control tokens)
-        self.seg = SegmentTokenizer(model_dir)
+        self.seg = SpanTokenizer(model_dir)
+        self.model_dir, self._media = model_dir, None
         self.tok = self.seg.full  # all added tokens (ids ↔ text)
-        sp = self.seg.special
-        self.ids = {s: sp[s] for s in (MASK, START, END, THINK, THINK_END, CALL, CALL_END)}
-        self.think_end, self.call, self.call_end = sp[THINK_END], sp[CALL], sp[CALL_END]
+        self.plain = plain_specials
+        if not (hr.THINK and hr.THINK_END and hr.CALL and hr.CALL_END):
+            raise NotImplementedError("MODEL: server/chat_model.py — the template's think / tool-call markers")
+        if not os.path.exists(hr.TEMPLATE):
+            raise NotImplementedError(f"MODEL: the checkpoint's chat template at {hr.TEMPLATE}")
+        self.template = hr.load_template()
+        own = os.path.join(model_dir, "chat_template.jinja")
+        if qlog and os.path.exists(own):  # the served template is the repo's copy; say so if the checkpoint differs
+            with open(own, encoding="utf-8") as f, open(hr.TEMPLATE, encoding="utf-8") as g:
+                if f.read() != g.read().split("\n", 1)[1]:  # (the repo copy's first line names its license)
+                    qlog.warn("chat", f"{own} differs from server/proto/chat_template.jinja (serving the latter)")
+        a = self.seg.added
+        names = [hr.THINK, hr.THINK_END, hr.CALLS, hr.CALLS_END, hr.CALL, hr.CALL_END, *hr.GRAMMAR]
+        self.ids = {s: a[s] for s in names if s}
+        self.think, self.think_end = a[hr.THINK], a[hr.THINK_END]
+        self.calls = a[hr.CALLS] if hr.CALLS else None
+        self.calls_end = a[hr.CALLS_END] if hr.CALLS_END else None
+        self.call, self.call_end = a[hr.CALL], a[hr.CALL_END]
         self.markers = set(self.ids.values())
-        gc = json.load(open(os.path.join(model_dir, "generation_config.json")))
+        self.msg_start = {a[s] for s in hr.MSG_STARTS}  # tokens that open a message (P146's last-message checkpoint)
+        with open(os.path.join(model_dir, "generation_config.json")) as f:
+            gc = json.load(f)
         eos = gc.get("eos_token_id", [])
         self.eos = set(eos if isinstance(eos, list) else [eos])
         # server defaults = generation_config (vLLM: request → these → OpenAI defaults)
         self.defaults = {"temperature": gc.get("temperature", 1.0), "top_k": gc.get("top_k", -1),
                          "top_p": gc.get("top_p", 1.0)}
 
-    def render(self, messages, tools=None, thinking=True, level="high", kwargs=None, add_generation_prompt=True):
-        """→ encoding_ernie.RenderedChat. kwargs: the client's chat_template_kwargs (system_settings, agent_storage,
-        examples, options pass through; enable_thinking / reasoning_effort are already decided in thinking / level)."""
-        kw = {k: v for k, v in (kwargs or {}).items() if k in ("system_settings", "agent_storage", "examples", "options")}
+    def template_vars(self, thinking, level):
+        """The thinking decision as the template's variables (MODEL: chat_model.template_vars)."""
+        return M.template_vars(thinking, level)
+
+    def template_kwargs(self, body):
+        """The client's chat_template_kwargs (render.KWARGS pass through) with the template options the model reads
+        from other request fields (MODEL: chat_model.tool_kwargs, e.g. a parallel_tool_calls switch)."""
+        return M.tool_kwargs(body, dict(body.get("chat_template_kwargs") or {}))
+
+    def render(self, messages, tools=None, thinking=True, level=M.EFFORT_DEFAULT, kwargs=None,
+               add_generation_prompt=True):
+        """→ proto.render.Rendered (.spans, .text, .reasoning: the reply starts inside the thinking — the parser's and
+        the scheduler's thinking state). kwargs: the client's chat_template_kwargs (render.KWARGS pass through;
+        enable_thinking / reasoning_effort are already decided in thinking; level: thinking_mode's, None when off).
+        Thinking off with chat_model.OFF_CLOSES_THINK (a template without an off switch): the generation prompt's open
+        think block is closed at once (template text), as the template writes a turn without reasoning, so the reply
+        starts in content."""
+        mp = getattr(messages, "media", ())
+        if mp:
+            rd = self._render_media(messages, tools, self.template_vars(thinking, level), kwargs, add_generation_prompt)
+        else:
+            rd = hr.render(self.template, messages, tools, self.template_vars(thinking, level), kwargs,
+                           add_generation_prompt, self.plain)
+        if M.OFF_CLOSES_THINK and not thinking and add_generation_prompt and rd.reasoning:
+            sp = rd.spans
+            if sp and not sp[-1][0]:
+                sp = sp[:-1] + ((False, sp[-1][1] + hr.THINK_END),)
+            else:
+                sp = sp + ((False, hr.THINK_END),)
+            rd = hr.Rendered(sp, False)
+        return MRendered(rd.spans, rd.reasoning, tuple(mp)) if mp else rd
+
+    def _render_media(self, messages, tools, tvars, kwargs, add_generation_prompt):
+        """hr.render for a conversation whose user content is a list of parts (images / video): the text parts are
+        marked as client text as a string content is, the media parts are left to the template (it writes the
+        placeholders as template text)."""
+        if not self.plain:
+            return hr.render(self.template, messages, tools, tvars, kwargs, add_generation_prompt, False)
+        kw = {k: v for k, v in (kwargs or {}).items() if k in hr.KWARGS}
+        o, c = hr._pick_marks(messages, tools)
+        mk = hr._Marker(o, c)
+        msgs = []
+        for m in messages:
+            x = mk.message(m)
+            if isinstance(m.get("content"), list):
+                x["content"] = [dict(p, text=mk.s(p["text"])) if p.get("type") == "text" else p for p in m["content"]]
+            msgs.append(x)
+        tl = [mk.tool(t) for t in tools] if tools else tools
         try:
-            return render_chat(messages, tools, add_generation_prompt=add_generation_prompt, enable_thinking=thinking,
-                               reasoning_effort=level if thinking else "high", **kw)
-        except (TypeError, KeyError, json.JSONDecodeError) as e:
+            text = self.template.render(messages=msgs, tools=tl, add_generation_prompt=add_generation_prompt,
+                                        **(tvars or {}), **kw)
+        except jinja2.exceptions.TemplateError as e:
             raise TemplateError(str(e)) from e
+        except (TypeError, KeyError, AttributeError, ValueError) as e:
+            raise TemplateError(f"the chat template cannot render this conversation: {e}") from e
+        spans = hr._split(text, o, c)
+        return hr.Rendered(spans, hr._opens_thinking(spans))
 
     def encode_chat(self, rendered):
-        segs = rendered.segments
-        if not self.plain:  # every segment matches the added tokens, as a plain tokenizer over the whole text
-            segs = [s if s.allow_special else dataclasses.replace(s, allow_special=True) for s in segs]
-        return self.seg.encode_segments(segs)
+        ids = self.seg.encode_spans(rendered.spans)
+        mp = getattr(rendered, "media", ())
+        if not mp:
+            return ids
+        # images / video: fetched, decoded and preprocessed (server/media.py), the placeholders expanded; the scheduler
+        # feeds the tower's embeddings into those rows (media.feed)
+        if self._media is None:
+            self._media = media.Media(self.model_dir)
+        items = self._media.items(list(mp))
+        ex, spans = self._media.expand(ids, items, self.encode)
+        p = Prompt(ex)
+        p.media = media.Plan(items, spans)
+        return p
 
     def force_ids(self, named=None):
-        """tool_choice forcing: required — the <ernie:tool_call> token alone (what follows it is one BPE run in the
-        template's text, so any longer cut would split it where the model never sees a split); named — the template's
-        own tokens of a call to `named` (a dummy parameter after it), cut to the longest token prefix whose text stays
-        within '<ernie:tool_call>\n<invoke name="NAME' — a cut the model has seen, which leaves the name's end and the
-        arguments to it."""
-        if named is None:
-            return [self.call]
-        segs = [EncodeSegment(CALL + "\n", True), EncodeSegment('<invoke name="', True), EncodeSegment(named),
-                EncodeSegment('">', True), EncodeSegment('<parameter name="', True), EncodeSegment("x"),
-                EncodeSegment('">', True)]
-        ids = self.seg.encode_segments(segs)
-        want, k = CALL + '\n<invoke name="' + named, 1
-        while k < len(ids) and want.startswith(self.decode(ids[:k + 1], False)):
-            k += 1
-        return ids[:k]
+        """tool_choice forcing: required — the tool block's opening markers (the block marker when the template has one,
+        then the call marker); named — and the name's own BPE run (MODEL: when the template puts a name between two
+        added tokens, its ids are what the model would write)."""
+        ids = [x for x in (self.calls, self.call) if x is not None]
+        return ids + (self.seg.encode_text(named) if named else [])
 
     def encode(self, text):
-        """A raw prompt (/v1/completions, /tokenize): the tokenizer with its added tokens, as vLLM. encode_batch of one:
-        the same ids, and the image's tokenizers (0.23) lets go of the GIL only there — on a 13.5M-character text encode
-        held every other thread 6.2 s, encode_batch 0.18 s (the prep thread runs it beside the HTTP loop)."""
-        return self.tok.encode_batch([text], add_special_tokens=False)[0].ids
+        """A raw prompt (/v1/completions, /tokenize): the tokenizer with its added tokens, as vLLM."""
+        return self.tok.encode(text, add_special_tokens=False).ids
 
     def decode(self, ids, skip_special_tokens=True):
         return self.tok.decode(list(ids), skip_special_tokens=skip_special_tokens)
 
 
-class Detok:
-    """Incremental detokeniser (vLLM's prefix/read offsets): each step decodes only a short window, so a long answer
-    costs O(n); an unfinished UTF-8 sequence (replacement character at the end) is held back until it completes.
-    skip: drop special tokens (completions); the parser decodes ordinary ids with them kept (decoding_ernie)."""
-
-    def __init__(self, chat, skip=True):
-        self.chat, self.skip, self.ids, self.pre, self.read = chat, skip, [], 0, 0
-
-    def _d(self, ids):
-        return self.chat.decode(ids, self.skip)
-
-    def add(self, ids):
-        self.ids += ids
-        head = self._d(self.ids[self.pre:self.read])
-        txt = self._d(self.ids[self.pre:])
-        if len(txt) <= len(head) or txt.endswith("�"):
-            return ""
-        self.pre, self.read = self.read, len(self.ids)
-        return txt[len(head):]
-
-    def flush(self):
-        head = self._d(self.ids[self.pre:self.read])
-        txt = self._d(self.ids[self.pre:])
-        self.ids, self.pre, self.read = [], 0, 0
-        return txt[len(head):]
-
-
-class Parser:
-    """Token ids of a reply → events (kind, value): ("reasoning", text), ("content", text), ("tool_delta", chunk),
-    ("tool", call). tools: the request's tool list (None: tool blocks stay text); suppress: tool_choice "none"."""
+class BlockParser:
+    """The common reply flow (a model without its own chat_model.Parser): token ids of a reply → events. thinking: the
+    reply starts in reasoning (Rendered.reasoning; a leading think marker is dropped), the think-end marker switches to
+    content; with tools offered, the tool-block marker (or a bare call marker) starts the tool block; each call is
+    emitted at its call-end marker (the one-call stop token ends the reply there), its body parsed by
+    chat_model.parse_call (MODEL: the template's call grammar and the official parser's argument typing); text between
+    and after the calls is dropped (vLLM). A call that breaks the grammar is returned as content text. tools: the
+    request's tool list (None: tool blocks stay text); suppress: tool_choice "none" (a tool block the model writes
+    anyway is dropped); max_calls: parallel_tool_calls false / named → the first call only (vLLM keeps the first)."""
 
     def __init__(self, chat, thinking, tools=None, suppress=False, max_calls=None):
-        # suppress (tool_choice "none"): a tool block the model writes anyway is dropped (neither a call nor text)
         self.c, self.tools, self.suppress = chat, (tools or None), bool(tools) and suppress
+        self.schemas = [t["function"] for t in self.tools] if self.tools else None
         self.state = "reasoning" if thinking else "content"
-        self.det = Detok(chat, skip=False)
-        self.block, self.ncall, self.max_calls = [], 0, max_calls  # max_calls: parallel_tool_calls false / named
-        # → the first call only (vLLM keeps the first)
+        self.first = True
+        self.det = Detok(chat)
+        self.body, self.ncall, self.max_calls = [], 0, max_calls
 
-    def _text(self, ev, txt):
+    def _text(self, ev, txt, kind=None):
         if txt:
-            kind = "reasoning" if self.state == "reasoning" else "content"
+            kind = kind or ("reasoning" if self.state == "reasoning" else "content")
             if ev and ev[-1][0] == kind:
                 ev[-1] = (kind, ev[-1][1] + txt)
             else:
                 ev.append((kind, txt))
 
-    def _calls(self, ev):
+    def _parse(self, body):
+        """One call's ids (between the call marker and the call-end marker) → (name, arguments dict), or None when it
+        breaks the grammar (the call is then returned as text): chat_model.parse_call."""
+        return M.parse_call(self, body)
+
+    def _call(self, ev, broken=False):
+        body, self.body = self.body, []
         if self.suppress:
             return
-        text = self.c.decode(self.block, False)
-        calls = None
-        for mode in ("schema", "raw"):
-            try:
-                calls = dec._parse_calls(text, self.tools, mode)
-                break
-            except (dec.CompletionParseError, ValueError, TypeError) as e:
-                if qlog and mode == "raw":
-                    qlog.warn("parse", f"tool block kept as text: {e}")
-        if calls is None:  # unparseable: the client gets the text
-            self.state = "content"
-            self._text(ev, CALL + text + CALL_END)
+        p = None if broken else self._parse(body)
+        if p is None:
+            if qlog:
+                qlog.warn("parse", "malformed tool call kept as text")
+            self._text(ev, self.c.decode([self.c.call] + body), "content")
             return
-        for c in calls:
-            if self.max_calls is not None and self.ncall >= self.max_calls:
-                break
-            d = {"index": self.ncall, "id": c["id"], "type": "function", "function": dict(c["function"])}
-            ev.append(("tool_delta", d))
-            ev.append(("tool", c))
-            self.ncall += 1
+        if self.max_calls is not None and self.ncall >= self.max_calls:
+            return
+        add_call(ev, self.ncall, p[0], p[1])
+        self.ncall += 1
 
     def feed(self, ids, final=False):
-        ev = []
+        c, ev = self.c, []
         for t in ids:
-            if self.state == "tool":
-                if t == self.c.call_end:
-                    self._calls(ev)
-                    if self.state == "tool":
-                        self.state = "after"
-                elif t not in self.c.markers:
-                    self.block.append(t)
-                continue
-            if t in self.c.markers:
-                self._text(ev, self.det.flush())
-                if t == self.c.think_end and self.state == "reasoning":
+            first, self.first = self.first, False
+            st = self.state
+            if st == "reasoning":
+                if t == c.think_end:
+                    self._text(ev, self.det.flush())
                     self.state = "content"
-                elif t == self.c.call and self.tools is not None and self.state in ("content", "after"):
-                    self.state, self.block = "tool", []
-                elif t == self.c.call and self.state != "reasoning":  # no tools offered: the block is text
-                    self._text(ev, CALL)
-                elif t == self.c.call_end and self.state != "reasoning":
-                    self._text(ev, CALL_END)
-                continue  # other markers (the end, a stray role or think tag) are not text
-            if self.state == "reasoning" or self.state in ("content", "after"):
-                self._text(ev, self.det.add([t]))
+                elif not (first and t == c.think):
+                    self._text(ev, self.det.add([t]))
+            elif st == "content":
+                if self.tools is not None and t in (c.calls, c.call):
+                    self._text(ev, self.det.flush())
+                    self.state = "call" if t == c.call else "block"
+                else:
+                    self._text(ev, self.det.add([t]))
+            elif st == "call":
+                if t == c.call_end:
+                    self._call(ev)
+                    self.state = "block"
+                elif t in (c.call, c.calls, c.calls_end, c.think, c.think_end):  # a call left open: not a call
+                    self._call(ev, broken=True)
+                    self.state = "call" if t == c.call else "block"
+                else:
+                    self.body.append(t)
+            elif t == c.call:  # "block": between / after the calls only another call counts (vLLM drops the rest)
+                self.state = "call"
         if final:
-            if self.state == "tool":  # cut off inside a tool block (length): the client gets the text
-                self.state = "content"
-                if not self.suppress:
-                    self._text(ev, CALL + self.c.decode(self.block, False))
+            if self.state == "call":  # cut off inside a call (length): the client gets the text
+                self._call(ev, broken=True)
             self._text(ev, self.det.flush())
         return ev
+
+
+Parser = getattr(M, "Parser", None) or BlockParser  # the model's own flow, else the common one
+# MODEL: a chat protocol that is not a Jinja template (e.g. the checkpoint's own Python encoder): chat_model.Chat
+# replaces the Jinja Chat above (render → an object with .reasoning; encode_chat, force_ids, encode / decode,
+# template_kwargs, tok, eos, think_end, call / call_end, msg_start, defaults — as this one), with its own request
+# normalisation (normalize_messages / normalize_tools: what its renderer reads) and the TemplateError it raises; the
+# rest of the frame (thinking_mode with EFFORT_LEVEL / EFFORT_DEFAULT, Detok, Parser) stays common
+Chat = getattr(M, "Chat", None) or Chat
+normalize_messages = getattr(M, "normalize_messages", None) or normalize_messages
+normalize_tools = getattr(M, "normalize_tools", None) or normalize_tools
+TemplateError = getattr(M, "TemplateError", None) or TemplateError

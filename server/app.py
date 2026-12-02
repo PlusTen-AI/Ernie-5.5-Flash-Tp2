@@ -3,8 +3,10 @@
 reasoning_content / content / tool_calls deltas; `stream_options.include_usage` adds a usage chunk; usage carries
 prompt_tokens_details.cached_tokens (prefix reuse: the prompt tokens not read again — a slot's history continued, or a
 prefix checkpoint restored). A dropped client cancels its request. Parameters the engine does not implement (logprobs,
-n > 1, guided decoding) are refused with 400 rather than silently ignored. A prompt's template render and tokenization
-run in one prep thread, off the event loop: the other requests' streams go on meanwhile."""
+n > 1, guided decoding) are refused with 400 rather than silently ignored. Image / video parts (MODEL: when the model
+takes them — chat.encode_chat fetches, decodes and preprocesses a render's media) are encoded in worker threads, off
+the event loop: the other requests' streams go on meanwhile; a large body (media as data: URLs) is parsed in a thread
+too, and a prompt's template render and tokenization run in one prep thread."""
 import asyncio
 import functools
 import hmac
@@ -16,6 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
+import model  # MODEL: the model's hooks (server/model.py; stdlib, no side effects)
+import names
 import settings
 from chat import Detok, Parser, TemplateError, normalize_messages, normalize_tools, thinking_mode
 from scheduler import Req
@@ -82,6 +86,15 @@ UNSUPPORTED = {
     "response_format": (None, "response_format json_object / json_schema is unavailable on this server (no guided "
                               "decoding)"),
 }
+# requests whose images / video are encoded at once (MODEL: the media module bounds its own work inside one request,
+# e.g. the clips decoding at once over all requests)
+MEDIA_THREADS = 2
+# MODEL (server/model.py, optional): metrics(sched) → more /metrics lines (the scheduler's counters under the model's
+# own names); a model's own chat_model.Parser may take stream= (whether the reply streams: e.g. a parser that emits
+# tool-call deltas only for a streamed reply, as its reference server does)
+METRICS = getattr(model, "metrics", None)
+PARSER_STREAM = "stream" in __import__("inspect").signature(Parser).parameters
+BIG_BODY = 8 << 20  # a request body this large (media as data: URLs) is parsed in a thread, off the event loop
 ERR_TYPE = {400: "BadRequestError", 401: "AuthenticationError", 404: "NotFoundError", 499: "BadRequestError",
             500: "InternalServerError", 503: "ServiceUnavailableError"}
 
@@ -89,12 +102,23 @@ ERR_TYPE = {400: "BadRequestError", 401: "AuthenticationError", 404: "NotFoundEr
 def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
     think_cfg = think_cfg or {}
     app = FastAPI()
+    media_pool = ThreadPoolExecutor(MEDIA_THREADS, thread_name_prefix="media")
     prep = ThreadPoolExecutor(1, thread_name_prefix="prep")  # render + tokenize: first come, first through
 
     async def off(fn, *a, **kw):
         """fn(*a, **kw) in the prep thread; the event loop serves the other requests meanwhile (the tokenizer lets go
         of the GIL while it runs)"""
         return await asyncio.get_running_loop().run_in_executor(prep, functools.partial(fn, *a, **kw))
+
+    async def parse(raw):
+        return json.loads(raw) if len(raw) < BIG_BODY else await asyncio.to_thread(json.loads, raw)
+
+    async def encode(rd):
+        """chat.encode_chat(rd); a render with image / video parts (rd.media, MODEL:) is encoded in the media threads —
+        the fetch, decode and preprocessing happen there while the event loop keeps serving the other requests."""
+        if not getattr(rd, "media", ()):
+            return await off(chat.encode_chat, rd)
+        return await asyncio.get_running_loop().run_in_executor(media_pool, chat.encode_chat, rd)
 
     def err(code, msg, param=None):
         """vLLM's error body: {"error": {message, type, param, code}}."""
@@ -243,9 +267,9 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
     @app.get("/metrics")
     async def metrics():
         """Prometheus text with vLLM's names for what the bench reads (requests running / waiting, token counters,
-        speculative counters — also per draft position), the DSpark rounds per draft position and slot, P168 copy
-        lookups / rounds, decode steps by sequences (count, ms inside the step, ms between step starts and its count)
-        and the tokens each slot's caches hold."""
+        speculative counters — also per draft position), the drafter rounds per draft position and slot and by verify
+        rows (the engine's GPU-timed parts), P168 copy lookups / rounds, decode steps by sequences (count, ms inside
+        the step, ms between step starts and its count) and the tokens each slot's caches hold."""
         run, wait = sched.counts()
         st, lab = sched.stats, f'{{model_name="{served}"}}'
         rows = [("gauge", "vllm:num_requests_running", run), ("gauge", "vllm:num_requests_waiting", wait),
@@ -257,31 +281,38 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
                 ("counter", "vllm:spec_decode_num_draft_tokens_total", st.get("draft_tokens", 0)),
                 ("counter", "vllm:spec_decode_num_accepted_tokens_total", st.get("accepted", 0))]
         txt = "".join(f"# TYPE {n.removesuffix('_total')} {t}\n{n}{lab} {v}\n" for t, n, v in rows)
-        ap, vp = list(st.get("acc_pos", ())), list(st.get("ver_pos", ()))  # DSpark rounds, per draft position
+        ap, vp = list(st.get("acc_pos", ())), list(st.get("ver_pos", ()))  # drafter rounds, per draft position
         if ap:
             txt += "# TYPE vllm:spec_decode_num_accepted_tokens_per_pos counter\n" + "".join(
                 f'vllm:spec_decode_num_accepted_tokens_per_pos_total{{model_name="{served}",position="{i}"}} {v}\n'
                 for i, v in enumerate(ap))
-            txt += "".join(f'e55_spec_verified_per_pos_total{{position="{i}"}} {v}\n' for i, v in enumerate(vp))
+            txt += "".join(f'{names.METRIC}spec_verified_per_pos_total{{position="{i}"}} {v}\n'
+                           for i, v in enumerate(vp))
             n = len(ap)
             for s, z in sorted(dict(st.get("slot_pos", {})).items()):  # by slot (a stream while it holds the slot)
                 z = list(z)
-                txt += f'e55_spec_slot_rounds_total{{slot="{s}"}} {z[0]}\n' + "".join(
-                    f'e55_spec_slot_{w}_per_pos_total{{slot="{s}",position="{i}"}} {z[o + i]}\n'
+                txt += f'{names.METRIC}spec_slot_rounds_total{{slot="{s}"}} {z[0]}\n' + "".join(
+                    f'{names.METRIC}spec_slot_{w}_per_pos_total{{slot="{s}",position="{i}"}} {z[o + i]}\n'
                     for w, o in (("accepted", 1), ("verified", 1 + n)) for i in range(n))
+        for R, v in sorted(dict(getattr(sched, "vrows", {})).items()):  # drafter rounds by verify rows (GPU-timed)
+            for name, x in zip(("rounds", "seqs", "verified", "accepted", "verify_ms", "draft_ms", "accept_ms"),
+                               list(v)):
+                txt += f'{names.METRIC}spec_{name}_total{{rows="{R}"}} {x}\n'
         if getattr(sched, "copy", None) is not None:  # P168 copy drafts: lookups with a copy / none, rounds, whole
-            txt += "".join(f'e55_copy_{k}_total {v}\n' for k, v in dict(sched.copy.c).items())
+            txt += "".join(f'{names.METRIC}copy_{k}_total {v}\n' for k, v in dict(sched.copy.c).items())
         for B, v in sorted(dict(sched.rstats).items()):
             for name, x in zip(("steps", "engine_ms", "wall_ms", "wall_steps"), v):
-                txt += f'e55_decode_{name}_total{{b="{B}"}} {x}\n'
+                txt += f'{names.METRIC}decode_{name}_total{{b="{B}"}} {x}\n'
         for i, busy, n in sched.slot_status():
-            txt += f'e55_slot_tokens{{slot="{i}",busy="{int(busy)}"}} {n}\n'
+            txt += f'{names.METRIC}slot_tokens{{slot="{i}",busy="{int(busy)}"}} {n}\n'
         if getattr(sched, "kv", None) is not None:  # KV pool chunks, MemFree per node
             txt += sched.kv.metrics()
+        if METRICS is not None:  # MODEL: the model's own lines (e.g. names an earlier release of it exported)
+            txt += METRICS(sched)
         return PlainTextResponse(txt)
 
     def card():
-        return {"id": served, "object": "model", "created": int(time.time()), "owned_by": "ernie55-engine",
+        return {"id": served, "object": "model", "created": int(time.time()), "owned_by": f"{names.STEM}-engine",
                 "root": served, "parent": None, "max_model_len": ctx}
 
     @app.get("/v1/models")
@@ -301,13 +332,13 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
         """vLLM's /tokenize: {prompt} or {messages, tools, chat_template_kwargs, add_generation_prompt} →
         {count, max_model_len, tokens, token_strs}."""
         try:
-            b = await req.json()
+            b = await parse(await req.body())
             if "messages" in b:
                 thinking, level = thinking_mode(b)
-                rd = await off(chat.render, normalize_messages(b["messages"]), normalize_tools(b.get("tools")),
-                               thinking, level, b.get("chat_template_kwargs"),
+                rd = await off(chat.render, normalize_messages(b["messages"]), normalize_tools(b.get("tools")), thinking,
+                               level, b.get("chat_template_kwargs"),
                                add_generation_prompt=b.get("add_generation_prompt", True))
-                ids = await off(chat.encode_chat, rd)
+                ids = await encode(rd)
             else:
                 ids = await off(chat.encode, str(b["prompt"]))
         except (TemplateError, ValueError, KeyError, TypeError) as e:
@@ -318,8 +349,9 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
     @app.post("/detokenize")
     async def detokenize(req: Request):
         try:
-            b = await req.json()
-            return {"prompt": chat.tok.decode([int(x) for x in b["tokens"]], skip_special_tokens=False)}
+            b = await parse(await req.body())
+            ids = [int(x) for x in b["tokens"]]
+            return {"prompt": await off(chat.tok.decode, ids, skip_special_tokens=False)}
         except (ValueError, KeyError, TypeError) as e:
             return err(400, str(e))
 
@@ -329,7 +361,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
         raw = await req.body()
         th.append(time.time())
         try:
-            b = json.loads(raw)
+            b = await parse(raw)
         except ValueError as e:
             return err(400, f"invalid JSON body: {e}")
         th.append(time.time())
@@ -339,18 +371,18 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
             thinking, level = thinking_mode(b)
             tl = normalize_tools(b.get("tools"))
             tc, named = tool_choice(b, tl)
-            kw = dict(b.get("chat_template_kwargs") or {})
+            kw = chat.template_kwargs(b)  # chat_template_kwargs + the model's options from other fields (chat_model)
             one_call = bool(tl) and tc != "none" and (tc == "named" or b.get("parallel_tool_calls") is False)
-            if b.get("parallel_tool_calls") is False:  # the template's own switch: no "parallel_tool_calls=True" line
-                kw["options"] = dict(kw.get("options") or {}, parallel_tool_calls=False)
             rd = await off(chat.render, normalize_messages(b["messages"]), tl, thinking, level, kw)
+            thinking = rd.reasoning  # the reply starts inside <think> (not when continuing a raw last assistant turn)
             th.append(time.time())
-            prompt = await off(chat.encode_chat, rd)
+            prompt = await encode(rd)
             n_prompt = len(prompt)
             th.append(time.time())
             # tool_choice required / named: the reply starts with a call (vLLM: a grammar from the first token, or right
-            # after the thinking) — here the call's opening tokens are forced there: required: the <ernie:tool_call>
-            # token; named: the block's opening with the name, as the template writes it
+            # after the thinking) — here the call's opening tokens are forced there: required: <tool_calls><tool_call>;
+            # named: and the name, as the template writes it (MODEL: a template without a parallel_tool_calls switch: one
+            # call is enforced by the stop at </tool_call>)
             force = chat.force_ids(named) if tc == "named" else chat.force_ids() if tc == "required" else None
             if force and not thinking:
                 prompt = prompt + force
@@ -381,12 +413,13 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
             """→ events (kind, value) and the final finish reason / token count. Stop strings end the answer (not
             returned); the last len−1 characters of reasoning / content wait — a stop may span pieces."""
             n = 0
-            par = Parser(chat, thinking, tl, tc == "none", max_calls=1 if one_call else None)
+            par = Parser(chat, thinking, tl, tc == "none", max_calls=1 if one_call else None,
+                         **({"stream": bool(b.get("stream"))} if PARSER_STREAM else {}))
             hold = max(len(s) for s in stops) - 1 if stops else 0
             held = {"reasoning": "", "content": ""}
             async for t, f in tokens(r, q, req):
                 n += len(t)
-                evs = par.feed(t, final=bool(f))
+                evs = par.feed(t, final=f or False)  # (the finish reason: "length" tells a cut-off reply)
                 if stops:
                     out = []
                     for kind, v in evs:
@@ -479,7 +512,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
 
     @app.post("/v1/completions")
     async def completions(req: Request):
-        b = await req.json()
+        try:
+            b = await parse(await req.body())
+        except ValueError as e:
+            return err(400, f"invalid JSON body: {e}")
         try:
             p = b["prompt"]
             given = isinstance(p, list) and all(isinstance(x, int) for x in p)  # token ids already
@@ -514,7 +550,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
                     fin = "stop" if f == "abort" else f
         except EngineGone as e:
             return err(503, str(e))
-        out = chunk(chat.decode(ids), fin)
+        out = chunk(await off(chat.decode, ids), fin)
         out["usage"] = usage(r, len(ids))
         return out
 

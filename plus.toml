@@ -1,0 +1,34 @@
+# plus.toml — this engine's names and its common-layer pin. Read at run time by the server and the tests
+# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py, engine/CMakeLists.txt:
+# -DPLUS_NS=<short> -DPLUS_ENVP=<env> -D<env>_PATCH=PLUS_PATCH). Keep every line `key = "value"` (no quotes inside).
+short = "e55"                       # C++ namespace, metric prefix e55_, extension names (the rest: stem)
+env = "E55"                         # environment E55_<SECTION>_<KEY>, E55_PATCHES, …; patches.def entries E55_PATCH(…)
+project = "ernie-5.5-flash"         # docker label project=…, the nodes' work folder
+served = "baidu/ERNIE-5.5-Flash"    # the name served in the API (0.7.0; the checkpoint: baidu/ERNIE-5.5-Flash-Preview)
+ckpt = "ERNIE-5.5-Flash-Preview"    # the checkpoint folder (/models/<ckpt> in the containers)
+image = "ernie55-plus"              # image name: ernie55-plus:dev (development), :<Dockerfile sha256[:8]> (deployed)
+container = "ernie55-tp2-plus"      # the server's container (the development server: ernie55-tp2-plus-dev)
+stem = "ernie55"                    # 0.7.0's public stem: owned_by ernie55-engine, .ernie55-download, ernie55-… tool names
+
+# the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
+# with — a plus commit or tag; "" = the tree's current common/ (a living engine)
+common = ""
+# model files that replace a common file of the same path — each one a reason
+overrides = [
+  "engine/src/core/weights.cc",     # 0.7.0's placement rules (rep / col / row / seg / own) its tensor table is written in
+  "engine/src/core/weights.h",
+  # ERNIE's own profiler (decode wall through run(), kernel groups, --nsys / --prefill-at / --vseqs / --experts /
+  # --lanes / --ab-pf; --rows / --ab mean other things than the common one's, draft_at takes a depth)
+  "engine/tests/step_prof.py",
+]
+# common sources this engine's build leaves out (engine/tests/ext.py, engine/CMakeLists.txt): ERNIE's own step assembly
+# (model/model.cc) defines the frame's names in namespace e55 (Lanes, SpecSeq, SpecStats, KvFull, ProfLine,
+# set_sync_mode, prof_take) — the frame's sources would be a second definition in one module (its headers stay unused)
+build_skip = [
+  "engine/src/core/cache.cc",
+  "engine/src/core/lanes.cc",
+  "engine/src/core/program.cc",
+  "engine/src/core/spec.cc",
+  "engine/src/core/stage.cc",
+  "engine/src/core/step.cc",
+]

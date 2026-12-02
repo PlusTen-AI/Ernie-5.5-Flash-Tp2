@@ -24,9 +24,10 @@
 #include <vector>
 
 #include "core/log.h"
+#include "core/names.h"
 #include "model/patches.h"
 
-namespace e55 {
+namespace PLUS_NS {
 namespace {
 
 constexpr int kMaxRails = 4;
@@ -76,6 +77,7 @@ struct Ctl {                      // device memory, zeroed once
   unsigned int cnt[kMaxChunks];   // blocks that finished copying their part of a chunk
   unsigned int done;              // blocks that finished the kernel
   unsigned long long ll_swept[2]; // last LL call per parity that cleared stale lines
+  unsigned long long gbase;       // P382: ctl->seq before the step graph's first call (written by that call)
 };
 
 struct Args {
@@ -94,6 +96,7 @@ struct Args {
   int bpc;           // fused path: blocks per chunk (the chunk's last block to finish its copy rings)
   unsigned long long seq;  // P119 ar_host_seq: the call's sequence number from the host (0: read from ctl)
   int sweep;         // P119, LL: clear the stale lines this call (the host's count of calls per parity)
+  int goff;          // P382 ar_graph_seq: the call's place in the step graph (1, 2, …; 0: not), seq = gbase + goff
   __device__ size_t send_off(int p) const { return kBulk + size_t(p) * stride; }
   __device__ size_t recv_off(int p) const { return kBulk + size_t(2 + p) * stride; }
   __device__ Hdr* hdr() const { return reinterpret_cast<Hdr*>(base); }
@@ -245,10 +248,14 @@ __device__ __forceinline__ void finish(const Args& a, unsigned long long seq) {
   if (threadIdx.x == 0) {
     if (gridDim.x == 1) {
       a.ctl->seq = seq;
+      if (a.goff == 1) a.ctl->gbase = seq - 1;  // P382: the step graph's first call
       return;
     }
     __threadfence();
-    if (atomicAdd(&a.ctl->done, 1u) == gridDim.x - 1) a.ctl->done = 0, a.ctl->seq = seq;
+    if (atomicAdd(&a.ctl->done, 1u) == gridDim.x - 1) {
+      a.ctl->done = 0, a.ctl->seq = seq;
+      if (a.goff == 1) a.ctl->gbase = seq - 1;
+    }
   }
 }
 
@@ -284,6 +291,11 @@ __device__ __forceinline__ unsigned long long begin_seq(const Args& a) {
   if (a.seq) {
     if (blockIdx.x == 0 && threadIdx.x == 0) a.ctl->seq = a.seq;
     return a.seq;
+  }
+  if (a.goff > 1) {  // P382: gbase (written by the graph's first call, a completed grid) + the call's place
+    const unsigned long long q = a.ctl->gbase + unsigned(a.goff);
+    if (blockIdx.x == 0 && threadIdx.x == 0) a.ctl->seq = q;  // (for the device-count calls that follow)
+    return q;
   }
   __shared__ unsigned long long s_seq;
   if (threadIdx.x == 0) s_seq = a.ctl->seq + 1;
@@ -347,10 +359,10 @@ __global__ void __launch_bounds__(kThreads) k_ll(Args a) {
     __syncthreads();
     if (threadIdx.x == 0) a.ctl->ll_swept[p] = seq;
   }
-  if (a.seq && !a.stamp) return;  // P119: nothing to count
+  if ((a.seq || a.goff > 1) && !a.stamp) return;  // P119: nothing to count
   __syncthreads();
   stamp(a, 2, ts);
-  if (!a.seq) finish(a, seq);
+  if (!a.seq && a.goff <= 1) finish(a, seq);
   stamp(a, 3, ts);
 }
 
@@ -375,9 +387,9 @@ __global__ void __launch_bounds__(kThreads) k_fused(Args a) {
   }
   __syncthreads();
   add_part<F32>(a.buf, a.base + a.recv_off(p), e0, e1, vec);
-  if (a.seq && !a.stamp) return;  // P119: nothing to count
+  if ((a.seq || a.goff > 1) && !a.stamp) return;  // P119: nothing to count
   __syncthreads();
-  if (!a.seq) finish(a, seq);
+  if (!a.seq && a.goff <= 1) finish(a, seq);
   stamp(a, 3, ts);
 }
 
@@ -522,10 +534,10 @@ __global__ void __launch_bounds__(kThreads) k_ll_ag(Args a, AgDesc g) {
     __syncthreads();
     if (threadIdx.x == 0) a.ctl->ll_swept[p] = seq;
   }
-  if (a.seq && !a.stamp) return;  // P119
+  if ((a.seq || a.goff > 1) && !a.stamp) return;  // P119
   __syncthreads();
   stamp(a, 2, ts);
-  if (!a.seq) finish(a, seq);
+  if (!a.seq && a.goff <= 1) finish(a, seq);
   stamp(a, 3, ts);
 }
 
@@ -547,9 +559,9 @@ __global__ void __launch_bounds__(kThreads) k_fused_ag(Args a, AgDesc g) {
   }
   __syncthreads();
   ag_place(a.base + a.recv_off(p), g, 2 * e0, 2 * e1);
-  if (a.seq && !a.stamp) return;  // P119
+  if ((a.seq || a.goff > 1) && !a.stamp) return;  // P119
   __syncthreads();
-  if (!a.seq) finish(a, seq);
+  if (!a.seq && a.goff <= 1) finish(a, seq);
   stamp(a, 3, ts);
 }
 
@@ -623,9 +635,9 @@ int tcp_pair(int rank, const std::string& ip, int port) {
 }
 
 std::vector<std::string> hca_names() {
-  const char* e = std::getenv("E55_RDMA_HCA");
+  const char* e = std::getenv(PLUS_ENV("RDMA_HCA"));
   if (!e || !*e) e = std::getenv("NCCL_IB_HCA");
-  if (!e || !*e) qlog::fail("rdma", "no HCA list (E55_RDMA_HCA or NCCL_IB_HCA)");
+  if (!e || !*e) qlog::fail("rdma", "no HCA list (" PLUS_ENV("RDMA_HCA") " or NCCL_IB_HCA)");
   std::string s = e;
   if (s[0] == '=') s = s.substr(1);
   if (s[0] == '^') qlog::fail("rdma", "HCA exclude list (^) not supported: %s", e);
@@ -647,10 +659,10 @@ int env_int(const char* k, int def) {
   return (e && *e) ? std::atoi(e) : def;
 }
 
-// proxy CPU candidates: E55_RDMA_CPU if set, else every CPU by capacity (big cores first; GB10: X925 > A725), ties by
+// proxy CPU candidates: XX_RDMA_CPU if set, else every CPU by capacity (big cores first; GB10: X925 > A725), ties by
 // higher index (CPU 0 takes most interrupts)
 std::vector<int> cpu_candidates() {
-  const int c = env_int("E55_RDMA_CPU", -2);
+  const int c = env_int(PLUS_ENV("RDMA_CPU"), -2);
   if (c != -2) return c >= 0 ? std::vector<int>{c} : std::vector<int>{};
   std::vector<std::pair<int, int>> v;
   const long n = sysconf(_SC_NPROCESSORS_CONF);
@@ -676,7 +688,7 @@ struct Wire {  // bootstrap exchange (both ranks)
   struct { uint32_t qpn, psn, rkey, mtu; uint8_t gid[16]; } r[kMaxRails];
 };
 
-struct Rail {
+struct QpRail {
   std::string name;
   ibv_context* ctx = nullptr;
   ibv_pd* pd = nullptr;
@@ -707,13 +719,17 @@ struct RdmaAR::Impl {
   // replay advances it without the host)
   unsigned long long hseq = 0, hswept[2] = {0, 0};
   bool captured = false;
+  // P382 ar_graph_seq: inside the step graph's capture (graph_seq): the calls' places from g0; gok: its first call is a
+  // small one (it writes gbase), else every call keeps the device count
+  bool gmode = false, gok = false;
+  unsigned long long g0 = 0;
   long long timeout_ns = 0;
   // P131 rdma_ce: large calls by the copy engines and stream memory operations (a call on this path knows its seq at
   // issue: hseq above — the one count of P119 and P131 — is ctl->seq on the GPU after it, the proxy's count)
   bool ce = false;
   CUresult (*wr64)(CUstream, CUdeviceptr, cuuint64_t, unsigned) = nullptr;
   CUresult (*wt64)(CUstream, CUdeviceptr, cuuint64_t, unsigned) = nullptr;
-  size_t ce_chunk = size_t(4) << 20;  // P131 chunk bytes (E55_RDMA_CE_KB), ≥ 4 chunks a call; groups ahead; add blocks
+  size_t ce_chunk = size_t(4) << 20;  // P131 chunk bytes (XX_RDMA_CE_KB), ≥ 4 chunks a call; groups ahead; add blocks
   int ce_ahead = 2, ce_add = 8;
   // P132 rdma_numa: the region from cuMemCreate on the host NUMA node (numa_size > 0) instead of cudaHostAlloc
   CUmemGenericAllocationHandle numa_h = 0;
@@ -730,7 +746,7 @@ struct RdmaAR::Impl {
   };
   Zc zc[kMaxZc];
   int nzc = 0, fd = -1;
-  Rail rail[kMaxRails];
+  QpRail rail[kMaxRails];
   char* host = nullptr;    // region: Hdr | LL send[2] | LL recv[2] | send[2] | recv[2]
   char* dev = nullptr;     // GPU view of the same memory
   Ctl* ctl = nullptr;
@@ -760,7 +776,7 @@ struct RdmaAR::Impl {
   // mode 1 (P118 ar_bf_post): the two WQEs as two posts — libmlx5 sends a lone WQE by BlueFlame (the WQE itself in
   // the MMIO write), a chain of two by a doorbell the NIC answers by fetching the WQEs from host memory first
   void post(int r, uint64_t src, uint64_t dst, uint64_t len, long long flag, unsigned long long seq, uint64_t mode) {
-    Rail& R = rail[r];
+    QpRail& R = rail[r];
     uint64_t la = reinterpret_cast<uint64_t>(host) + src, ra = peer_base + dst;
     uint32_t lk = R.mr->lkey, rk = R.peer_rkey;
     if (mode & kDbZc) {  // P176: a put's chunk — from this rank's zc region or staging straight into the peer's region
@@ -800,7 +816,7 @@ struct RdmaAR::Impl {
   // P176: a put's rendezvous — an inline WRITE of seq to the peer's zc_ready (the doorbell means this rank's stream
   // reached the put: its destination is free), then wait for the peer's. false: stopped while waiting
   bool zc_ready(unsigned long long seq) {
-    Rail& R = rail[seq % nr];
+    QpRail& R = rail[seq % nr];
     while (R.outstanding + 1 > kSqDepth) reap(int(seq % nr));
     unsigned long long v = seq;
     ibv_sge sf{reinterpret_cast<uint64_t>(&v), 8, R.mr->lkey};
@@ -893,18 +909,18 @@ RdmaAR::RdmaAR(int rank, const std::string& head_ip, int port, size_t max_elems)
   I.max_elems = std::max<size_t>(64, (max_elems + 63) & ~size_t(63));
   I.stride = (I.max_elems * 2 + (size_t(64) << 10) - 1) & ~((size_t(64) << 10) - 1);
   I.bytes = kBulk + 4 * I.stride;
-  I.timeout_ns = (long long)(std::atof(std::getenv("E55_RDMA_TIMEOUT_S") ? std::getenv("E55_RDMA_TIMEOUT_S") : "0") * 1e9);
-  I.copy_blocks = std::max(1, env_int("E55_RDMA_COPY_BLOCKS", 2));  // few blocks: the copy only has to stay ahead of
-  I.add_blocks = std::max(1, env_int("E55_RDMA_ADD_BLOCKS", 4));    // the NIC; more starve its DMA (DRAM-bound)
-  I.chunk_bytes = size_t(std::max(64, env_int("E55_RDMA_CHUNK_KB", int(kBigChunk >> 10)))) << 10;
-  I.ahead = std::max(1, env_int("E55_RDMA_AHEAD", 1));
-  I.ll_max = env_int("E55_RDMA_LL_MAX", -1) < 0 ? kAuto : std::min<size_t>(kLLMaxCap, size_t(env_int("E55_RDMA_LL_MAX", 0)));
-  I.ag_ll_max = env_int("E55_RDMA_AG_LL_MAX", -1) < 0 ? kAuto : std::min<size_t>(kLLMaxCap, size_t(env_int("E55_RDMA_AG_LL_MAX", 0)));
-  I.ag_fused_max = size_t(std::max(0, env_int("E55_RDMA_AG_FUSED_KB", 16384))) << 10;
-  I.fused_chunks = std::max(0, env_int("E55_RDMA_FUSED_CHUNKS", 0));
-  I.ce_chunk = size_t(std::max(64, env_int("E55_RDMA_CE_KB", 4096))) << 10;  // P131 (measured: 4 MiB, 2 ahead, 8 adds)
-  I.ce_ahead = std::max(1, env_int("E55_RDMA_CE_AHEAD", 2));
-  I.ce_add = std::max(1, env_int("E55_RDMA_CE_ADD_BLOCKS", 8));
+  I.timeout_ns = (long long)(std::atof(std::getenv(PLUS_ENV("RDMA_TIMEOUT_S")) ? std::getenv(PLUS_ENV("RDMA_TIMEOUT_S")) : "0") * 1e9);
+  I.copy_blocks = std::max(1, env_int(PLUS_ENV("RDMA_COPY_BLOCKS"), 2));  // few blocks: the copy only has to stay ahead of
+  I.add_blocks = std::max(1, env_int(PLUS_ENV("RDMA_ADD_BLOCKS"), 4));    // the NIC; more starve its DMA (DRAM-bound)
+  I.chunk_bytes = size_t(std::max(64, env_int(PLUS_ENV("RDMA_CHUNK_KB"), int(kBigChunk >> 10)))) << 10;
+  I.ahead = std::max(1, env_int(PLUS_ENV("RDMA_AHEAD"), 1));
+  I.ll_max = env_int(PLUS_ENV("RDMA_LL_MAX"), -1) < 0 ? kAuto : std::min<size_t>(kLLMaxCap, size_t(env_int(PLUS_ENV("RDMA_LL_MAX"), 0)));
+  I.ag_ll_max = env_int(PLUS_ENV("RDMA_AG_LL_MAX"), -1) < 0 ? kAuto : std::min<size_t>(kLLMaxCap, size_t(env_int(PLUS_ENV("RDMA_AG_LL_MAX"), 0)));
+  I.ag_fused_max = size_t(std::max(0, env_int(PLUS_ENV("RDMA_AG_FUSED_KB"), 16384))) << 10;
+  I.fused_chunks = std::max(0, env_int(PLUS_ENV("RDMA_FUSED_CHUNKS"), 0));
+  I.ce_chunk = size_t(std::max(64, env_int(PLUS_ENV("RDMA_CE_KB"), 4096))) << 10;  // P131 (measured: 4 MiB, 2 ahead, 8 adds)
+  I.ce_ahead = std::max(1, env_int(PLUS_ENV("RDMA_CE_AHEAD"), 2));
+  I.ce_add = std::max(1, env_int(PLUS_ENV("RDMA_CE_ADD_BLOCKS"), 8));
 
   if (patch::on(patch::rdma_numa)) {
     // P132: after Pico (DeepSeekV4.1-Flash-Pico, MIT, Copyright (c) 2026 Andy Shu; engine/comm/ring.cpp alloc_region):
@@ -972,9 +988,9 @@ RdmaAR::RdmaAR(int rank, const std::string& head_ip, int port, size_t max_elems)
   ibv_device** devs = ibv_get_device_list(&ndev);
   if (!devs) qlog::fail("rdma", "ibv_get_device_list failed (/dev/infiniband?)");
   std::mt19937 rng(std::random_device{}());
-  const int gid_env = env_int("E55_RDMA_GID_INDEX", -1);
+  const int gid_env = env_int(PLUS_ENV("RDMA_GID_INDEX"), -1);
   for (int r = 0; r < I.nr; r++) {
-    Rail& R = I.rail[r];
+    QpRail& R = I.rail[r];
     R.name = names[r];
     for (int i = 0; i < ndev && !R.ctx; i++)
       if (R.name == ibv_get_device_name(devs[i])) R.ctx = ibv_open_device(devs[i]);
@@ -1030,7 +1046,7 @@ RdmaAR::RdmaAR(int rank, const std::string& head_ip, int port, size_t max_elems)
                (unsigned long long)pe.stride);
   I.peer_base = pe.base;
   for (int r = 0; r < I.nr; r++) {
-    Rail& R = I.rail[r];
+    QpRail& R = I.rail[r];
     if (std::memcmp(me.r[r].gid + 12, pe.r[r].gid + 12, 3))  // same /24 per rail (direct cables)
       qlog::fail("rdma", "rail %d subnets differ (%u.%u.%u.x ↔ %u.%u.%u.x) — check the HCA order", r, me.r[r].gid[12],
                  me.r[r].gid[13], me.r[r].gid[14], pe.r[r].gid[12], pe.r[r].gid[13], pe.r[r].gid[14]);
@@ -1118,7 +1134,7 @@ RdmaAR::~RdmaAR() {
   I.stop = true;
   if (I.th.joinable()) I.th.join();
   for (int r = 0; r < I.nr; r++) {
-    Rail& R = I.rail[r];
+    QpRail& R = I.rail[r];
     if (R.qp) ibv_destroy_qp(R.qp);
     if (R.cq) ibv_destroy_cq(R.cq);
     if (R.mr) ibv_dereg_mr(R.mr);
@@ -1151,6 +1167,7 @@ RdmaAR::~RdmaAR() {
 }
 
 int RdmaAR::rails() const { return d_->nr; }
+int RdmaAR::rank() const { return d_->rank; }
 void RdmaAR::tune_small(int ll_max, int ag_ll_max, int fused_chunks, int ll_split, int ll_block, int fused_block) {
   Impl& I = *d_;
   if (fused_block >= (8 << 10) || fused_block == -2) I.fused_block = fused_block == -2 ? kAuto : size_t(fused_block);
@@ -1313,9 +1330,16 @@ static Plan small_plan(const RdmaAR::Impl& I) {
 // runs the calls in issue order, so after call n ctl->seq = n on either rank); a.seq for P119's small calls (0: the
 // kernels count on the device) and the LL sweep. Once a stream was captured (a graph replay advances ctl->seq without
 // the host) neither host-seq path is taken again (P119: the device count; P131: the kernel path).
-static unsigned long long call_seq(RdmaAR::Impl& I, Args& a, cudaStream_t s, bool ll) {
+static unsigned long long call_seq(RdmaAR::Impl& I, Args& a, cudaStream_t s, bool ll, bool small) {
   const unsigned long long seq = ++I.hseq;
-  a.seq = 0, a.sweep = 0;
+  a.seq = 0, a.sweep = 0, a.goff = 0;
+  if (I.gmode) {  // P382: the small calls after the graph's first one count from gbase (no grid count at their end)
+    const unsigned long long k = seq - I.g0;
+    if (k == 1) I.gok = small;
+    if (I.gok && small && k < (1u << 30)) a.goff = int(k);
+    I.captured = true;
+    return seq;
+  }
   const bool hs = patch::on(patch::ar_host_seq);
   if (I.captured || !(hs || ce_ok(I))) return seq;
   cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
@@ -1338,7 +1362,7 @@ void ar_run(RdmaAR::Impl& I, const bf16* src, bf16* buf, size_t n, cudaStream_t 
     a.mode = patch::on(patch::ar_bf_post) ? 1 : 0;
     const size_t bytes = a.n * 2;
     const Plan pl = small_plan(I);
-    const unsigned long long seq = call_seq(I, a, s, bytes <= pl.ll);  // (P119 / P131: the one count)
+    const unsigned long long seq = call_seq(I, a, s, bytes <= pl.ll, bytes <= kFusedMax);  // (P119 / P131: the one count)
     if (bytes > kFusedMax) a.seq = 0;  // (the large path counts on the device)
     if (bytes <= pl.ll) {  // LL: ll_block of data per block (≤ 16 blocks), one chunk per block; one block → 2 rails
       const int G = ll_plan(I, a, bytes, pl.ll_block);
@@ -1452,7 +1476,7 @@ static void ag_run(RdmaAR::Impl& I, const AgPiece* pc, int np, int M, cudaStream
     a.base = I.dev, a.stride = I.stride, a.ctl = I.ctl, a.timeout_ns = I.timeout_ns;
     a.stamp = I.stamp_on ? I.stamp : nullptr;
     a.mode = patch::on(patch::ar_bf_post) ? 1 : 0;
-    const unsigned long long seq = call_seq(I, a, s, bytes <= ll_lim);  // (P119 / P131: the one count)
+    const unsigned long long seq = call_seq(I, a, s, bytes <= ll_lim, bytes <= fused_max);  // (P119 / P131: the one count)
     if (bytes > fused_max) a.seq = 0;  // (the large path counts on the device)
     if (bytes <= ll_lim) {
       const int G = ll_plan(I, a, bytes, pl.ll_block);
@@ -1491,6 +1515,10 @@ static void ag_run(RdmaAR::Impl& I, const AgPiece* pc, int np, int M, cudaStream
 }
 
 void RdmaAR::all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s) { ar_run<false>(*d_, buf, buf, n, s); }
+void RdmaAR::graph_seq(bool on) {  // P382
+  d_->gmode = on && patch::on(patch::ar_graph_seq);
+  d_->g0 = d_->hseq, d_->gok = false;
+}
 void RdmaAR::reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) {  // P094
   const int r = d_->rank;
   ar_run<false>(*d_, buf + size_t(1 - r) * n, buf + size_t(r) * n, n, s);
@@ -1633,7 +1661,7 @@ void RdmaAR::put(const ZcPut* pc, int np, cudaStream_t s) {
   }
   for (auto& ch : calls) {
     Args a{};
-    const unsigned long long seq = call_seq(I, a, s, false);  // (P119 / P131: the one count)
+    const unsigned long long seq = call_seq(I, a, s, false, false);  // (P119 / P131: the one count)
     if (I.captured) qlog::fail("rdma", "put inside a stream capture");
     const int p = int(seq & 1), C = int(ch.size());
     const size_t sb = kBulk + size_t(p) * I.stride;  // send[p]
@@ -1659,4 +1687,4 @@ void RdmaAR::put(const ZcPut* pc, int np, cudaStream_t s) {
   }
 }
 
-}  // namespace e55
+}  // namespace PLUS_NS

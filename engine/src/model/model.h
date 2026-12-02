@@ -167,6 +167,7 @@ class Engine {
   void ckpt_drop(int slot, int k);
   long ckpt_pos(int slot, int k) const { return ck_.empty() ? -1 : ck_.at(slot).at(k).pos; }  // −1: empty
   size_t ckpt_held(int slot) const;  // chunks the slot's entries map
+  size_t ckpt_chunks(int slot, int k) const;  // chunks entry k of the slot maps (iface 1 ckpt_chunks)
 
   // ---- DSpark speculative decoding (model/dspark.cc) ---------------------------------------------------------------
   // dspark_init: load the draft (model.mtp.*; the tensor table must place them) and its state. From then on every step

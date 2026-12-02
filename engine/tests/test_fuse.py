@@ -29,7 +29,7 @@ ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--only", default="hca,dsa,moe,dense,ops,lin,samp")
 ap.add_argument("--layers", type=int, default=4, help="layers per timed run")
 a = ap.parse_args()
-m = ext.load("fuse", ["src/kernels/gemm/fp8.cu", "src/kernels/misc/misc.cu", "src/kernels/linear/linear.cu",
+m = ext.load("fuse", ["src/kernels/gemm/fp8.cu", "src/kernels/glue/glue.cu", "src/kernels/linear/linear.cu",
                       "src/kernels/sample/sample.cu", "src/kernels/sample/penalty.cu", "src/core/weights.cc",
                       "src/model/patches.cc"])
 m.open(a.model, a.table)

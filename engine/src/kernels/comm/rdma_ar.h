@@ -18,14 +18,13 @@
 // The NIC only touches the pinned host region (cudaHostAlloc, GPU-mapped): no GPUDirect / dma-buf needed
 // (GB10: cudaMalloc memory cannot be exported as dma-buf).
 //
-// Rails: env E55_RDMA_HCA, else NCCL_IB_HCA (comma list, same rail order on both ranks, e.g. head "roceP2p1s0f0,
-// rocep1s0f0" ↔ worker "roceP2p1s0f1,rocep1s0f1"); port 1; RoCE v2 IPv4 GID found per HCA (E55_RDMA_GID_INDEX
-// overrides).
-// Proxy CPU: the highest-capacity CPU allowed (E55_RDMA_CPU=n to choose, -1 = unpinned). E55_RDMA_TIMEOUT_S=s makes a
+// Rails: env XX_RDMA_HCA, else NCCL_IB_HCA (comma list, same rail order on both ranks, e.g. head "roceP2p1s0f0,
+// rocep1s0f0" ↔ worker "roceP2p1s0f1,rocep1s0f1"); port 1; RoCE v2 IPv4 GID found per HCA (XX_RDMA_GID_INDEX overrides).
+// Proxy CPU: the highest-capacity CPU allowed (XX_RDMA_CPU=n to choose, -1 = unpinned). XX_RDMA_TIMEOUT_S=s makes a
 // GPU wait longer than s seconds trap instead of hanging (default 0 = wait forever, like NCCL). Tuning (defaults are
-// the measured best): E55_RDMA_LL_MAX (bytes, 16384), E55_RDMA_CHUNK_KB (1024), E55_RDMA_COPY_BLOCKS (2),
-// E55_RDMA_ADD_BLOCKS (4), E55_RDMA_AHEAD (copy groups ahead of the adds, 1), E55_RDMA_AG_LL_MAX (bytes, all-gathers,
-// P120's plan: 8192, off 16384), E55_RDMA_AG_FUSED_KB (all-gathers up to this size in one kernel, 16384).
+// the measured best): XX_RDMA_LL_MAX (bytes, 16384), XX_RDMA_CHUNK_KB (1024), XX_RDMA_COPY_BLOCKS (2),
+// XX_RDMA_ADD_BLOCKS (4), XX_RDMA_AHEAD (copy groups ahead of the adds, 1), XX_RDMA_AG_LL_MAX (bytes, all-gathers,
+// P120's plan: 8192, off 16384), XX_RDMA_AG_FUSED_KB (all-gathers up to this size in one kernel, 16384).
 // Memory: pinned host 4 × max_elems × 2 B + 4 MiB (LL lines, flags, doorbells), registered on every rail; calls with
 // n > max_elems are split into several calls of ≤ max_elems. Device: 1 KiB of counters.
 //
@@ -68,28 +67,13 @@
 #include <vector>
 
 #include "core/common.h"
+#include "core/transport.h"
 
-namespace e55 {
+namespace PLUS_NS {
 
-// one piece of a row-wise all-gather (bytes; width, strides, offsets and addresses multiples of 16)
-struct AgPiece {
-  const void* src;   // this rank's part: rows at src + m·src_ld
-  void* dst;         // full rows at dst + m·dst_ld; rank r's part at + off + r·stride
-  long long src_ld, dst_ld, off, stride;
-  int width;
-};
-constexpr int kAgMaxPieces = 5;
+// AgPiece, ZcPut, kAgMaxPieces: core/transport.h (iface 1; this class is the world-2 Transport, PairRdma)
 
-// P176: one byte range of a put — src: GPU-readable bytes of this rank (in zc_alloc memory: sent from there; else staged
-// by the copy engine); dst = where it lands on the peer, given as this rank's address of the same place (the same
-// offset in the same-numbered region)
-struct ZcPut {
-  const void* src;
-  const void* dst;
-  size_t bytes;
-};
-
-class RdmaAR {
+class RdmaAR final : public Transport {  // "pair": world 2 (core/transport.h)
  public:
   // TCP bootstrap only for the QP exchange: rank 0 listens on head_ip:port, rank 1 connects (retries for 300 s).
   RdmaAR(int rank, const std::string& head_ip, int port, size_t max_elems);
@@ -97,23 +81,31 @@ class RdmaAR {
   RdmaAR(const RdmaAR&) = delete;
   RdmaAR& operator=(const RdmaAR&) = delete;
 
-  void all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s);  // in place, sum, stream-ordered
-  void all_reduce_f32(float* buf, size_t n, cudaStream_t s);  // the same for fp32 (fp32 adds; max_elems counts bf16)
+  const char* name() const override { return "pair"; }
+  int world() const override { return 2; }
+  int rank() const override;
+  void all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s) override;  // in place, sum, stream-ordered
+  void all_reduce_f32(float* buf, size_t n, cudaStream_t s) override;  // fp32 adds (max_elems counts bf16)
+  // P382 ar_graph_seq: graph_seq(true) right before the capture of a graph that is replayed as a whole (the engine's
+  // step graph), false after it: in that graph the small calls after the first one take seq = gbase + their place
+  // (gbase: ctl->seq before the first call, stored by it at its end) instead of the device count — no grid count at
+  // their end; the first call (and every large one) keeps the device count. The same bytes, places and order.
+  void graph_seq(bool on) override;
   // P094: buf [2·n] bf16; rank r's half [r·n, (r+1)·n) ← its own + the peer's (the peer's half is sent, not changed)
-  void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s);
+  void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) override;
   // P076: rows [M] of np ≤ kAgMaxPieces pieces (rows split in several calls when a call exceeds the staging).
   // bg (P094: gathers under compute): the one-kernel fused path only up to 1 MiB, as the all-reduce — above it the
   // large path, so no CTAs sit on SMs (spinning, at the comm stream's priority) while the NIC moves the data
-  void all_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg = false);
+  void all_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg = false) override;
   // P176 (above). zc_alloc: both ranks, the same sizes in the same order (nullptr on both if either fails); freed and
   // deregistered by the destructor. put_ok: every range inside one region (src and dst) and the stream-memop path
   // usable (P131's: no stream ever captured). put: both ranks, the same piece sizes, in call order like the others.
-  void* zc_alloc(size_t bytes);
-  bool put_ready() const;  // a region exists and the stream-memop path is usable (no stream ever captured)
-  bool put_ok(const ZcPut* p, int np) const;
-  void put(const ZcPut* p, int np, cudaStream_t s);
-  int rails() const;
-  size_t max_elems() const;
+  void* zc_alloc(size_t bytes) override;
+  bool put_ready() const override;  // a region exists and the stream-memop path is usable (no stream ever captured)
+  bool put_ok(const ZcPut* p, int np) const override;
+  void put(const ZcPut* p, int np, cudaStream_t s) override;
+  int rails() const override;
+  size_t max_elems() const override;
   // tests: large-call tuning in-process (> 0 / ≥ 0 to change): chunk KiB, copy / add blocks, copy groups ahead of the
   // adds, xfer_only (1: move the bytes without the copy / add — the transport's own rate; results are garbage)
   void tune(int chunk_kb, int copy_blocks, int add_blocks, int ahead, int xfer_only);
@@ -134,4 +126,4 @@ class RdmaAR {
   std::unique_ptr<Impl> d_;
 };
 
-}  // namespace e55
+}  // namespace PLUS_NS

@@ -130,7 +130,7 @@
 #pragma once
 #include "core/common.h"
 
-namespace e55 {
+namespace PLUS_NS {
 
 // Per row r of logits [R, V]: token[r] (temp[r] == 0: argmax), prob[r] = P(token[r]) of that row's (truncated)
 // distribution as fp32 (1 for greedy). temp, top_k, top_p, min_p, seed, ctr: [R].
@@ -276,4 +276,4 @@ unsigned sample_cands_slow(bool reset);
 // P019: the cluster size sample_cands uses for R rows of Vh (scheduling only).
 int sample_cands_cluster(int Vh, int R);
 
-}  // namespace e55
+}  // namespace PLUS_NS

@@ -6,8 +6,9 @@
 #include <sstream>
 
 #include "core/log.h"
+#include "core/names.h"
 
-namespace e55::patch {
+namespace PLUS_NS::patch {
 
 namespace {
 struct Entry {
@@ -19,10 +20,10 @@ struct Entry {
 std::map<int, Entry>& table() {
   static std::map<int, Entry> t = [] {
     std::map<int, Entry> m;
-#define E55_PATCH(num, name, def, what) m[num] = Entry{num, #name, def};
+#define PLUS_PATCH(num, name, def, what) m[num] = Entry{num, #name, def};
 #include "model/patches.def"
-#undef E55_PATCH
-    if (const char* env = std::getenv("E55_PATCHES")) {
+#undef PLUS_PATCH
+    if (const char* env = std::getenv(PLUS_ENV("PATCHES"))) {
       std::istringstream is(env);
       std::string tok;
       while (std::getline(is, tok, ',')) {
@@ -32,7 +33,7 @@ std::map<int, Entry>& table() {
         bool found = false;
         for (auto& [k, e] : m)
           if (n == e.name) e.on = v, found = true;
-        if (!found) qlog::fail("patch", "unknown patch: %s (E55_PATCHES)", n.c_str());
+        if (!found) qlog::fail("patch", "unknown patch: %s (" PLUS_ENV("PATCHES") ")", n.c_str());
       }
     }
     return m;
@@ -67,6 +68,12 @@ bool on(const std::string& name) {
   return false;
 }
 
+long hash() {
+  unsigned long h = 1469598103934665603ull;
+  for (auto& [k, e] : table()) h = (h ^ unsigned(2 * e.num + e.on)) * 1099511628211ull;
+  return long(h);
+}
+
 std::string active() {
   std::string s;
   char buf[96];
@@ -78,4 +85,4 @@ std::string active() {
   return s.empty() ? "none" : s;
 }
 
-}  // namespace e55::patch
+}  // namespace PLUS_NS::patch

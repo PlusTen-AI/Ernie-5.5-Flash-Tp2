@@ -1,5 +1,6 @@
 #!/bin/bash
-# watch.sh — (Mac, development) the parallel-agent queue on the head (A) and the worker (B), every 60 s, read-only.
+# watch.sh — (Mac, development) the parallel-agent queue on the head (A) and the worker (B) — the site's pair
+# (site.local.sh PAIR; through JUMP when set) — every 60 s, read-only.
 # Prints one line only when something needs a look, so it can run as a monitor beside many agents:
 #   ORPHAN        a node-side waiter or container of tools/agent.sh / tools/tp2.sh whose Mac caller is gone (it would
 #                 still run later, with nobody reading it)
@@ -11,39 +12,40 @@
 #   LONG RUN      a container (not the dev server) up an hour or more
 #   WINDOW        a server window (gpu.share held exclusive) held 30 min or more, every 15 min; and its release
 #   REPEATS       container starts of one agent / tree / node since the watch started (or since $1, epoch s): 8, 16, …
-# Run: tools/watch.sh [since-epoch]  (state in ${TMPDIR:-/tmp}/ernie55-watch; delete it to start counting afresh)
+# Run: tools/watch.sh [since-epoch]  (state in ${TMPDIR:-/tmp}/<short>-watch; delete it to start counting afresh)
 set -uo pipefail
 cd "$(dirname "$0")/.." && . tools/dev.sh
-S="${TMPDIR:-/tmp}/ernie55-watch"; mkdir -p "$S"; touch "$S/seen"
+S="${TMPDIR:-/tmp}/$N_STEM-watch"; mkdir -p "$S"; touch "$S/seen"
 SINCE=${1:-$(date +%s)}
 once() { grep -qxF "$1" "$S/seen" || { echo "$1" >> "$S/seen"; echo "$2"; }; }
-P='ernie55-(agent|pre)-[a-z0-9-]+'
+P="$N_STEM-(agent|pre)-[a-z0-9-]+"
 snap_cmd="ps -eo pid,etimes,args | grep -E '$P' | grep -v grep | grep -oE '^ *[0-9]+ +[0-9]+|$P' | paste - - ;
-  docker ps -a --filter label=project=ernie-5.5-flash --format '{{.Names}}|{{.Status}}|{{.RunningFor}}';
+  docker ps -a --filter label=project=$N_PROJECT --format '{{.Names}}|{{.Status}}|{{.RunningFor}}';
   awk '/MemAvailable/{print \"mem\", int(\$2/1048576)}' /proc/meminfo;
   find $WORK/dev -maxdepth 4 -name lock -path '*/ext/*' -mmin +15 2>/dev/null | sed 's/^/lock /';
   ps -eo etimes,args | grep 'flock $WORK/cache/gpu.share' | grep -v -- ' -s ' | grep -v grep | awk 'NR==1{print \"window\", int(\$1/60)}'"
-ev_cmd="docker events --since $SINCE --until 0s --filter event=start --filter label=project=ernie-5.5-flash --format '{{.Actor.Attributes.name}}'"
+ev_cmd="docker events --since $SINCE --until 0s --filter event=start --filter label=project=$N_PROJECT --format '{{.Actor.Attributes.name}}'"
 held=0
 while true; do
   for nd in A B; do
-    snap=$(on $nd "$snap_cmd" 2>/dev/null) || { once "ssh-$nd-$(date +%H%M)" "[watch] ssh to $nd failed $(date +%H:%M)"; continue; }
+    L=$([ $nd = A ] && echo "$HN" || echo "$WN")
+    snap=$(on $nd "$snap_cmd" 2>/dev/null) || { once "ssh-$nd-$(date +%H%M)" "[watch] ssh to $L failed $(date +%H:%M)"; continue; }
     win=""
     while IFS= read -r l; do
       [ -z "$l" ] && continue
       nm=$(grep -oE "$P" <<<"$l" | head -1)
       if [ -n "$nm" ]; then
         mp=${nm##*-}
-        [[ $mp =~ ^[0-9]+$ ]] && ! ps -p "$mp" >/dev/null 2>&1 && once "orphan-$nd-$nm" "[watch] ORPHAN on $nd: $nm (Mac caller $mp gone) — $l"
+        [[ $mp =~ ^[0-9]+$ ]] && ! ps -p "$mp" >/dev/null 2>&1 && once "orphan-$nd-$nm" "[watch] ORPHAN on $L: $nm (Mac caller $mp gone) — $l"
       fi
       case "$l" in
-        mem\ *) m=${l#mem }; [ "$m" -lt 5 ] && once "mem-$nd-$(date +%H%M)" "[watch] LOW MEMORY on $nd: ${m} GiB available" ;;
-        lock\ *) once "lock-$nd-${l#lock }" "[watch] STALE LOCK on $nd (> 15 min): ${l#lock } — its next build waits forever" ;;
+        mem\ *) m=${l#mem }; [ "$m" -lt 5 ] && once "mem-$nd-$(date +%H%M)" "[watch] LOW MEMORY on $L: ${m} GiB available" ;;
+        lock\ *) once "lock-$nd-${l#lock }" "[watch] STALE LOCK on $L (> 15 min): ${l#lock } — its next build waits forever" ;;
         window\ *) win=${l#window } ;;
-        *'|Exited'*|*'|Created'*|*'|Dead'*) once "left-$nd-${l%%|*}-${l#*|}" "[watch] LEFTOVER container on $nd: $l" ;;
+        *'|Exited'*|*'|Created'*|*'|Dead'*) once "left-$nd-${l%%|*}-${l#*|}" "[watch] LEFTOVER container on $L: $l" ;;
       esac
-      if [[ $l == ernie55-*'|Up '* ]] && [[ $l != ernie55-tp2-plus* ]] && [[ $l =~ (hour|day) ]]; then
-        once "long-$nd-${l%%|*}-$(date +%H)" "[watch] LONG RUN on $nd: $l"
+      if [[ $l == "$N_STEM-"*'|Up '* ]] && [[ $l != "$N_CONTAINER"* ]] && [[ $l =~ (hour|day) ]]; then
+        once "long-$nd-${l%%|*}-$(date +%H)" "[watch] LONG RUN on $L: $l"
       fi
     done <<<"$snap"
     if [ $nd = A ]; then

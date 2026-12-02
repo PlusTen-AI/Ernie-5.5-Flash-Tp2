@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""test_sched.py — the scheduler and kvguard on the fake engine (engine/tests/fake_engine.py, iface 1): the server's
+check without a GPU, a checkpoint, torch, numpy or uvicorn (Python ≥ 3.11, stdlib; in the plus tree's common/ or an
+exported engine). python3 server/test_sched.py [-v] [scene …] → exit 0 = every scene
+passed (an expected failure, XFAIL, names a known bug and does not fail the run; one that passes is reported).
+
+Scenes:
+  same     greedy and seeded tokens are the same for plain decoding, draft rounds and draft + copy rounds (two requests
+           at once); copy rounds ran
+  b1       a long session in one slot (prefill chunks with checkpoints, P146) whose own checkpoints fill the pool: every
+           turn is placed and continues its history; an edited turn restores a checkpoint
+  b2       ckpt_restore and ckpt_share answering −1: the request is placed again and read from 0, the same tokens
+  e2       a pool smaller than the context: a reply that outgrows it ends with "length", a prompt it can never hold is
+           refused, two growing replies share it — no deadlock, no "KV pool full" from the engine
+  place    a request waiting for the one slot is placed ≤ 0.2 s after the slot frees (PLACE_RETRY_S); with MemFree
+           below the floor requests wait and are placed when it comes back
+  forced   thinking budget, loop guard and tool_choice forcing: </think> at the budget (plain and draft rounds; the
+           engine's spec_last), the call's tokens after it
+  drain    drain(): a running and a waiting request are cut at the deadline, run() returns
+  world3   world 3 through link.hello / Mirror / replay over socketpairs: every worker's engine calls = rank 0's
+           mirrored ones, the reads rank 0 makes alone are peeks only; mem_free has 3 values
+  world4   the same with 4 ranks (a ring's world)
+  media    a model's media hooks (a stand-in server/media.py): place for every placement (its plan, or None — the slot's
+           media state cleared), feed before each chunk of a prompt with media (its slot), idle once a loop pass (work
+           left keeps the loop from waiting); a second picture behind the same tokens is not reused past its first row;
+           the drafter rounds by (sequences, depth) and the checkpoints saved over (kstats, ck_evicted) counted
+Every scene also checks the fake engine's contract (positions, kinds, caps, pool books) and kvguard's throws == 0."""
+import os
+import random
+import socket
+import sys
+import threading
+import time
+import types
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path[:0] = [HERE, os.path.join(ROOT, "engine", "tests"), os.path.join(ROOT, "tools")]
+if not os.path.exists(os.path.join(ROOT, "plus.toml")):  # the plus tree's common/ (no engine names): a stand-in
+    names = types.ModuleType("names")
+    names.SHORT = names.STEM = names.PROJECT = "fake"
+    names.METRIC, names.ENV = "fake_", "FAKE"
+    names.env = lambda k: f"FAKE_{k}"
+    sys.modules["names"] = names
+sys.modules["media"] = None  # (a model's server/media.py needs numpy / its tower: the fake engine has no media)
+import qlog  # noqa: E402
+
+VERBOSE = "-v" in sys.argv
+LINES = []
+
+
+def _out(tag, msg, color=""):
+    LINES.append(f"[{tag}] {msg}")
+    if VERBOSE:
+        sys.stdout.write(f"    [{tag}] {msg}\n")
+
+
+qlog._out = _out
+
+import fake_engine  # noqa: E402
+import iface  # noqa: E402
+import link  # noqa: E402
+import settings  # noqa: E402
+
+settings.patch_names = lambda root=None: dict(fake_engine.PATCHES)  # (the fake's patches.def)
+from fake_engine import FakeEngine  # noqa: E402
+from kvguard import KvGuard  # noqa: E402
+from scheduler import Req, Scheduler  # noqa: E402
+
+EOS, THINK_END, MSG = 2, 3, 7  # ids < fake_engine.SPECIAL: never drawn by the model's hash
+CALL = [5, 6]                  # a tool call's opening tokens (tool_choice forcing)
+WAIT_S = 20.0
+
+
+def text(n, seed):
+    rg = random.Random(seed)
+    return [rg.randrange(fake_engine.SPECIAL, fake_engine.VOCAB) for _ in range(n)]
+
+
+def chat(n, seed, msgs=3):
+    """n tokens of a chat: messages opened by MSG"""
+    out, k = [], max(1, n // msgs)
+    for i in range(msgs):
+        out += [MSG] + text(k - 1, seed * 100 + i)
+    return out[:n]
+
+
+class Client:
+    def __init__(self, prompt, max_tokens, temp=0.0, seed=0, **attrs):
+        self.out, self.fin, self.ev, self.t_fin, self.th = [], None, threading.Event(), None, None
+        self.r = Req(list(prompt), max_tokens, temp, 0, 1.0, seed, self.push)
+        for k, v in attrs.items():
+            setattr(self.r, k, v)
+
+    def push(self, toks, fin):
+        self.out += toks
+        if fin:
+            self.fin, self.t_fin = fin, time.time()
+            self.ev.set()
+
+    def wait(self, s=WAIT_S):
+        t0 = time.time()
+        while not self.ev.wait(0.02):
+            if self.th is not None and not self.th.is_alive():
+                raise AssertionError(f"request #{self.r.id}: the scheduler thread died (traceback above)")
+            if time.time() - t0 > s:
+                raise AssertionError(f"request #{self.r.id} not finished after {s:.0f} s (state {self.r.state}, "
+                                     f"{len(self.out)} tokens) — deadlock?")
+        return self
+
+
+class Run:
+    """one engine (or rank 0 of a mirrored world) + KvGuard + Scheduler running on its own thread"""
+
+    def __init__(self, slots=2, ctx=8192, chunk=256, block=0, copy=False, pool_gib=1.0, checkpoints=16, every=1024,
+                 reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05):
+        self.eng = eng or FakeEngine("rank0")
+        if self.eng.cfg is None:
+            logit = max(slots * (block + 1), 64 if copy else 0)
+            self.eng.init(iface.cfg("/models/fake", "/work/table.tsv", 0, world, "10.0.0.1", 29000, slots, ctx,
+                                    max(chunk, logit), logit, True, {"kind": "fake", "n": block} if block else None))
+        m = mirror or self.eng
+        if block:
+            m.draft_init("fake", {})
+        m.kv_pool_init(1.0, float(pool_gib), True)
+        self.kv = KvGuard(self.eng, ctx, reserve, floor, world)
+        self.kv.poll_s = poll_s
+        self.s = Scheduler(m, [EOS], slots, ctx, chunk, think_end=THINK_END, loop_guard=True, block=block, kv=self.kv,
+                           checkpoints=checkpoints, checkpoint_every=every, copy=copy, copy_rows=64, copy_match=8,
+                           decode_chunk=decode_chunk, msg_start=(MSG,))
+        self.t = threading.Thread(target=self.s.run, daemon=True, name="sched")
+        self.t.start()
+
+    def ask(self, prompt, max_tokens, **kw):
+        c = Client(prompt, max_tokens, **kw)
+        c.th = self.t
+        self.s.submit(c.r)
+        return c
+
+    def stop(self, after=5.0):
+        self.s.drain(time.time() + after)
+        self.t.join(after + 5.0)
+        if self.t.is_alive():
+            raise AssertionError("the scheduler did not return after drain()")
+        if self.eng.contract:
+            raise AssertionError(f"engine contract: {self.eng.contract[:3]}")
+        if self.kv.throws:
+            raise AssertionError(f"the engine threw KV pool full {self.kv.throws}× (kvguard's books were wrong)")
+        self.eng.books()
+
+    def calls(self, name):
+        return [a for n, a in self.eng.log if n == name]
+
+
+def diff(x, y):
+    """the first index where two token lists differ"""
+    return next((j for j, (a, b) in enumerate(zip(x, y)) if a != b), min(len(x), len(y)))
+
+
+def check(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+
+# ---- scenes ----------------------------------------------------------------------------------------------------------
+def scene_same():
+    """greedy / seeded tokens: plain = draft rounds = draft + copy rounds"""
+    X = text(300, 1)
+    P1 = X + X[:40]          # repeats its own text: the model copies on (P168 finds it)
+    P2 = chat(500, 2)        # no repeats: hash tokens
+    want = {}
+    for mode, kw in (("plain", {}), ("draft", {"block": 4}), ("copy", {"block": 4, "copy": True})):
+        R = Run(**kw)
+        cs = [R.ask(P1, 200), R.ask(P2, 150), R.ask(P2, 120, temp=0.8, seed=11)]
+        got = [c.wait().out for c in cs]
+        R.stop()
+        for i, c in enumerate(cs):
+            check(c.fin == "length", f"{mode}: request {i} ended {c.fin}")
+        if mode == "copy":
+            check(R.calls("spec_copy"), "copy: no spec_copy round ran")
+        if mode != "plain":
+            st = R.eng.stats
+            check(R.calls("spec_round") and 0 < st["accepted"] < st["verified"],
+                  f"{mode}: spec rounds {len(R.calls('spec_round'))}, accepted {st['accepted']} of {st['verified']}")
+        if "plain" in want:
+            for i in range(3):
+                check(got[i] == want["plain"][i], f"{mode}: request {i} tokens differ from plain decoding at "
+                      f"{diff(got[i], want['plain'][i])}")
+        want[mode] = got
+    check(want["plain"][0][:50] == (X[40:] + X)[:50], "the copy prompt was not continued by copying")
+
+
+def scene_b1():
+    """a long session's own checkpoints fill the pool: every turn is placed and continues"""
+    R = Run(slots=2, chunk=64, every=64, checkpoints=64, pool_gib=0.25, reserve=64)  # 128 chunks = 2,048 tokens
+    P = chat(300, 3)
+    hist = []
+    for turn in range(8):
+        sent = P
+        c = R.ask(P, 40).wait()
+        check(c.fin == "length", f"turn {turn}: {c.fin}")
+        if turn:
+            check(c.r.reuse == "continued" and c.r.cached == len(hist),
+                  f"turn {turn}: reuse {c.r.reuse} {c.r.cached} (history {len(hist)})")
+        hist = P + c.out[:-1]
+        P = P + c.out + chat(150, 10 + turn, 1)
+        if len(P) + 64 > R.kv.max_tokens():
+            break
+    R.eng.books()
+    saves = R.calls("ckpt_save")
+    over = len(saves) - len({k for _, k in saves})  # saved over an older one (LRU) …
+    drops = len(R.calls("ckpt_drop"))               # … or dropped for room
+    check(len(saves) >= 16 and over + drops > 0,
+          f"the checkpoints never filled the pool: {len(saves)} saves, {over} over older ones, {drops} drops")
+    # an edited last message: back to a checkpoint below it
+    E = sent[:len(sent) - 120] + chat(100, 99, 1)
+    c = R.ask(E, 20).wait()
+    check(c.fin == "length" and c.r.reuse == "via checkpoint", f"edited turn: {c.fin} {c.r.reuse} {c.r.cached}")
+    R.stop()
+
+
+def scene_b2():
+    """restore / share answering −1: placed again, read from 0, the same tokens"""
+    R = Run(slots=2, chunk=128, every=4096, checkpoints=8)
+    P = chat(700, 4)
+    a = R.ask(P, 30).wait()
+    R.eng.restore_fail = 1
+    b = R.ask(P, 30).wait()  # the same prompt: restore at len − 1 → −1 → from 0
+    check(b.fin == "length" and b.out == a.out, f"restore −1: {b.fin}, tokens equal {b.out == a.out}")
+    check(b.r.cached == 0, f"restore −1: reused {b.r.cached} ({b.r.reuse})")
+    check(any(n == "ckpt_restore" for n, _ in R.eng.log), "no ckpt_restore was tried")
+    c = R.ask(P, 30).wait()  # now it restores
+    check(c.r.reuse == "via checkpoint" and c.out == a.out, f"restore: {c.r.reuse} {c.r.cached}")
+    # share: a busy slot holds the checkpoint (a long reply), the same prompt again → ckpt_share −1 → from 0
+    Q = chat(900, 5)
+    long = R.ask(Q, 3000)
+    t0 = time.time()
+    while len(long.out) < 5 and time.time() - t0 < WAIT_S:
+        time.sleep(0.005)
+    R.eng.restore_fail = 1
+    d = R.ask(Q, 20).wait()
+    long.r.cancelled = True
+    long.wait()
+    check(any(n == "ckpt_share" for n, _ in R.eng.log), "no ckpt_share was tried (the busy slot's checkpoint)")
+    check(d.fin == "length" and d.r.cached == 0, f"share −1: {d.fin} {d.r.reuse} {d.r.cached}")
+    check(d.out == long.out[:20], "share −1: tokens differ from the same prompt's")
+    R.stop()
+
+
+def scene_e2():
+    """a pool smaller than the context"""
+    R = Run(slots=2, ctx=8192, chunk=256, pool_gib=0.125, reserve=128)  # 64 chunks = 1,024 tokens
+    cap = R.kv.max_tokens()
+    check(cap < 8192, f"max_tokens {cap}")
+    a = R.ask(chat(700, 6), 4000).wait()
+    check(a.fin == "length" and 0 < len(a.out) < 4000, f"outgrowing reply: {a.fin} after {len(a.out)}")
+    b = R.ask(chat(cap + 10, 7), 10).wait()
+    check(b.fin == "error" and b.r.error, f"a prompt over the pool: {b.fin}")
+    c, d = R.ask(chat(400, 8), 4000), R.ask(chat(400, 9), 4000)
+    c.wait(), d.wait()
+    check(c.fin == "length" and d.fin == "length", f"two growing replies: {c.fin} {d.fin}")
+    check(R.kv.full_ends >= 2, f"full ends {R.kv.full_ends}")
+    e = R.ask(chat(300, 10), 50).wait()  # the pool is usable again
+    check(e.fin == "length" and len(e.out) == 50, f"after: {e.fin} {len(e.out)}")
+    R.stop()
+
+
+def scene_place():
+    """the waiting request takes the freed slot at once; MemFree below the floor holds requests back"""
+    R = Run(slots=1, poll_s=0.1)
+    a, b = R.ask(chat(400, 11), 60), R.ask(chat(400, 12), 20)
+    a.wait(), b.wait()
+    gap = b.r.t_place - a.t_fin
+    check(gap < 0.2, f"placed {gap:.3f} s after the slot freed (PLACE_RETRY_S {0.05})")
+    R.eng.mem = 1.0  # below the floor (4 GiB)
+    time.sleep(0.3)
+    c = R.ask(chat(300, 13), 10)
+    time.sleep(0.4)
+    check(c.r.state == "wait" and not c.out, f"low memory: state {c.r.state}")
+    R.eng.mem = 100.0
+    c.wait()
+    check(c.fin == "length", f"after the memory came back: {c.fin}")
+    check(len(R.kv.free_gib) == 2, f"mem_free values {R.kv.free_gib}")
+    R.stop()
+
+
+def scene_forced():
+    """thinking budget / loop guard / tool_choice forcing"""
+    for block in (0, 4):
+        R = Run(block=block)
+        # (budget n: n − 1 thinking tokens, then </think> in place of the n-th)
+        a = R.ask(chat(300, 14), 30, thinking=True, budget=7).wait()
+        check(a.out[6] == THINK_END and THINK_END not in a.out[:6] and len(a.out) == 30,
+              f"block {block}: budget → {a.out[:10]}")
+        check(a.r.forced == "budget", f"block {block}: forced {a.r.forced}")
+        b = R.ask(chat(300, 15), 30, thinking=True, budget=5, force=list(CALL)).wait()
+        check(b.out[4] == THINK_END and b.out[5:7] == CALL, f"block {block}: tool forcing → {b.out[:9]}")
+        loop = [MSG] + text(5, 16) * 80  # the model repeats a 5-token pattern: the guard closes the thinking
+        c = R.ask(loop, 400, thinking=True).wait()
+        check(c.r.forced == "loop" and THINK_END in c.out, f"block {block}: loop guard → forced {c.r.forced}")
+        if block:
+            check(R.calls("spec_last"), "draft rounds: no spec_last after a forced </think>")
+            check(R.calls("step") and any(a[0] == iface.INJECT for a in R.calls("step")), "no step(INJECT)")
+        else:
+            check(any(a[0] == iface.INJECT for a in R.calls("fill")), "plain: no fill(INJECT)")
+        R.stop()
+
+
+def scene_drain():
+    """cut at the deadline"""
+    R = Run(slots=1)
+    R.eng.delay = 0.002  # (a reply that would run for minutes)
+    a = R.ask(chat(300, 17), 100000)
+    b = R.ask(chat(300, 18), 10)
+    t0 = time.time()
+    while not a.out and time.time() - t0 < WAIT_S:
+        time.sleep(0.005)
+    R.s.drain(time.time() + 0.2)
+    a.wait(), b.wait()
+    R.t.join(5.0)
+    check(not R.t.is_alive(), "run() did not return after the deadline")
+    check(a.fin == "abort" and b.fin == "abort", f"cut: {a.fin} {b.fin}")
+    R.stop()
+
+
+def scene_world(W):
+    """W ranks: the workers replay exactly rank 0's mirrored calls"""
+    pairs = [socket.socketpair() for _ in range(W - 1)]
+    workers, done = [], {}
+    dig = {"settings": "s", "sources": "x"}
+
+    def worker(r, sock):
+        e = FakeEngine(f"rank{r}")
+        f = link.hello(sock, r, dig)
+        e.init(iface.cfg("/models/fake", "/work/table.tsv", r, W, "10.0.0.1", 29000, 2, 8192, 256, 10, True,
+                         {"kind": "fake", "n": 4}))
+        done[r] = (e, link.replay(e, link.reader(f)))
+
+    for r, (a, b) in enumerate(pairs, 1):
+        t = threading.Thread(target=worker, args=(r, b), daemon=True)
+        t.start()
+        workers.append(t)
+    socks = [a for a, _ in pairs]
+    link.hello(socks, 0, dig)
+    e0 = FakeEngine("rank0")
+    e0.init(iface.cfg("/models/fake", "/work/table.tsv", 0, W, "10.0.0.1", 29000, 2, 8192, 256, 10, True,
+                      {"kind": "fake", "n": 4}))
+    m = link.Mirror(e0, socks)
+    R = Run(eng=e0, mirror=m, block=4, copy=True, world=W, checkpoints=8, chunk=128)
+    X = text(200, 19)
+    cs = [R.ask(X + X[:30], 80), R.ask(chat(600, 20), 60, temp=0.7, seed=3)]
+    for c in cs:
+        c.wait()
+    c = R.ask(chat(600, 20), 20).wait()  # the same prompt again: a checkpoint
+    check(c.r.reuse == "via checkpoint", f"resend: {c.r.reuse}")
+    R.stop()
+    m.close()
+    for t in workers:
+        t.join(10.0)
+    check(len(done) == W - 1, "a worker did not finish its replay")
+    mirrored = [x for x in e0.log if x[0] not in fake_engine.PEEK and x[0] != "init"]
+    for r, (e, n) in sorted(done.items()):
+        theirs = [x for x in e.log if x[0] != "init"]
+        check(not e.contract, f"rank {r} contract: {e.contract[:2]}")
+        check(n == len(theirs), f"rank {r}: replay counted {n}, the engine saw {len(theirs)}")
+        if theirs != mirrored:
+            i = diff(theirs, mirrored)
+            raise AssertionError(f"rank {r}: call {i} differs: {theirs[i:i + 1]} vs rank 0 {mirrored[i:i + 1]} "
+                                 f"({len(theirs)} vs {len(mirrored)} calls)")
+        check(e.tokens(0) == e0.tokens(0) and e.tokens(1) == e0.tokens(1), f"rank {r}: slot histories differ")
+    check(any(x[0] == "spec_copy" for x in mirrored) and any(x[0] == "ckpt_restore" for x in mirrored),
+          f"world {W}: no copy round or restore was mirrored")
+    check(len(R.kv.free_gib) == W, f"mem_free values {R.kv.free_gib}")
+
+
+def scene_ckdraft():
+    """P146 restore with an MTP-style drafter (its row q − 1 holds the token after q as the earlier prompt had it): a
+    prompt that leaves the history exactly at a checkpoint (A's last-row checkpoint, A[:-1] + other text) restores a
+    lower one, and its rounds draft what the cold read drafts — the same tokens either way"""
+    A = chat(2400, 21, msgs=4)
+    B = A[:-1] + text(40, 22)
+
+    def run(prompts):
+        eng = FakeEngine("rank0", mtp=True)
+        drafts, f = [], eng._draft
+        eng._draft = lambda s, last, n, extra=(): drafts.append(f(s, last, n, extra)) or drafts[-1]
+        R = Run(slots=1, block=4, eng=eng)
+        out = []
+        for p in prompts:
+            n0 = len(drafts)
+            c = R.ask(p, 80).wait()
+            out.append((c, drafts[n0:]))
+        R.stop()
+        return out
+
+    (_, _), (warm, dw) = run([A, B])
+    [(cold, dc)] = run([B])
+    check(warm.r.reuse == "via checkpoint" and 0 < warm.r.cached < len(A) - 1,
+          f"B: reuse {warm.r.reuse} {warm.r.cached} (a checkpoint below the common prefix {len(A) - 1})")
+    check(warm.out == cold.out, f"B's tokens differ from the cold read at {diff(warm.out, cold.out)}")
+    check(dw == dc, f"B's drafts differ from the cold read's (round {diff(dw, dc)} of {len(dc)})")
+
+
+def scene_media():
+    """the media hooks (place / feed / idle) through a stand-in media module"""
+    import scheduler as S
+    log, work = [], [3]
+
+    class M:
+        @staticmethod
+        def place(eng, slot, plan):
+            log.append(("place", slot, plan))
+
+        @staticmethod
+        def feed(eng, plan, c0, c1, slot=None):
+            log.append(("feed", slot, c0, c1))
+
+        @staticmethod
+        def idle(eng, budget_s):
+            log.append(("idle",))
+            work[0] = max(0, work[0] - 1)
+            return work[0] > 0
+
+    def pic(ids, digest, row, n):
+        p = Prompt(ids)
+        p.media = types.SimpleNamespace(items=[types.SimpleNamespace(digest=digest)],
+                                        spans=[types.SimpleNamespace(item=0, group=0, row=row, n=n)])
+        return p
+
+    class Prompt(list):
+        media = None
+
+        def __add__(self, other):
+            q = Prompt(list.__add__(self, other))
+            q.media = self.media
+            return q
+
+    saved = S.media, S.FEED_SLOT, S.MEDIA_IDLE, S.MEDIA_PLACE
+    S.media, S.FEED_SLOT, S.MEDIA_IDLE, S.MEDIA_PLACE = M, True, M.idle, M.place
+    try:
+        R = Run(slots=1, chunk=128, block=4, checkpoints=4)
+        P = chat(600, 31)
+        pa, pb = pic(P, "x", 200, 64), pic(P, "y", 200, 64)  # the same ids, another picture at row 200
+        a, b = Client(pa, 30), Client(pb, 30)
+        for x, p in ((a, pa), (b, pb)):  # (Req keeps the Prompt itself, as the HTTP front gives it)
+            x.r.prompt, x.th = p, R.t
+            R.s.submit(x.r)
+            x.wait()
+        c = R.ask(chat(300, 32), 30).wait()          # no media
+        R.stop()
+    finally:
+        S.media, S.FEED_SLOT, S.MEDIA_IDLE, S.MEDIA_PLACE = saved
+    pl = [x for x in log if x[0] == "place"]
+    check(len(pl) == 3 and pl[0][2] is not None and pl[1][2] is not None and pl[2][2] is None,
+          f"place calls {[(x[1], x[2] is not None) for x in pl]}")
+    fd = [x for x in log if x[0] == "feed"]
+    check(fd and all(x[1] == 0 for x in fd) and fd[0][2] == 0, f"feed calls {fd[:3]}")
+    check(b.r.cached <= 200, f"the second picture reused {b.r.cached} rows (past its row 200)")
+    check(sum(1 for x in log if x[0] == "idle") >= 3 and work[0] == 0, f"idle calls / work left {work[0]}")
+    check(R.s.kstats and all(len(v) == 5 and v[0] > 0 for v in R.s.kstats.values()), f"kstats {R.s.kstats}")
+    check(a.fin == b.fin == c.fin == "length", f"finishes {a.fin} {b.fin} {c.fin}")
+
+
+SCENES = {"same": scene_same, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
+          "forced": scene_forced, "drain": scene_drain, "world3": lambda: scene_world(3),
+          "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media}
+XFAIL = {}  # scene → the known bug it shows (one line)
+
+
+def main():
+    want = [a for a in sys.argv[1:] if not a.startswith("-")] or list(SCENES)
+    bad = 0
+    t00 = time.time()
+    for n in want:
+        LINES.clear()
+        t0 = time.time()
+        try:
+            SCENES[n]()
+            ok, why = True, ""
+        except AssertionError as e:
+            ok, why = False, str(e)
+        dt = time.time() - t0
+        if n in XFAIL:
+            print(f"{'XPASS' if ok else 'XFAIL'} {n:7s} {dt:5.1f} s · {XFAIL[n]}" + (f" · {why}" if why else ""))
+        else:
+            print(f"{'ok   ' if ok else 'FAIL '} {n:7s} {dt:5.1f} s" + (f" · {why}" if why else ""))
+            bad += not ok
+        if not ok and not VERBOSE:
+            for line in LINES[-8:]:
+                print(f"      {line}")
+    print(f"{len(want) - bad}/{len(want)} scenes passed · {time.time() - t00:.1f} s")
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

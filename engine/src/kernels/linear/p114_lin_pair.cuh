@@ -1,8 +1,8 @@
-// p114_lin_pair.cuh — the decode linear (M ≤ 32) for small grids: P114 lin_pair, P115 lin_small and P165 lin_small2. Included by
-// linear.cu inside its anonymous namespace (Fmt, cp16, cp16z, cp_commit, cp_wait, mma, p013). The base lin_kernel stays
-// and runs whenever both switches are off or a call is not covered here.
+// p114_lin_pair.cuh — the decode linear (M ≤ 32; P193: ≤ 64) for small grids: P114 lin_pair, P115 lin_small, P165
+// lin_small2 and P193 lin_small64. Included by linear.cu inside its anonymous namespace (Fmt, cp16, cp16z, cp_commit,
+// cp_wait, mma, p013). The base lin_kernel stays and runs whenever both switches are off or a call is not covered here.
 //
-//   · P114 lin_pair: the P078 column halves of the router (r0h, r1h) and of the HCA compressor (cvh, cgh) — two views
+//   · P114 lin_pair: the P078 column halves of the router (r0h, r1h) and of the compressor (cvh, cgh) — two views
 //     of one Lin, same K and split — as one launch (lin_forward_f32_pair): the parts' row blocks side by side in one
 //     grid, each storing to its own output. The second half streams with the first instead of behind its launch (P061
 //     lets it start early, but its griddepcontrol.wait holds its pipeline until the first has ended).
@@ -16,8 +16,12 @@
 //     compressor at 17–32 rows, 64 tiles × 2 splits: 128 one-warp CTAs for 96 slots) as two-warp CTAs (64) instead of
 //     lin_kernel's 4-warp ones (32 CTAs: 16 SMs idle).
 //   · all: the weights are requested first, the P013 row bases / exception list (dependent loads) after them.
-//   · P193 lin_small64: the same kernels (and P114's pairs) up to 64 rows (≤ 8 n8 tiles of rows, DSpark verify / draft
-//     steps of 5–8 sequences) instead of lin_kernel there — the same per-warp chains (an MMA column is one row's chain).
+//   · P671 lin_parts: up to kParts Lins of one K and split, each with its own input (lin_forward_parts: e.g. a block's
+//     small projections of one x, then their second stages on the first stages' outputs) as one launch — the parts'
+//     row blocks side by side, each warp staging its own part's x; up to two waves of lin_kernel's CTAs.
+//   · P193 lin_small64: the same kernels (P115 / P165 and P114's pairs; not P671's parts) up to 64 rows (≤ 8 n8 tiles of
+//     rows, verify / draft steps of 5–8 sequences) instead of lin_kernel there — the same per-warp chains (an MMA column
+//     is one row's chain). Off: ≤ 32 rows, as before.
 //
 // Bitwise: per warp the base's work — one 16-row tile of one K split, the same shared-memory staging of weights and x
 // pieces, the same unpacking (P013) and MMAs in the same order into one fp32 accumulator; the split partials summed in
@@ -27,7 +31,7 @@
 
 namespace p114 {
 
-constexpr int kParts = 2;
+constexpr int kParts = 4;
 
 struct Part {
   const uint8_t* w;    // kernel-layout weights (12-bit copy or bf16) of this part's first tile
@@ -35,6 +39,7 @@ struct Part {
   const uint32_t* xo;  // P013 per tile exception offsets (this part's tile 0)
   const uint32_t* xe;  // P013 exceptions
   void* y;             // [M, ldy] fp32 | bf16
+  const bf16* x;       // [M, K] this part's input (P114: every part the same x)
   int n, ldy;
   int bbeg;            // first row block (blockIdx.x) of this part
 };
@@ -42,7 +47,6 @@ struct Part {
 struct Args {
   Part p[kParts];
   int np;
-  const bf16* x;  // [M, K]
   int M, K, KB, kb_split;
 };
 
@@ -66,7 +70,9 @@ __global__ void __launch_bounds__(C::THREADS) k_lin(Args a) {
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int S = gridDim.y, kb0 = blockIdx.y * a.kb_split, nch = a.kb_split / CK;
   Part P = a.p[0];
-  if (a.np > 1 && int(blockIdx.x) >= a.p[1].bbeg) P = a.p[1];
+#pragma unroll
+  for (int i = 1; i < kParts; i++)
+    if (i < a.np && int(blockIdx.x) >= a.p[i].bbeg) P = a.p[i];
   const int blk = int(blockIdx.x) - P.bbeg;
   const size_t tile0 = size_t(blk) * C::WARPS;
 
@@ -85,7 +91,7 @@ __global__ void __launch_bounds__(C::THREADS) k_lin(Args a) {
 #pragma unroll
     for (int p = tid; p < NT * CK * 32; p += C::THREADS) {
       const int ln = p & 31, nt = (p >> 5) % NT, kbl = (p >> 5) / NT, m = nt * 8 + (ln >> 2);
-      const bf16* src = a.x + size_t(min(m, a.M - 1)) * a.K + (kb + kbl) * 32 + (ln & 3) * 8;
+      const bf16* src = P.x + size_t(min(m, a.M - 1)) * a.K + (kb + kbl) * 32 + (ln & 3) * 8;
       if constexpr (decltype(sync)::value)
         *reinterpret_cast<uint4*>(st + C::WST + p * 16) = m < a.M ? *reinterpret_cast<const uint4*>(src) : make_uint4(0, 0, 0, 0);
       else
@@ -279,7 +285,7 @@ inline int warps_of(const Lin* const* Ls, int n) {
   return 4;
 }
 
-// rows this kernel takes: 32, or 64 with P193 lin_small64
+// rows takes() allows: 32, or 64 with P193 lin_small64
 inline int max_rows() { return patch::on(patch::lin_small64) ? 64 : 32; }
 
 // may these Lins (same x) run here as one launch at M rows? same format route, K, split; ≤ max_rows() rows; one wave
@@ -295,17 +301,31 @@ inline bool takes(const Lin* const* Ls, int n, int M) {
   return tiles_of(Ls, n) / 4 * Ls[0]->split <= 2 * g_sms;
 }
 
+// P671: Lins of one K and split, each with its own input, as one launch at M ≤ 32 rows — up to two waves of
+// lin_kernel's CTAs (e.g. two parts of 64 CTAs each)
+inline bool takes_parts(const Lin* const* Ls, int n, int M) {
+  if (M < 1 || M > 32 || n < 1 || n > kParts) return false;
+  const int f = fmt_of(*Ls[0]);
+  if (f < 0) return false;
+  for (int i = 0; i < n; i++) {
+    const Lin& L = *Ls[i];
+    if (fmt_of(L) != f || L.k != Ls[0]->k || L.split != Ls[0]->split || ck_of(L, f) != ck_of(*Ls[0], f)) return false;
+  }
+  return tiles_of(Ls, n) / 4 * Ls[0]->split <= 4 * g_sms;
+}
+
 template <bool F32>
-void forward_parts(const Lin* const* Ls, void* const* ys, int n, const bf16* x, int M, cudaStream_t s) {
+void forward_parts_x(const Lin* const* Ls, void* const* ys, const int* ldy, const bf16* const* xs, int n, int M,
+                     cudaStream_t s) {
   const Lin& L0 = *Ls[0];
   const int f = fmt_of(L0), ck = ck_of(L0, f), w = warps_of(Ls, n);
   Args a{};
-  a.np = n, a.x = x, a.M = M, a.K = L0.k, a.KB = L0.k / 32, a.kb_split = L0.k / 32 / L0.split;
+  a.np = n, a.M = M, a.K = L0.k, a.KB = L0.k / 32, a.kb_split = L0.k / 32 / L0.split;
   for (int i = 0; i < n; i++) {
     const Lin& L = *Ls[i];
     Part& p = a.p[i];
     p.w = f == kPack12 ? L.pk : static_cast<const uint8_t*>(L.w);
-    p.pb = L.pk_base, p.xo = L.pk_xo, p.xe = L.pk_x, p.y = ys[i], p.n = L.n, p.ldy = L.n;
+    p.pb = L.pk_base, p.xo = L.pk_xo, p.xe = L.pk_x, p.y = ys[i], p.x = xs[i], p.n = L.n, p.ldy = ldy ? ldy[i] : L.n;
   }
   auto go = [&](auto nt) {
     constexpr int NT = decltype(nt)::value;
@@ -329,6 +349,12 @@ void forward_parts(const Lin* const* Ls, void* const* ys, int n, const bf16* x, 
     case 7: return go(std::integral_constant<int, 7>{});
     default: return go(std::integral_constant<int, 8>{});
   }
+}
+
+template <bool F32>
+void forward_parts(const Lin* const* Ls, void* const* ys, int n, const bf16* x, int M, cudaStream_t s) {
+  const bf16* xs[kParts] = {x, x, x, x};
+  forward_parts_x<F32>(Ls, ys, nullptr, xs, n, M, s);
 }
 
 }  // namespace p114

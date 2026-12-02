@@ -2,7 +2,7 @@
 replays the engine calls with the drafts as arguments). After Pico's docs/copy.md (MIT, the design only): when a reply
 repeats text its slot's history already holds (a file rewritten with an edit, code echoed back, a tool call quoting
 earlier text, the answer restating its reasoning), the tokens that followed that text there are offered as the round's
-drafts in place of DSpark's. The engine verifies them like any draft — each verify row drawn as plain decoding draws
+drafts in place of the drafter's. The engine verifies them like any draft — each verify row drawn as plain decoding draws
 it, a copied token kept while the draw equals it — so a wrong copy costs rows, never a token.
 
 - Source: the longest backward match of the reply's tail (its last token included) among the earlier occurrences of
@@ -10,8 +10,8 @@ it, a copied token kept while the draw equals it — so a wrong copy costs rows,
   doubles it, up to 8×, until one keeps more); the copy's tokens are the source's continuation (overlapping like LZ77:
   a repeating pattern repeats).
 - Width (copied tokens a round): WIDTH0 first, 2w + 1 after a copy accepted whole (16 → 32 → 64 rows), at most
-  decode.copy_rows − 1, back to WIDTH0 after a rejection. A copy goes on (no new lookup, no DSpark drafts in between)
-  while the model's tokens equal the source's; when it stops, the next round is DSpark's (or a new match).
+  decode.copy_rows − 1, back to WIDTH0 after a rejection. A copy goes on (no new lookup, no drafter drafts in between)
+  while the model's tokens equal the source's; when it stops, the next round is a draft round (or a new match).
 - Only when one request decodes: rounds shared by several requests stay exactly the rounds of before.
 
 Index (per slot, over its history = the tokens its caches hold): table[hash(the 4 tokens ending at p)] = the latest p,
@@ -25,8 +25,8 @@ GRAM = 4
 TAB_BITS = 20
 TAB_MASK = (1 << TAB_BITS) - 1
 MAX_CAND = 32       # candidates a lookup checks at most (the latest first)
-WIDTH0 = 7          # copied tokens of a first copy round (8 rows: a wrong first copy costs about a DSpark round)
-MIN_COPY = 4        # a copy round verifies at least this many tokens (fewer: DSpark's round)
+WIDTH0 = 7          # copied tokens of a first copy round (8 rows: a wrong first copy costs about a draft round)
+MIN_COPY = 4        # a copy round verifies at least this many tokens (fewer: a draft round)
 SYNC_ROUND = 1 << 14   # positions indexed at most per round (a replaced long history catches up over rounds)
 SYNC_CHUNK = 1 << 16   # … per prefill chunk
 
@@ -103,9 +103,10 @@ class Copier:
             raise ValueError(f"decode.copy_match must be ≥ {GRAM}, got {match}")
         self.wmax, self.match = rows - 1, match
         self.ix = {}  # slot index → Index
-        # host time (s) and counts: lookups that found nothing / something, prefill-chunk syncs (tests, logs)
+        # host time (s) and counts: lookups that found nothing / something, prefill-chunk syncs (tests, logs); copy
+        # rounds, those accepted whole, their verify rows and emitted tokens (/metrics)
         self.t = {"miss": 0.0, "hit": 0.0, "chunk": 0.0}
-        self.c = {"miss": 0, "hit": 0, "chunk": 0, "rounds": 0, "whole": 0}
+        self.c = {"miss": 0, "hit": 0, "chunk": 0, "rounds": 0, "whole": 0, "rows": 0, "tokens": 0}
 
     def index(self, slot):
         x = self.ix.get(slot.i)
@@ -147,6 +148,8 @@ class Copier:
         (The index takes the round's tokens now, so a later round without a copy only looks up.)"""
         st = r.cp
         self.c["rounds"] += 1
+        self.c["rows"] += k + 1
+        self.c["tokens"] += len(toks)
         self.index(r.slot).sync(r.slot.hist, SYNC_ROUND)
         if len(toks) == k + 1:  # accepted whole
             self.c["whole"] += 1

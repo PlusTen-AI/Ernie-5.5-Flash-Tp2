@@ -20,6 +20,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import ext  # noqa: E402
+import iface  # noqa: E402  # (server/, on the path through ext)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rank", type=int, required=True)
@@ -57,7 +58,8 @@ if a.trace:
     os.environ["E55_COMM_TRACE_FILE"] = a.trace_file
     os.environ.pop("E55_COMM_TRACE", None)
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-E.init(a.model, a.table, a.rank, a.head_ip, 1, max(ATS) + a.rows + 64, max(a.rows, 4096), 16, a.port)
+E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, 1, max(ATS) + a.rows + 64, max(a.rows, 4096),
+                 16))
 base = json.load(open(a.prompts))["doc_long"]
 ids = (base * ((max(ATS) + a.rows) // len(base) + 1))[:max(ATS) + a.rows]
 import torch  # noqa: E402
@@ -101,7 +103,7 @@ def chunk(at, staged=False, label=None):
     E.reset(0)
     for c0 in range(0, at, 4096):
         c1 = min(at, c0 + 4096)
-        E.fill(ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0])
+        E.fill(iface.PROMPT, ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0], [])
     torch.cuda.synchronize()
     if label:
         os.environ["E55_COMM_TRACE"] = label
@@ -109,7 +111,7 @@ def chunk(at, staged=False, label=None):
         E.sync_mode(2)
         E.prof()
     t = time.time()
-    E.fill(ids[at:at + a.rows], list(range(at, at + a.rows)), [0], [0, a.rows])
+    E.fill(iface.PROMPT, ids[at:at + a.rows], list(range(at, at + a.rows)), [0], [0, a.rows], [])
     torch.cuda.synchronize()
     dt = 1e3 * (time.time() - t)
     os.environ.pop("E55_COMM_TRACE", None)
@@ -148,8 +150,9 @@ for at in ATS:
             E.reset(0)
             for c0 in range(0, at, 4096):
                 c1 = min(at, c0 + 4096)
-                E.fill(ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0])
-            lg = E.step(ids[at:at + a.rows], list(range(at, at + a.rows)), [0], [0, a.rows], False, sel).cpu()
+                E.fill(iface.PROMPT, ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0], [])
+            lg = E.step(iface.DECODE, ids[at:at + a.rows], list(range(at, at + a.rows)), [0], [0, a.rows], False,
+                        sel).cpu()
             apply(items, False)
             if ref is None:
                 ref, rn = lg, name

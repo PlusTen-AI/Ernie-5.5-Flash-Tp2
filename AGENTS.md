@@ -12,8 +12,8 @@ returns text. Then tell the person the URL, the model name (`baidu/ERNIE-5.5-Fla
   project's Docker image. If a prerequisite is missing, stop and tell the person what is missing and what to run.
 - **Ask before you touch anything that is not this repo.** Other containers, GPU processes, ports, files outside the
   repo folder: report them and let the person decide. Never stop another workload to make room on your own.
-- **Settings go in `serve.local.toml`** (git ignores it). Do not edit `serve.toml`. Do not put an API key on a command
-  line; it goes in `serve.local.toml` or `E55_SERVER_API_KEY`.
+- **Settings go in `serve.local.toml`** (git ignores it). Do not edit `serve.toml` or `serve.model.toml`. Do not put an
+  API key on a command line; it goes in `serve.local.toml` or `E55_SERVER_API_KEY`.
 - **Long steps are normal.** The first image build takes 10–30 min, the engine's first build ~2.5 min, a checkpoint
   download ~154 GiB. Run them in the background and follow the output; do not cancel them for being slow.
 - **Say what you measured and what you assumed.** Do not report success before the checks below pass.
@@ -85,6 +85,7 @@ One line per item, ending in `[check] ready to start`. What a red line means:
 | Line | Fix |
 | --- | --- |
 | `settings` | `worker` or `weights` not set in `serve.local.toml` |
+| `model` | `cluster.world` is not 2: this engine runs on two machines; remove `world` / `nodes` from `serve.local.toml` |
 | `ssh` | key login or Python ≥ 3.11 on the worker: report to the person |
 | `link` | the worker address, the subnet, or the MTU ping on a rail failed: recheck step 2 |
 | `docker <node>` | Docker for this user or the NVIDIA Container Toolkit missing on that machine: report |
@@ -134,6 +135,8 @@ Tell the person:
 
 - **Update:** `git pull --ff-only && ./start.sh restart`. A changed `docker/Dockerfile` means a new image tag, built
   at that start; the old tag stays until the person removes it (`docker image ls ernie55-plus` on both machines).
+  From 0.7.0: its `serve.local.toml` keeps working (`decode.dspark` / `decode.block` are read as `decode.draft` /
+  `decode.drafts`); a `server.checkpoints` set there is now the total all slots share (0.7.0: a slot's).
 - **Remove:** `./stop.sh`, then on both machines `docker rmi` the `ernie55-plus` tags and delete the repo folder
   (its `.work/` holds the build and logs). Ask before deleting the checkpoint.
 - **Changing the engine itself** is a different job: read [docs/design.md](docs/design.md),

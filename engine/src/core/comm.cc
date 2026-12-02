@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "core/log.h"
+#include "core/names.h"
 #include "kernels/comm/rdma_ar.h"
 #include "model/patches.h"
 
@@ -23,9 +24,58 @@
     if (r_ != ncclSuccess) qlog::fail("nccl", "%s · %s:%d", ncclGetErrorString(r_), __FILE__, __LINE__); \
   } while (0)
 
-namespace e55 {
+namespace PLUS_NS {
 
-static size_t ag_bytes(const AgPiece* p, int np, int M) {  // (E55_COMM_TRACE: what a gather sends)
+// ---- iface 1 transport helpers (core/transport.h) ----------------------------------------------------------------
+bool parse_links(const std::string& s, Topo& t, std::string* err) {
+  auto bad = [&](const std::string& why) {
+    if (err) *err = "links \"" + s + "\": " + why;
+    return false;
+  };
+  t.next.rails.clear(), t.prev.rails.clear();
+  size_t i = 0;
+  while (i < s.size()) {
+    size_t j = s.find(';', i);
+    if (j == std::string::npos) j = s.size();
+    const std::string part = s.substr(i, j - i);
+    i = j + 1;
+    if (part.empty()) continue;
+    const size_t eq = part.find('=');
+    if (eq == std::string::npos) return bad("no '=' in " + part);
+    const std::string side = part.substr(0, eq);
+    Neighbor* n = side == "next" ? &t.next : side == "prev" ? &t.prev : nullptr;
+    if (!n) return bad("side " + side + " (next | prev)");
+    std::string rails = part.substr(eq + 1);
+    size_t a = 0;
+    while (a <= rails.size()) {
+      size_t b = rails.find('+', a);
+      if (b == std::string::npos) b = rails.size();
+      std::vector<std::string> f;
+      for (size_t c = a, d; c <= b; c = d + 1) {
+        d = rails.find('/', c);
+        if (d == std::string::npos || d > b) d = b;
+        f.push_back(rails.substr(c, d - c));
+      }
+      if (f.size() < 3 || f.size() > 4 || f[0].empty() || f[1].empty() || f[2].empty())
+        return bad("rail " + rails.substr(a, b - a) + " (<hca>/<ip>/<peer_ip>[/<gid>])");
+      Rail r;
+      r.hca = f[0], r.ip = f[1], r.peer_ip = f[2];
+      r.gid_index = f.size() == 4 ? std::atoi(f[3].c_str()) : -1;
+      n->rails.push_back(r);
+      a = b + 1;
+    }
+  }
+  if (t.world > 2) t.next.rank = t.next_rank(), t.prev.rank = t.prev_rank();
+  return true;
+}
+// the ring (world > 2) is kernels/comm/ring*.cu; this stand-in links the common layer before it exists
+__attribute__((weak)) std::unique_ptr<Transport> make_ring_transport(const Topo& t, size_t max_elems) {
+  (void)max_elems;
+  qlog::fail("comm", "world %d: no ring transport in this build (kernels/comm/ring*.cu)", t.world);
+  return nullptr;
+}
+
+static size_t ag_bytes(const AgPiece* p, int np, int M) {  // (XX_COMM_TRACE: what a gather sends)
   size_t w = 0;
   for (int j = 0; j < np; j++) w += size_t(p[j].width);
   return w * size_t(std::max(M, 0));
@@ -47,31 +97,113 @@ static void recv_all(int fd, void* p, size_t n) {
   }
 }
 
-Comm::Comm(int rank, const std::string& head_ip, int port) : rank_(rank) {
-  if (head_ip.empty()) qlog::fail("comm", "no head address (EngineCfg.head_ip; tests: E55_HEAD_IP)");
+// world > 2 (no NCCL id to hand out): every rank checks in with rank 0, which answers once all world − 1 have — the
+// ranks then start the ring's own bootstrap (neighbours only) together, so its limit (XX_RING_BOOT_S) never has to
+// cover another rank's compile or load. Rank 0 listens on every address (a worker reaches the head on whichever
+// address it has a route to: XX_HEAD_IP is per rank there), waits XX_BOOT_TIMEOUT_S (900 s) like world 2; a worker
+// retries for 300 s. A rank number twice, or another world, stops the start.
+void Comm::rendezvous(const std::string& head_ip, int port) {
+  struct Hi { uint32_t magic, world, rank; };
+  constexpr uint32_t kMagic = 0x504c5553;  // "PLUS"
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(port);
+  if (rank_ == 0) {
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, world_)) qlog::fail("comm", "cannot listen on port %d", port);
+    const char* bt = std::getenv(PLUS_ENV("BOOT_TIMEOUT_S"));
+    const int wait_s = bt ? std::max(1, std::atoi(bt)) : 900;
+    std::vector<int> fd(size_t(world_), -1);
+    for (int k = 1; k < world_; k++) {
+      pollfd pf{ls, POLLIN, 0};
+      int pr;
+      do pr = poll(&pf, 1, wait_s * 1000);
+      while (pr < 0 && errno == EINTR);
+      if (pr != 1)
+        qlog::fail("comm", "%d of %d ranks did not check in on port %d within %d s (" PLUS_ENV("BOOT_TIMEOUT_S") ")",
+                   world_ - k, world_ - 1, port, wait_s);
+      const int c = accept(ls, nullptr, nullptr);
+      Hi h{};
+      recv_all(c, &h, sizeof h);
+      if (h.magic != kMagic || int(h.world) != world_ || int(h.rank) < 1 || int(h.rank) >= world_ || fd[h.rank] >= 0)
+        qlog::fail("comm", "rendezvous: a rank checked in as rank %u of world %u (this is world %d)", h.rank, h.world,
+                   world_);
+      fd[h.rank] = c;
+    }
+    close(ls);
+    const Hi go{kMagic, uint32_t(world_), 0};
+    for (int r = 1; r < world_; r++) send_all(fd[r], &go, sizeof go), close(fd[r]);
+    return;
+  }
+  if (inet_pton(AF_INET, head_ip.c_str(), &a.sin_addr) != 1) qlog::fail("comm", "bad address: %s", head_ip.c_str());
+  int fd = -1;
+  for (int i = 0; i < 3000; i++) {  // the head may start later (e.g. still compiling): retry for 300 s
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(fd, (sockaddr*)&a, sizeof a) == 0) break;
+    close(fd), fd = -1;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  if (fd < 0) qlog::fail("comm", "cannot reach the head %s:%d (300 s)", head_ip.c_str(), port);
+  const Hi me{kMagic, uint32_t(world_), uint32_t(rank_)};
+  send_all(fd, &me, sizeof me);
+  Hi go{};
+  recv_all(fd, &go, sizeof go);  // after every rank checked in (rank 0 may wait up to its limit)
+  if (go.magic != kMagic || int(go.world) != world_) qlog::fail("comm", "rendezvous: the head answered for another world");
+  close(fd);
+}
+
+static Topo topo2(int rank, const std::string& head_ip, int port) {
+  Topo t;
+  t.world = 2, t.rank = rank, t.head_ip = head_ip, t.port = port;
+  return t;
+}
+Comm::Comm(int rank, const std::string& head_ip, int port) : Comm(topo2(rank, head_ip, port)) {}
+
+Comm::Comm(const Topo& t) : rank_(t.rank), world_(t.world) {
+  const int rank = t.rank, port = t.port;
+  const std::string& head_ip = t.head_ip;
+  if (world_ < 2 || rank < 0 || rank >= world_) qlog::fail("comm", "rank %d of world %d", rank, world_);
+  if (head_ip.empty()) qlog::fail("comm", "no head address (EngineCfg.head_ip; tests: " PLUS_ENV("HEAD_IP") ")");
+  // world > 2: no NCCL (a ring has no path between ranks across it, so NCCL cannot connect them) — the ring is every
+  // collective's transport (P001 rdma_ar must be on), and the bootstrap is a plain rendezvous (rendezvous())
+  if (world_ > 2 && !patch::on(patch::rdma_ar))
+    qlog::fail("comm", "world %d needs P001 rdma_ar (the ring transport; there is no NCCL beyond 2 ranks)", world_);
+  auto t0 = std::chrono::steady_clock::now();
+  double ms = 0;
+  if (world_ > 2) {
+    rendezvous(head_ip, port);
+    ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    qlog::ok("comm", "rank%d · TP%d · no NCCL (the ring) · rendezvous %s:%d · %.0f ms", rank, world_,
+             rank ? head_ip.c_str() : "*", port, ms);
+  } else {  // world 2: NCCL (as before)
   ncclUniqueId id;
   sockaddr_in a{};
   a.sin_family = AF_INET;
   a.sin_port = htons(port);
   if (inet_pton(AF_INET, head_ip.c_str(), &a.sin_addr) != 1) qlog::fail("comm", "bad address: %s", head_ip.c_str());
-  auto t0 = std::chrono::steady_clock::now();
   if (rank == 0) {
     NCCL_CHECK(ncclGetUniqueId(&id));
     int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, 1)) qlog::fail("comm", "cannot listen on %s:%d", head_ip.c_str(), port);
-    // rank 1 may still be compiling or loading: wait up to E55_BOOT_TIMEOUT_S (default 900 s), then stop instead of
-    // waiting forever for a rank 1 that died before it connected
-    const char* bt = std::getenv("E55_BOOT_TIMEOUT_S");
+    if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, world_)) qlog::fail("comm", "cannot listen on %s:%d", head_ip.c_str(), port);
+    // the other ranks may still be compiling or loading: wait up to XX_BOOT_TIMEOUT_S (default 900 s) for each, then
+    // stop instead of waiting forever for a rank that died before it connected
+    const char* bt = std::getenv(PLUS_ENV("BOOT_TIMEOUT_S"));
     const int wait_s = bt ? std::max(1, std::atoi(bt)) : 900;
-    pollfd pf{ls, POLLIN, 0};
-    int pr;
-    do pr = poll(&pf, 1, wait_s * 1000);
-    while (pr < 0 && errno == EINTR);
-    if (pr != 1) qlog::fail("comm", "rank 1 did not connect to %s:%d within %d s (E55_BOOT_TIMEOUT_S)", head_ip.c_str(), port, wait_s);
-    int fd = accept(ls, nullptr, nullptr);
-    send_all(fd, &id, sizeof id);
-    close(fd);
+    for (int k = 1; k < world_; k++) {
+      pollfd pf{ls, POLLIN, 0};
+      int pr;
+      do pr = poll(&pf, 1, wait_s * 1000);
+      while (pr < 0 && errno == EINTR);
+      if (pr != 1)
+        qlog::fail("comm", "%d of %d ranks did not connect to %s:%d within %d s (" PLUS_ENV("BOOT_TIMEOUT_S") ")",
+                   world_ - k, world_ - 1, head_ip.c_str(), port, wait_s);
+      int fd = accept(ls, nullptr, nullptr);
+      send_all(fd, &id, sizeof id);
+      close(fd);
+    }
     close(ls);
   } else {
     int fd = -1;
@@ -85,9 +217,10 @@ Comm::Comm(int rank, const std::string& head_ip, int port) : rank_(rank) {
     recv_all(fd, &id, sizeof id);
     close(fd);
   }
-  NCCL_CHECK(ncclCommInitRank(&nc_, 2, id, rank));
-  double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  qlog::ok("comm", "rank%d · NCCL TP2 · %s:%d · %.0f ms", rank, head_ip.c_str(), port, ms);
+  NCCL_CHECK(ncclCommInitRank(&nc_, world_, id, rank));
+  ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  qlog::ok("comm", "rank%d · NCCL TP%d · %s:%d · %.0f ms", rank, world_, head_ip.c_str(), port, ms);
+  }
   {  // P075's comm stream at the highest priority, events for its tickets
     int lo = 0, hi = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
@@ -96,21 +229,31 @@ Comm::Comm(int rank, const std::string& head_ip, int port) : rank_(rank) {
     for (auto& e : done_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   }
   std::fill(tr_rec_, tr_rec_ + kTickets, -1);
-  if (std::getenv("E55_COMM_TRACE_FILE")) {  // E55_COMM_TRACE: the timing events up front (none created while traced)
-    const char* n = std::getenv("E55_COMM_TRACE_EVENTS");
+  if (std::getenv(PLUS_ENV("COMM_TRACE_FILE"))) {  // XX_COMM_TRACE: the timing events up front (none created while traced)
+    const char* n = std::getenv(PLUS_ENV("COMM_TRACE_EVENTS"));
     tr_pool_.resize(size_t(std::max(1024, n ? std::atoi(n) : 32768)));
     for (auto& e : tr_pool_) CUDA_CHECK(cudaEventCreate(&e));
   }
-  if (patch::on(patch::rdma_ar) || std::getenv("E55_RDMA_INIT")) {  // E55_RDMA_INIT=1: tests switch P001 per call
+  if (patch::on(patch::rdma_ar) || std::getenv(PLUS_ENV("RDMA_INIT"))) {  // XX_RDMA_INIT=1: tests switch P001 per call
+    // (world > 2: the ring, always — checked above)
     // staging per call (pinned, 4 buffers; larger calls are split in calls of this size, the pipeline draining at each
-    // boundary): 8 MiB, or with P079 ar_staging 32 MiB — a 4096-row chunk's lane all-reduces (VHA z 32 MiB, the shared
-    // expert's 32 MiB) in one call each; E55_RDMA_STAGING_MB overrides
-    const char* st = std::getenv("E55_RDMA_STAGING_MB");
+    // boundary): 8 MiB, or with P079 ar_staging 32 MiB — a 4096-row chunk's lane all-reduces (e.g. two
+    // 32 MiB activations) in one call each; XX_RDMA_STAGING_MB overrides
+    const char* st = std::getenv(PLUS_ENV("RDMA_STAGING_MB"));
     const size_t mb = st ? size_t(std::max(1, std::atoi(st))) : patch::on(patch::ar_staging) ? 32 : 8;
     t0 = std::chrono::steady_clock::now();
-    rd_ = std::make_unique<RdmaAR>(rank, head_ip, port + 1, mb << 19);
+    if (world_ == 2) {
+      rd_ = std::make_unique<RdmaAR>(rank, head_ip, port + 1, mb << 19);
+    } else {
+      Topo tt = t;
+      const char* lk = std::getenv(PLUS_ENV("LINKS"));  // tests: the rails when the binding had none (cfg.links)
+      std::string err;
+      if (tt.next.rails.empty() && lk && !parse_links(lk, tt, &err)) qlog::fail("comm", "%s", err.c_str());
+      rd_ = make_ring_transport(tt, mb << 19);
+    }
     ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    qlog::ok("rdma", "rank%d · all-reduce over %d rail%s · %.0f ms", rank, rd_->rails(), rd_->rails() > 1 ? "s" : "", ms);
+    qlog::ok("rdma", "rank%d · %s · all-reduce over %d rail%s · %.0f ms", rank, rd_->name(), rd_->rails(),
+             rd_->rails() > 1 ? "s" : "", ms);
   }
 }
 
@@ -129,7 +272,7 @@ Comm::~Comm() {
 
 // the transport of every collective, chosen per call (tests switch P001 in-process; the RDMA queue pairs exist only
 // when the patch was on at start)
-bool Comm::use_rdma() const { return rd_ && patch::on(patch::rdma_ar); }
+bool Comm::use_rdma() const { return rd_ && (world_ > 2 || patch::on(patch::rdma_ar)); }  // world > 2: no NCCL
 
 void Comm::ar_bf16(bf16* buf, size_t n, cudaStream_t s) {
   if (use_rdma()) return rd_->all_reduce_bf16(buf, n, s);
@@ -140,17 +283,20 @@ void Comm::ar_f32(float* buf, size_t n, cudaStream_t s) {
   NCCL_CHECK(ncclAllReduce(buf, buf, n, ncclFloat32, ncclSum, nc_, s));
 }
 void Comm::rs_bf16(bf16* buf, size_t n, cudaStream_t s) {  // P094: NCCL — the all-reduce itself (same bits)
+  if (world_ > 2 && ((2 * n) % 16 || reinterpret_cast<uintptr_t>(buf) % 16))  // the ring's reduce-scatter takes
+    return rd_->all_reduce_bf16(buf, size_t(world_) * n, s);  // 16-byte parts: else the all-reduce (same sums)
   if (use_rdma()) return rd_->reduce_scatter_bf16(buf, n, s);
-  NCCL_CHECK(ncclAllReduce(buf, buf, 2 * n, ncclBfloat16, ncclSum, nc_, s));
+  NCCL_CHECK(ncclAllReduce(buf, buf, size_t(world_) * n, ncclBfloat16, ncclSum, nc_, s));
 }
 void Comm::ag_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
   if (M <= 0) return;
+  if (world_ > 2) return ring_gather(p, np, M, s, bg);
   if (use_rdma() && patch::on(patch::rdma_gather)) return rd_->all_gather(p, np, M, s, bg);
   // NCCL: this rank's pieces packed as rows of W bytes into scratch[rank], all-gather, then both parts placed
   if (np < 1 || np > kAgMaxPieces) qlog::fail("comm", "all_gather_rows: %d pieces", np);
   size_t W = 0;
   for (int j = 0; j < np; j++) W += size_t(p[j].width);
-  const size_t need = 2 * W * size_t(M);
+  const size_t need = size_t(world_) * W * size_t(M);
   if (need > scratch_bytes_) {
     CUDA_CHECK(cudaStreamSynchronize(s));
     cudaFree(scratch_);
@@ -167,24 +313,73 @@ void Comm::ag_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
   NCCL_CHECK(ncclAllGather(sc + rank_ * part, sc, part, ncclUint8, nc_, s));
   for (int j = 0, pre = 0; j < np; j++) {
     const AgPiece& q = p[j];
-    for (int r = 0; r < 2; r++)
+    for (int r = 0; r < world_; r++)
       CUDA_CHECK(cudaMemcpy2DAsync(static_cast<char*>(q.dst) + q.off + r * q.stride, q.dst_ld, sc + r * part + pre, W,
                                    q.width, M, cudaMemcpyDeviceToDevice, s));
     pre += q.width;
   }
 }
-// recv = [rank0 | rank1] of `bytes` each: over RDMA as rows (≤ 1 MiB each when it divides evenly; 16-byte aligned, or
+// world > 2 (no NCCL): the ring's gather when every address, stride, offset and width is a multiple of 16 and a row
+// fits its staging; else through scratch — this rank's pieces packed as rows of Wp = W rounded up to 16 bytes, those
+// rows gathered (in column chunks the staging holds), then every rank's part copied to its places. The same bytes.
+void Comm::ring_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
+  if (np < 1 || np > kAgMaxPieces) qlog::fail("comm", "all_gather_rows: %d pieces", np);
+  uint64_t bits = 0;
+  size_t W = 0;
+  for (int j = 0; j < np; j++) {
+    const AgPiece& q = p[j];
+    bits |= reinterpret_cast<uintptr_t>(q.src) | reinterpret_cast<uintptr_t>(q.dst) | uint64_t(q.src_ld) |
+            uint64_t(q.dst_ld) | uint64_t(q.off) | uint64_t(q.stride) | uint64_t(q.width);
+    W += size_t(p[j].width);
+  }
+  const size_t cap = rd_->max_elems() * 2;  // bytes of one call's contribution
+  if (!(bits & 15) && W <= cap) return rd_->all_gather(p, np, M, s, bg);
+  const size_t Wp = (W + 15) & ~size_t(15), part = Wp * size_t(M);
+  const size_t need = part * size_t(world_ + 1);  // [own rows][world × rows of world · Wp]
+  if (need > scratch_bytes_) {
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    cudaFree(scratch_);
+    CUDA_CHECK(cudaMalloc(&scratch_, need));
+    scratch_bytes_ = need;
+  }
+  char* own = static_cast<char*>(scratch_);
+  char* all = own + part;  // row m: rank r's Wp bytes at m · world · Wp + r · Wp
+  for (int j = 0, pre = 0; j < np; j++) {
+    const AgPiece& q = p[j];
+    CUDA_CHECK(cudaMemcpy2DAsync(own + pre, Wp, q.src, q.src_ld, q.width, M, cudaMemcpyDeviceToDevice, s));
+    pre += q.width;
+  }
+  const size_t cw = std::min(Wp, cap & ~size_t(15));
+  for (size_t c0 = 0; c0 < Wp; c0 += cw) {
+    const AgPiece g{own + c0, all + c0, (long long)Wp, (long long)(size_t(world_) * Wp), 0, (long long)Wp,
+                    int(std::min(cw, Wp - c0))};
+    rd_->all_gather(&g, 1, M, s, bg);
+  }
+  for (int j = 0, pre = 0; j < np; j++) {
+    const AgPiece& q = p[j];
+    for (int r = 0; r < world_; r++)
+      CUDA_CHECK(cudaMemcpy2DAsync(static_cast<char*>(q.dst) + q.off + r * q.stride, q.dst_ld, all + r * Wp + pre,
+                                   size_t(world_) * Wp, q.width, M, cudaMemcpyDeviceToDevice, s));
+    pre += q.width;
+  }
+}
+// recv = [rank0 | … | rank world − 1] of `bytes` each: over RDMA as rows (≤ 1 MiB each when it divides evenly; 16-byte aligned, or
 // 8 for ≤ 16 KiB), else NCCL
 void Comm::ag_flat(const void* send, void* recv, size_t bytes, ncclDataType_t t, size_t n, cudaStream_t s) {
   const uint64_t al = reinterpret_cast<uintptr_t>(send) | reinterpret_cast<uintptr_t>(recv) | bytes;
-  if (use_rdma() && patch::on(patch::rdma_gather) && (!(al & 15) || (!(al & 7) && bytes <= (16 << 10)))) {
+  if (use_rdma() && (world_ > 2 || patch::on(patch::rdma_gather)) && (!(al & 15) || (!(al & 7) && bytes <= (16 << 10)))) {
     size_t w = bytes;
     int M = 1;
     while (w > (size_t(1) << 20) && w % 32 == 0) w /= 2, M *= 2;
     if (w <= rd_->max_elems() * 2 && w < (size_t(1) << 31)) {
       AgPiece q{send, recv, (long long)w, (long long)w, 0, (long long)bytes, int(w)};
-      return rd_->all_gather(&q, 1, M, s);
+      return world_ > 2 ? ring_gather(&q, 1, M, s, false) : rd_->all_gather(&q, 1, M, s, false);
     }
+  }
+  if (world_ > 2) {  // (bytes not a multiple of 8, or > 2 GiB a row: scratch rows)
+    if (bytes >= (size_t(1) << 31)) qlog::fail("comm", "all_gather: %zu bytes a rank (world > 2: < 2 GiB)", bytes);
+    const AgPiece q{send, recv, (long long)bytes, (long long)bytes, 0, (long long)bytes, int(bytes)};
+    return ring_gather(&q, 1, 1, s, false);
   }
   NCCL_CHECK(ncclAllGather(send, recv, n, t, nc_, s));
 }
@@ -199,13 +394,13 @@ int Comm::issue_async(cudaStream_t s, const std::function<void(cudaStream_t)>& f
     f(s);
     return -1;
   }
-  if (!tr_pool_.empty() && std::getenv("E55_COMM_SKIP"))  // tests (with E55_COMM_TRACE_FILE): timing without the
+  if (!tr_pool_.empty() && std::getenv(PLUS_ENV("COMM_SKIP")))  // tests (with XX_COMM_TRACE_FILE): timing without the
     return -1;                                             // asynchronous transfers — results garbage
   const int t = next_;
   if (open_[t]) qlog::fail("comm", "%d collectives outstanding (join them)", kTickets);
   next_ = (next_ + 1) % kTickets;
   tr_rec_[t] = -1;
-  const char* tl = trace_on();  // E55_COMM_TRACE: s reaches the call · the comm stream takes it · it ends
+  const char* tl = trace_on();  // XX_COMM_TRACE: s reaches the call · the comm stream takes it · it ends
   Trace r{kind, 0, nullptr, (long long)bytes, {-1, -1, -1}};
   if (tl && tr_next_ + 3 <= int(tr_pool_.size())) {
     if (tr_labels_.empty() || tr_labels_.back() != tl) tr_labels_.push_back(tl);
@@ -225,17 +420,17 @@ void Comm::join(int t, cudaStream_t s) {
   if (t >= kTickets || !open_[t]) qlog::fail("comm", "join: ticket %d is not outstanding", t);
   const int rec = tr_rec_[t];
   Trace j{'J', rec >= 0 ? tr_[rec].label : 0, nullptr, rec, {-1, -1, -1}};
-  if (rec >= 0 && tr_next_ + 2 <= int(tr_pool_.size())) j.e[0] = tr_ev(s);  // E55_COMM_TRACE: s's wait
+  if (rec >= 0 && tr_next_ + 2 <= int(tr_pool_.size())) j.e[0] = tr_ev(s);  // XX_COMM_TRACE: s's wait
   CUDA_CHECK(cudaStreamWaitEvent(s, done_[t], 0));
   if (j.e[0] >= 0) j.e[1] = tr_ev(s), tr_.push_back(j);
   tr_rec_[t] = -1;
   open_[t] = false, n_open_--;
 }
 
-// ---- E55_COMM_TRACE (comm.h) --------------------------------------------------------------------------------------
+// ---- XX_COMM_TRACE (comm.h) --------------------------------------------------------------------------------------
 const char* Comm::trace_on() {
   if (tr_pool_.empty()) return nullptr;
-  const char* e = std::getenv("E55_COMM_TRACE");
+  const char* e = std::getenv(PLUS_ENV("COMM_TRACE"));
   return e && *e ? e : nullptr;
 }
 int Comm::tr_ev(cudaStream_t s) {
@@ -251,7 +446,7 @@ void Comm::mark(const char* what, int i, cudaStream_t s) {
 }
 // kind · label · what · v (bytes; a join: its call's record; a mark: its number) · ms of the events from the first
 void Comm::trace_write() {
-  const char* f = std::getenv("E55_COMM_TRACE_FILE");
+  const char* f = std::getenv(PLUS_ENV("COMM_TRACE_FILE"));
   if (!f || tr_.empty()) return;
   cudaDeviceSynchronize();
   const std::string path = std::string(f) + ".rank" + std::to_string(rank_);
@@ -326,4 +521,4 @@ void Comm::barrier(cudaStream_t s) {
   CUDA_CHECK(cudaStreamSynchronize(s));
 }
 
-}  // namespace e55
+}  // namespace PLUS_NS

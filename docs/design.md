@@ -29,6 +29,11 @@ rows keep their bits (patch_check), so speculative rounds stay plain decoding.
 
 ## TP = 2
 
+The server calls the engine through the common layer's fixed interface ([iface.md](iface.md): `init(cfg)` → the
+engine's facts; every step names its kind, and the binding's table picks the kernels — prompt chunks, a prompt's last
+rows and injected tokens prefill, decode and verify steps decode). The common layer also runs more than two nodes as a
+ring (`cluster.world` > 2); this engine is built for two (`server/model.py` WORLDS).
+
 Heads, output groups and FFN intermediates are split; whatever feeds both halves is replicated
 ([tools/tensor_table.py](../tools/tensor_table.py) is the placement):
 
@@ -96,12 +101,12 @@ collectives (q of all heads, the partials) and a merge — measured with those a
   Π_{i≤j} σ(conf_i) ≥ gate), or (the default, `[decode] verify = "cost"`, P143 verify_joint) chosen for the whole round:
   the total rows whose expected tokens (the confidence products) per ms of the round's measured cost by sequences and
   rows is best; never past the round's cap (P122 cap_verify).
-- **Serving** (`server/scheduler.py`, `[decode]` in serve.toml): the decode step is one round over every decoding
-  sequence with its own sampling settings; a prompt's last chunk is a plain step whose logits row gives the first token
-  (`spec_begin`, then its drafts). Each sequence's cap — max_tokens, the thinking budget's and the loop guard's first
-  possible forced token, a draft that is an end token, the one-call stop token or (tool_choice forcing) `</think>` —
-  puts anything the server changes or ends on the round's last token (not yet run), so a slot's history is exactly
-  plain decoding's and prefix reuse works as before.
+- **Serving** (`server/scheduler.py`, the common scheduler; `[decode]` in serve.toml / serve.model.toml): the decode
+  step is one round over every decoding sequence with its own sampling settings; a prompt's last chunk is a plain
+  step whose logits row gives the first token (`spec_begin`, then its drafts). Each sequence's cap — max_tokens, the
+  thinking budget's and the loop guard's first possible forced token, a draft that is an end token, the one-call stop
+  token or (tool_choice forcing) `</think>` — puts anything the server changes or ends on the round's last token (not
+  yet run), so a slot's history is exactly plain decoding's and prefix reuse works as before.
 - **Copy drafts** (P168, `[decode] copy`, `server/copy_draft.py` on rank 0): while one request decodes alone and its
   reply's tail repeats ≥ `copy_match` tokens of its history (an index of 4-token runs, the longest backward match), the
   round verifies the tokens that followed there — 7, then doubling while taken whole, up to `copy_rows` − 1 — instead
@@ -110,9 +115,10 @@ collectives (q of all heads, the partials) and a merge — measured with those a
   decoding's; wide steps are bitwise one-row steps (batch invariance; checked to 64 rows, 140K context). Rounds shared
   by several requests never copy.
 - **Prefix checkpoints** (P146, `[server] checkpoints`): before every prompt's last row (which then runs as a 1-row
-  prompt chunk) and every `checkpoint_every` prefill tokens a slot copies what cannot step back — each HCA layer's
-  128-row window ring, the compressor's open group, the draft's context rows — into KV-pool chunks (2.9–21 MiB each;
-  the positional rows stay where they are, the DSA rows each on its own rank); a prompt that leaves the history
-  part-way restores
-  the longest checkpoint at or below the common prefix and reads only the rest (bitwise a full prefill's). `decode.dspark = false` serves plain decoding.
+  prompt chunk), at the start of its last message, 1,024 tokens before its end and every `checkpoint_every` prefill
+  tokens, what cannot step back — each HCA layer's 128-row window ring, the compressor's open group, the draft's
+  context rows — is copied into KV-pool chunks (2.9–21 MiB each; the positional rows stay where they are, the DSA rows
+  each on its own rank), `server.checkpoints` (32) of them shared by all slots, least recently used first out; a
+  prompt that leaves the history part-way restores the longest checkpoint below the common prefix and reads only the
+  rest (bitwise a full prefill's). `decode.draft = false` serves plain decoding.
 

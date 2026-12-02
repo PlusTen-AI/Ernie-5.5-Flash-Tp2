@@ -30,7 +30,7 @@
 #include "core/log.h"
 #include "model/patches.h"
 
-namespace e55 {
+namespace PLUS_NS {
 namespace cg = cooperative_groups;
 
 namespace {
@@ -337,7 +337,8 @@ void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
 #include "kernels/linear/linear_prefill.cuh"  // large-M path (big::forward)
 #include "kernels/linear/p004_gemm_tune.cuh"  // P004 gemm_tune: faster large-M path (p004::forward, same bits)
 #include "kernels/linear/p098_lin12_prefill.cuh"  // P098 lin12_prefill: large-M path over the 12-bit copy (same bits)
-#include "kernels/linear/p114_lin_pair.cuh"  // P114 lin_pair / P115 lin_small: small decode grids (same bits)
+#include "kernels/linear/p114_lin_pair.cuh"  // P114 lin_pair / P115 lin_small / P193 lin_small64: small decode grids (same bits)
+#include "kernels/linear/p670_lin_parts.cuh"  // P670 lin_split_pf: large-M K-split shapes / same-input parts (same bits)
 
 // Scheduling per M (measured on GB10): 48 KB per CTA (2 per SM) by default; for M > 16 with 97–144 CTAs, half-size
 // chunks in 32 KB so 3 CTAs fit per SM and the grid is resident in one wave (qkvz, qkv at M = 64: +7–18 %).
@@ -386,6 +387,7 @@ void init_kernels() {
     p004::init();
     p098::init();
     p114::init();
+    p670::init();
     return true;
   }();
   (void)done;
@@ -421,10 +423,18 @@ void forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   const bool only12 = L.pk && !L.w;  // P097 / P098: no bf16 copy — every M reads the 12-bit one
   if (M <= kDecodeRows && L.pk && (only12 || patch::on(patch::lin_pack12)))
     return dispatch<kPack12, F32>(L, x, y, M, s);  // P013
-  if (M > kDecodeRows && p098::takes<F32>(L) && (only12 || patch::on(patch::lin12_prefill)) &&
+  if (M > kDecodeRows && p098::takes<F32>(L) && (only12 || (patch::on(patch::lin12_prefill) && !L.dec12)) &&
       (M > 2 * kDecodeRows || p098::ctas(L, M) >= 48)) {  // P098 (same bits as the bf16 paths below)
     p098::forward<F32>(L, x, y, M, s);
     return;
+  }
+  if (!F32 && M > kDecodeRows && L.split > 1 && !big::supports(L) && patch::on(patch::lin_split_pf)) {  // P670
+    const Lin* Ls[1] = {&L};
+    if (p670::takes(Ls, 1, M)) {
+      bf16* ys[1] = {static_cast<bf16*>(y)};
+      const int ld[1] = {L.n};
+      return p670::forward(Ls, 1, x, ys, ld, M, s);
+    }
   }
   if (M > kDecodeRows && only12) {  // 65..128 rows on a sparse grid, or bf16 outputs of a K-split shape: 64-row passes
     const size_t es = F32 ? 4 : 2;
@@ -624,8 +634,25 @@ void lin_forward_f32_pair(const Lin& A, const Lin& B, const bf16* x, float* ya, 
   forward<true>(A, x, ya, M, s);
   forward<true>(B, x, yb, M, s);
 }
+void lin_forward_parts(const Lin* const* Ls, const bf16* const* xs, bf16* const* ys, int n, int M, cudaStream_t s) {
+  if (n < 1 || n > p670::kParts) qlog::fail("linear", "%d parts (1 … %d)", n, p670::kParts);
+  if (M <= 0) return;
+  bool same = true;
+  for (int i = 1; i < n; i++) same &= xs[i] == xs[0];
+  if (n > 1 && patch::on(patch::lin_parts) && p114::takes_parts(Ls, n, M)) {  // P671: one decode launch
+    void* yv[p670::kParts];
+    for (int i = 0; i < n; i++) yv[i] = ys[i];
+    return p114::forward_parts_x<false>(Ls, yv, nullptr, xs, n, M, s);
+  }
+  if (same && n > 1 && patch::on(patch::lin_split_pf) && p670::takes(Ls, n, M)) {  // P670: one prefill launch
+    int ld[p670::kParts];
+    for (int i = 0; i < n; i++) ld[i] = Ls[i]->n;
+    return p670::forward(Ls, n, xs[0], ys, ld, M, s);
+  }
+  for (int i = 0; i < n; i++) forward<false>(*Ls[i], xs[i], ys[i], M, s);
+}
 void lin_p004_tile(int t) { p004::g_force = t; }
 void lin_p098_tile(int t) { p098::g_force = t; }
 void lin_p114_warps(int w) { p114::g_warps = w; }
 
-}  // namespace e55
+}  // namespace PLUS_NS
