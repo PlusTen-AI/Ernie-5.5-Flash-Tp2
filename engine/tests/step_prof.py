@@ -18,7 +18,10 @@ not compared here; bits: patch_check.py --wide --w32).
 --vseqs B,…: the --verify steps over B sequences of N rows each (B·N rows, as a B-sequence verify; slots 0…B-1 each
 prefilled to --ctx from its own rotation of doc_long, so the rows' tokens and the expert union differ by sequence); several
 counts: each in turn (e.g. 1,4: c = 1 and c = 4 verify steps in one run).
---lanes L,…: the --prefill-at chunks also with E55_LANES=L (P075 lanes per part; 1 = one lane, no overlap)."""
+--lanes L,…: the --prefill-at chunks also with E55_LANES=L (P075 lanes per part; 1 = one lane, no overlap).
+--ab-pf "-p;-q,-r": instead of the --prefill-at timings above, at each position the first --rows chunk with the
+defaults and each patch set, wall only, --ab-rounds rounds alternating (the slot filled once, rewound to the position
+before each chunk: timing only, the rewound HCA window / compressor state is not the position's)."""
 import argparse
 import collections
 import json
@@ -51,6 +54,9 @@ ap.add_argument("--ab", default="", help="--verify also with these patch sets, '
                 "timed the same way")
 ap.add_argument("--lanes", default="", help="--prefill-at chunks also with E55_LANES=L, e.g. 1,2")
 ap.add_argument("--lanes-env", default="E55_LANES", help="the variable --lanes sets (e.g. E55_A2A_AHEAD)")
+ap.add_argument("--ab-pf", default="", help="prefill chunks with the defaults and these patch sets, ';'-separated, wall "
+                "only (replaces the --prefill-at timings)")
+ap.add_argument("--ab-rounds", type=int, default=3)
 a = ap.parse_args()
 R0 = a.rank == 0
 
@@ -221,7 +227,33 @@ for ctx in ctxs:
                 f"min {min(u):.0f} · max {max(u):.0f} · sum over 42 layers {sum(u):.0f}")
     E.set_history(0, p)
 
-for start, nr, lanes in [(p, r, L) for L in [0] + LANES for p in (PF if not L else PF[:1]) for r in ROWS]:
+ABP = [x for x in a.ab_pf.split(";") if x]
+for start in PF if ABP else []:
+    import torch
+    nr = ROWS[0]
+    ids = (base * ((start + nr) // len(base) + 1))[:start + nr]
+    E.reset(0)
+    for c0 in range(0, start, 4096):
+        c1 = min(start, c0 + 4096)
+        E.fill(ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0])
+    res = collections.defaultdict(list)
+    for rnd in range(a.ab_rounds):
+        for var in [""] + ABP:
+            for x in [x for x in var.split(",") if x]:
+                E.patch(x[1:], x[0] == "+")
+            E.set_history(0, start)
+            torch.cuda.synchronize()
+            t = time.time()
+            E.fill(ids[start:start + nr], list(range(start, start + nr)), [0], [0, nr])
+            torch.cuda.synchronize()
+            res[var].append(1e3 * (time.time() - t))
+            for x in [x for x in var.split(",") if x]:  # back to the defaults
+                E.patch(x[1:], x[0] != "+")
+    for var in [""] + ABP:
+        v = res[var]
+        say(f"[prof] prefill {nr} rows at {start:,} [{var or 'defaults'}]: wall " + " / ".join(f"{x:.0f}" for x in v) +
+            f" ms (mean {sum(v) / len(v):.1f}, min {min(v):.0f})")
+for start, nr, lanes in [(p, r, L) for L in [0] + LANES for p in (PF if not L else PF[:1]) for r in ROWS] if not ABP else []:
     import torch
     if lanes:
         os.environ[a.lanes_env] = str(lanes)

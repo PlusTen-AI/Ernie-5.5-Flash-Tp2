@@ -339,7 +339,9 @@ class Engine {
   };
   int attn_hca_a(Layer& l, int il, const Lane& ln, bool async);
   int attn_hca_b(Layer& l, int il, const Lane& ln, bool async);
-  int attn_dsa_a(Layer& l, int id, const Lane& ln, bool async);
+  // phase (prefill, P241 dsa_sel_ahead): 0 all; 1 up to the selection records' exchange (its ticket → *sel_t); 2 the
+  // rest (joins *sel_t). par ≥ 0: the records in half par of dcand_ (lanes of ≤ cand_rows_ / 2 rows alternate)
+  int attn_dsa_a(Layer& l, int id, const Lane& ln, bool async, int phase = 0, int* sel_t = nullptr, int par = -1);
   int attn_dsa_b(Layer& l, int id, const Lane& ln, bool async);
   // FFN of the rows of part pt (≤ 8192) up to its all-reduce. One lane (!lanes): [latent ‖ shared] in one all-reduce
   // on s_. Lanes (the nl lanes ln of this part): the shared expert's output all-reduced first (*tsh, under the

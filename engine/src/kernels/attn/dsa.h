@@ -78,9 +78,14 @@ void dsa_idx_prep(const bf16* kw, const bf16* qi, const bf16* knw, const bf16* k
                   const float* inv8, int M, DsaCache c, uint8_t* qf4, uint8_t* qs, float* wts, cudaStream_t s,
                   bool q = true, int ldqi = 64 * 128);
 // keys of each row → list [M, 2176] int32 (position order) + count [M]. Rows with more than 2048 candidates get the
-// indexer's top 2048 (logits in ws, rows in passes that fit ws_bytes)
-void dsa_select(const uint8_t* qf4, const uint8_t* qs, const float* wts, const RowMeta* meta, DsaCache c, int M,
-                int max_pos, int* list, int* cnt, float* ws, size_t ws_bytes, cudaStream_t s);
+// indexer's top 2048 (logits in ws, rows in passes that fit ws_bytes).
+// P240 dsa_sel_rec (cand, gmeta given — the position split's select on the local rows, meta = its view (smeta), gmeta
+// the rows' own): the prefill selects (P091 / P153) also write the selection records dsa_cand would (the same
+// DsaCand bits) → returns 1: every row's records written (P091); 2: the selecting rows' (P153) — dsa_cand(…, small =
+// true) for the others; 0: none (dsa_cand for all)
+int dsa_select(const uint8_t* qf4, const uint8_t* qs, const float* wts, const RowMeta* meta, DsaCache c, int M,
+               int max_pos, int* list, int* cnt, float* ws, size_t ws_bytes, cudaStream_t s, DsaCand* cand = nullptr,
+               const RowMeta* gmeta = nullptr);
 // P140 dsa_sel_split: the part of dsa_select's output that is a function of a row's position alone — list entries
 // 2048 … count − 1 (the window p − 127 … p of a row with more than 2048 candidates; positions 2048 … p of one with
 // fewer) and the count. With entries 0 … 2047 from the rank that selected the row: dsa_select's list and count.
@@ -95,14 +100,20 @@ void dsa_attn(const bf16* q576, const int* list, const int* cnt, const RowMeta* 
 // [M, 16, 256], gate [M, 8192])
 void dsa_vha_gate(const bf16* o, const float* z, const float* V, const bf16* gate, int M, bf16* y, cudaStream_t s,
                   long ldo = 0);
+// P242 dsa_vha_q: dsa_vha_gate's y written as o_proj's FP8-block activation instead — q [M, 8192] e4m3 and qs [M, 64]
+// UE8M0 (F8Act{q, qs, 8192}), act_quant's bytes (group 128) on the same bf16 values; no bf16 y. false: not run (patch
+// off, M ≤ 16) — dsa_vha_gate + act_quant then.
+bool dsa_vha_gate_q(const bf16* o, const float* z, const float* V, const bf16* gate, int M, uint8_t* q, uint8_t* qs,
+                    cudaStream_t s, long ldo = 0);
 
 // ---- the position split's merges (model.cc attn_dsa_a / attn_own) ------------------------------------------------
 // The selection. Rows with more than kIdxTop candidates (p − 127 > 2048; the others need none): each rank's select runs
 // on its own candidates (dsa_select over the local rows, smeta: the rows with pos = own candidates + 127) → its local
 // top kIdxTop (all of them if fewer). dsa_cand: those candidates' logits (k_idx_logits' arithmetic, bit for bit) as
 // DsaCand records → cand [M][2][kIdxTop] at [row][rank] (own part; the peer's arrives by the model's all-gather).
+// small: only the rows with ≤ kIdxTop own candidates (after a select that wrote the others' records, P240)
 void dsa_cand(const uint8_t* qf4, const uint8_t* qs, const float* wts, const RowMeta* meta, DsaCache c, int M,
-              const int* list, DsaCand* cand, cudaStream_t s);
+              const int* list, DsaCand* cand, cudaStream_t s, bool small = false);
 // dsa_sel_merge: per row the global selection — the top kIdxTop of both ranks' records by (logit, then the lower
 // position), exactly dsa_select's set on the whole cache (each rank's records hold its share of that set), then the
 // window p − 127 … p; or every position 0 … p (≤ kIdxTop candidates) — and this rank's share of it as local rows in

@@ -389,15 +389,17 @@ __global__ void __launch_bounds__(512) k_topk(const RowMeta* __restrict__ meta, 
 // expanded once) — k_idx_logits' loads, MMA chains, head sums and order per key on the row's own candidates (local rows:
 // its select's list, or every own candidate when they are ≤ kIdxTop), so the logits are bit for bit the ones its select
 // compared
+// small (P240, after P153's records): only the rows with ≤ kIdxTop own candidates
 template <int TPC>
 __global__ void __launch_bounds__(128) k_dsa_cand(const uint8_t* __restrict__ qf4, const uint8_t* __restrict__ qs,
                                                   const float* __restrict__ wts, const RowMeta* __restrict__ meta,
-                                                  DsaCache c, const int* __restrict__ list, DsaCand* cand) {
+                                                  DsaCache c, const int* __restrict__ list, DsaCand* cand, bool small) {
   const int r = blockIdx.x;
   const RowMeta mt = meta[r];
   const int ncand = mt.pos - kWindow + 1;
   if (ncand <= kIdxTop) return;  // (every position is a key: no selection)
   const int ncl = dsa_nloc(ncand, c.rank), K = min(ncl, kIdxTop);
+  if (small && ncl > kIdxTop) return;
   if (blockIdx.y * TPC * 64 >= K) return;
   __shared__ __align__(16) uint8_t sq[64][128 + 16];  // expanded e2m1 bytes
   __shared__ __align__(16) uint8_t sk[64][128 + 16];
@@ -852,6 +854,7 @@ __global__ void k_vha_gate(const bf16* __restrict__ o, const float* __restrict__
 #include "kernels/attn/p093_bmm_pf.cuh"     // P093 dsa_bmm_pf
 #include "kernels/attn/p110_attn_ep.cuh"    // P110 dsa_attn_ep
 #include "kernels/attn/p153_select_long.cuh"  // P153 dsa_select_long
+#include "kernels/attn/p242_vha_q.cuh"        // P242 dsa_vha_q
 
 }  // namespace
 
@@ -893,17 +896,21 @@ void dsa_idx_prep(const bf16* kw, const bf16* qi, const bf16* knw, const bf16* k
   CUDA_CHECK(cudaGetLastError());
 }
 
-void dsa_select(const uint8_t* qf4, const uint8_t* qs, const float* wts, const RowMeta* meta, DsaCache c, int M,
-                int max_pos, int* list, int* cnt, float* ws, size_t ws_bytes, cudaStream_t s) {
-  if (M <= 0) return;
-  if (patch::on(patch::dsa_select_long) && p153::run(qf4, qs, wts, meta, c, M, max_pos, list, cnt, ws, ws_bytes, s))
-    return;
+int dsa_select(const uint8_t* qf4, const uint8_t* qs, const float* wts, const RowMeta* meta, DsaCache c, int M,
+               int max_pos, int* list, int* cnt, float* ws, size_t ws_bytes, cudaStream_t s, DsaCand* cand,
+               const RowMeta* gmeta) {
+  if (M <= 0) return 0;
+  // P240 dsa_sel_rec: the prefill selects (P091 / P153) write the selection records themselves
+  DsaCand* rec = cand && gmeta && c.split && patch::on(patch::dsa_sel_rec) ? cand : nullptr;
+  if (patch::on(patch::dsa_select_long) && p153::run(qf4, qs, wts, meta, c, M, max_pos, list, cnt, ws, ws_bytes, s, rec))
+    return rec ? 2 : 0;
   // P221 dsa_sel_v32: a decode / verify step's 17 … 64 rows on P046 with 1024-key splits (P091 / P046's rpc 8 × 4096:
   // 12 CTAs at 4 × 8 rows and 9.6K candidates); the same lists
-  if (patch::on(patch::dsa_select_pf) && !p046::v32(M) && p091::run(qf4, qs, wts, meta, c, M, max_pos, list, cnt, ws, ws_bytes, s))
-    return;
+  if (patch::on(patch::dsa_select_pf) && !p046::v32(M) &&
+      p091::run(qf4, qs, wts, meta, c, M, max_pos, list, cnt, ws, ws_bytes, s, gmeta, rec))
+    return rec ? 1 : 0;
   if (patch::on(patch::dsa_select_fast) && p046::run(qf4, qs, wts, meta, c, M, max_pos, list, cnt, ws, ws_bytes, s))
-    return;
+    return 0;
   const int ldl = std::max(64, max_pos - kWindow + 1 + 63) / 64 * 64;
   const int pass = int(std::min<size_t>(M, ws_bytes / ((size_t)ldl * 4)));
   if (pass < 1) qlog::fail("dsa", "indexer workspace too small");
@@ -916,6 +923,7 @@ void dsa_select(const uint8_t* qf4, const uint8_t* qs, const float* wts, const R
     k_topk<<<n, 512, 0, s>>>(meta, r0, ldl, ws, list, cnt);
     CUDA_CHECK(cudaGetLastError());
   }
+  return 0;
 }
 
 void dsa_select_cfg(int rpc, int kr) { p046::g_rpc = rpc, p046::g_kr = kr; }  // tests: P046's grid forced (0: rule)
@@ -979,13 +987,20 @@ void dsa_vha_gate(const bf16* o, const float* z, const float* V, const bf16* gat
   CUDA_CHECK(cudaGetLastError());
 }
 
+bool dsa_vha_gate_q(const bf16* o, const float* z, const float* V, const bf16* gate, int M, uint8_t* q, uint8_t* qs,
+                    cudaStream_t s, long ldo) {
+  if (M <= 16 || !patch::on(patch::dsa_vha_q)) return false;
+  p242::run(o, z, V, gate, M, q, qs, s, ldo ? ldo : long(kLH) * kMlaV);
+  return true;
+}
+
 void dsa_cand(const uint8_t* qf4, const uint8_t* qs, const float* wts, const RowMeta* meta, DsaCache c, int M,
-              const int* list, DsaCand* cand, cudaStream_t s) {
+              const int* list, DsaCand* cand, cudaStream_t s, bool small) {
   if (M <= 0) return;
   if (!c.split) qlog::fail("dsa", "dsa_cand: the split cache only");
   // few rows (decode / verify): a tile a CTA (the most CTAs); many (prefill): 8 (the query expanded once)
-  if (M >= 64) k_dsa_cand<8><<<dim3(M, kIdxTop / 512), 128, 0, s>>>(qf4, qs, wts, meta, c, list, cand);
-  else k_dsa_cand<1><<<dim3(M, kIdxTop / 64), 128, 0, s>>>(qf4, qs, wts, meta, c, list, cand);
+  if (M >= 64) k_dsa_cand<8><<<dim3(M, kIdxTop / 512), 128, 0, s>>>(qf4, qs, wts, meta, c, list, cand, small);
+  else k_dsa_cand<1><<<dim3(M, kIdxTop / 64), 128, 0, s>>>(qf4, qs, wts, meta, c, list, cand, small);
   CUDA_CHECK(cudaGetLastError());
 }
 

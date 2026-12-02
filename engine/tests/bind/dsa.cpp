@@ -102,11 +102,27 @@ void idx_prep_s(torch::Tensor kw, torch::Tensor qi, torch::Tensor knw, torch::Te
                     CS(mla, idx, rank), qf4.data_ptr<uint8_t>(), qs.data_ptr<uint8_t>(), wts.data_ptr<float>(), st(),
                     true, int(qi.stride(0)));
 }
-// cand: int32 [M, 2, 2048, 2] (key, pos)
+// cand: int32 [M, 2, 2048, 2] (key, pos); small: only the rows with ≤ 2048 own candidates (P240)
 void cand(torch::Tensor qf4, torch::Tensor qs, torch::Tensor wts, torch::Tensor meta, torch::Tensor mla,
-          torch::Tensor idx, torch::Tensor list, torch::Tensor cd, int rank) {
+          torch::Tensor idx, torch::Tensor list, torch::Tensor cd, int rank, bool small) {
   e55::dsa_cand(qf4.data_ptr<uint8_t>(), qs.data_ptr<uint8_t>(), wts.data_ptr<float>(), MT(meta), CS(mla, idx, rank),
-                int(meta.size(0)), list.data_ptr<int>(), reinterpret_cast<e55::DsaCand*>(cd.data_ptr<int>()), st());
+                int(meta.size(0)), list.data_ptr<int>(), reinterpret_cast<e55::DsaCand*>(cd.data_ptr<int>()), st(),
+                small);
+}
+// P240: rank r's select on its local rows (smeta: the select's view) with the records → cd; returns dsa_select's code
+int select_rec(torch::Tensor qf4, torch::Tensor qs, torch::Tensor wts, torch::Tensor smeta, torch::Tensor gmeta,
+               torch::Tensor mla, torch::Tensor idx, int rank, int max_pos, torch::Tensor list, torch::Tensor cnt,
+               torch::Tensor ws, torch::Tensor cd) {
+  return e55::dsa_select(qf4.data_ptr<uint8_t>(), qs.data_ptr<uint8_t>(), wts.data_ptr<float>(), MT(smeta),
+                         CS(mla, idx, rank), int(smeta.size(0)), max_pos, list.data_ptr<int>(), cnt.data_ptr<int>(),
+                         ws.data_ptr<float>(), size_t(ws.numel()) * 4, st(),
+                         reinterpret_cast<e55::DsaCand*>(cd.data_ptr<int>()), MT(gmeta));
+}
+// P242: o_proj's FP8 input (q uint8 [M, 8192], qs uint8 [M, 64]); false: not run (patch off, M ≤ 16)
+bool vha_gate_q(torch::Tensor o, torch::Tensor z, torch::Tensor V, torch::Tensor gate, torch::Tensor q,
+                torch::Tensor qs) {
+  return e55::dsa_vha_gate_q(B(o), z.data_ptr<float>(), V.data_ptr<float>(), B(gate), int(o.size(0)),
+                             q.data_ptr<uint8_t>(), qs.data_ptr<uint8_t>(), st());
 }
 void sel_merge(torch::Tensor cd, torch::Tensor meta, int rank, torch::Tensor list, torch::Tensor cnt,
                torch::Tensor cnt2) {
@@ -170,6 +186,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mla_rows_s", &mla_rows_s);
   m.def("idx_prep_s", &idx_prep_s);
   m.def("cand", &cand);
+  m.def("select_rec", &select_rec);
+  m.def("vha_gate_q", &vha_gate_q);
   m.def("sel_merge", &sel_merge);
   m.def("attn_part", &attn_part);
   m.def("merge_lat", &merge_lat);
