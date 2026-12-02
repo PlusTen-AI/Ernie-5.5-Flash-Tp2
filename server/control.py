@@ -830,6 +830,7 @@ class Ctl:
             if s:  # a stopped container from an earlier run: keep its log, remove it
                 qlog.info("start", f"{self.node(r)}: earlier run's log kept · {self.keep_logs(r, SERVE, 'serve')}")
                 self.sh(r, f"docker rm -f {SERVE} >/dev/null 2>&1")
+            self.clear_build_locks(r)
         self.sync()
         self.link()
         self.prepare()
@@ -896,6 +897,7 @@ class Ctl:
             if st[r]:
                 kept.append(f"{self.node(r)}:{self.keep_logs(r, SERVE, 'serve')}")
                 self.sh(r, f"docker rm -f {SERVE} >/dev/null 2>&1")
+            self.clear_build_locks(r)
         left, mem = [], []
         for r in ranks:
             x, free = self.leftovers(r)
@@ -941,6 +943,15 @@ if before:
         os.close(fd)
 print(before, sum(resident(f) for f in files) if before else 0)
 """
+
+    def clear_build_locks(self, rank):
+        """The engine build's lock files (<work>/cache/ext/<module>/lock) with this server's container gone: a rank
+        stopped in the middle of its build leaves one, and the next start's build on that node would wait for it
+        forever."""
+        n = self.sh(rank, f"ls {self.work[rank]}/cache/ext/*/lock 2>/dev/null | wc -l; "
+                          f"rm -f {self.work[rank]}/cache/ext/*/lock", timeout=20).stdout.split()
+        if n and n[0] != "0":
+            qlog.info("build", f"{self.node(rank)}: {n[0]} lock of an interrupted engine build removed")
 
     def leftovers(self, rank):
         """What a stopped server could leave on a node: its container, GPU processes, server processes, listening ports

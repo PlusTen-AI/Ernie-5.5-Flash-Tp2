@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.1 — 2026-12-02
+- fix: `/health` answered 500 right after the start (the memory guard's per-node free memory was NaN until its first reading, which JSON cannot carry); those values are now `null` until measured
+- fix (start / stop): a rank stopped in the middle of its engine build left the build's lock file (`.work/cache/ext/<module>/lock`), and the next start's build on that node waited for it forever; `./start.sh start` and `./stop.sh` now remove such a lock once the server's container is gone
+
 ## 1.2.0 — 2026-12-02
 - the step on the common frame (core/program, stage, spec, cache, lanes): `engine/src/model/layer.cc` holds two op tables — decode, verify, drafts and one-call prompt chunks; prefill lanes with the sequence-parallel residual (P261) — and the frame runs the lanes and their collectives, the DSpark rounds and the prefix checkpoints; ERNIE's own lane loops, SP gathers and reduce-scatters, round loop and checkpoint code are gone (the op bodies are 1.1.0's calls). No common file is replaced by an ERNIE copy any more (`plus.toml` overrides 3 → 0, build_skip empty)
 - the common weights loader (ERNIE's copy gone): each rank's bytes of every tensor are 1.1.0's

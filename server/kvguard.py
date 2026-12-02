@@ -221,7 +221,8 @@ class KvGuard:
     # ---- HTTP thread (reads the snapshot only) -----------------------------------------------------------------
     def health(self):
         s = self.snap
-        out = {"memory": {f"{self.mem_key}_gib": [round(x, 2) for x in s.get("mem", self.free_gib)],
+        out = {"memory": {f"{self.mem_key}_gib": [round(x, 2) if x == x else None  # null until the first reading
+                                                   for x in s.get("mem", self.free_gib)],
                           "floor_gib": self.floor,
                           "admitting": not s.get("low", False)}}
         if self.pool:
