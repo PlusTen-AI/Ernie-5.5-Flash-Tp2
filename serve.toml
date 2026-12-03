@@ -33,6 +33,15 @@ gid_index = -1
 # each worker.
 nccl_port = 29611
 link_port = 29650
+# Where the checkpoint's weight files are (world 2): "both" = each node has its own copy at paths.weights and reads its
+# half of it; "head" / "worker" = only that node has them — the other one reads its half from it over the CX7 link while
+# the engine loads, then serves the same (the start takes about as long as reading the whole checkpoint from one disk).
+# The other node still keeps the small files at paths.weights (config, tokenizer, chat template: ./start.sh download
+# puts them there). Files an engine reads outside the checkpoint's tensor table (a drafter folder beside it,
+# server/model.py EXTRA_FILES) stay on every node. World > 2: "both" (every node) only.
+weights_on = "both"
+# The TCP port of those reads, on the node with the files (its CX7 address); only while weights_on is "head" / "worker".
+weights_port = 29651
 # The RDMA transport's proxy thread (one per rank, polls the NIC): -2 = the engine's choice (the highest-capacity core),
 # -1 = not pinned, n = core n. Keep it off a core another busy thread uses.
 proxy_cpu = -2

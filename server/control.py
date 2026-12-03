@@ -15,6 +15,8 @@ has none to the ranks across the ring), and big copies (image, checkpoint, repo)
   download [<variant>] [--dry-run]      the checkpoint from Hugging Face into paths.weights on the head (none =
                                         paths.weights_repo @ weights_revision; a variant: one of server/model.py
                                         VARIANTS, in its own repository or paths.weights_repo), copied to the worker
+                                        (cluster.weights_on "head" / "worker": fetched on that node, the other one
+                                        gets only the small files)
                                         (HF_TOKEN used if set); model.SHARED files are hardlinked from a sibling
                                         checkpoint folder that has them; --dry-run: what it would do, nothing fetched
                                         or changed
@@ -88,6 +90,12 @@ class Ctl:
         w = p["work"]
         self.work = {r: (self.repo[r] + w[len(REPO):]) if r and w.startswith(REPO + os.sep) else w for r in self.ranks}
         self.both = "both" if self.world == 2 else f"all {self.world}"  # (messages)
+        # cluster.weights_on: the one node with the checkpoint's weight files (None: every node has its own copy)
+        wo = c["weights_on"]
+        if wo not in ("both", "head", "worker") or (wo != "both" and self.world != 2):
+            qlog.fail("settings", f"cluster.weights_on {wo!r}: \"both\", \"head\" or \"worker\"" +
+                      (" — world > 2 takes \"both\" only" if self.world != 2 else ""))
+        self.holder = {"both": None, "head": 0, "worker": 1}[wo]
         self.rails, self.links = {}, {}  # rank → its rails (link()); world > 2: rank → its XX_LINKS value
         # world > 2 (link_ring): the cables a rank (settings.ring_rails), each worker's command-link address and the
         # head's address on the route to it (XX_HEAD_IP of that rank: its rendezvous with rank 0)
@@ -329,6 +337,10 @@ class Ctl:
         pc = self.S["cluster"]["proxy_cpu"]
         if pc != -2:  # the transport's proxy thread on that core (world 2: rdma_ar's, world > 2: the ring's)
             env[names.env("RDMA_CPU" if self.world == 2 else "RING_CPU")] = str(pc)
+        if self.holder is not None and models_parent is not None:  # cluster.weights_on: the files on one node only —
+            # it serves the spans, the other one reads them (core/weights.cc), on the holder's CX7 address
+            env[names.env("WEIGHTS_SERVE" if rank == self.holder else "WEIGHTS_FROM")] = \
+                f"{self.rails[self.holder][0]['ip']}:{self.S['cluster']['weights_port']}"
         xm, xe, xoff = self.extras(rank)  # MODEL: EXTRA_FILES
         mounts += xm
         env.update(xe)
@@ -470,6 +482,31 @@ class Ctl:
                           f"$(stat -c %s {sh} 2>/dev/null | awk '{{s+=$1}} END{{print s+0}}')")
         return r.stdout.strip() if r.returncode == 0 else ""
 
+    def ckpt(self):
+        """The checkpoint on the nodes → (ok, h = the rank whose files count, {rank: weights_id}). cluster.weights_on
+        "both": the same files on every node; "head" / "worker": that node has the weight files, every other one the
+        same index and config (its small files: the server reads the tokenizer and template on the head)."""
+        ids = {r: self.weights_id(r) for r in self.ranks}
+        h = self.holder or 0
+        full = len(ids[h].split()) == 4 and int(ids[h].split()[2]) > 0
+        if self.holder is None:
+            return full and all(ids[r] == ids[h] for r in self.ranks), h, ids
+        return full and all(ids[r].split()[:2] == ids[h].split()[:2] for r in self.ranks), h, ids
+
+    def ckpt_txt(self, ok, h, ids):
+        """ckpt()'s result for a line: index · config · shards · size and where, or each node's state."""
+        p = self.S["paths"]
+        if not ok:
+            want = (f"the same files at paths.weights on {'both' if self.world == 2 else 'every node'}"
+                    if self.holder is None else f"the weight files on {self.node(h)}, the same index and config on "
+                                                f"{self.node(1 - h)} (cluster.weights_on {self.S['cluster']['weights_on']})")
+            return " · ".join(f"{self.node(r)}: {ids[r] or 'missing'}" for r in self.ranks) + f" — needs {want}"
+        i, c, n, b = ids[h].split()
+        where = (f"same on {'both' if self.world == 2 else 'all'}" if self.holder is None else
+                 f"on {self.node(h)} · {self.node(1 - h)} reads its half from it (cluster.weights_on "
+                 f"{self.S['cluster']['weights_on']})")
+        return f"{p['weights']} · index {i} · config {c} · {n} shards · {int(b) / 2**30:.0f} GiB · {where}"
+
     def prepare(self):
         """First start: the image where it is missing (the development server: each node's own, never built here), the
         tensor table when it is missing or the checkpoint changed."""
@@ -526,31 +563,44 @@ class Ctl:
         return f"tables/{os.path.basename(self.S['paths']['weights'].rstrip('/'))}.tsv"
 
     def table(self):
-        """The tensor table for this checkpoint (on the head, stdlib only; copied to the worker); made again when the
-        checkpoint or tools/tensor_table.py changed."""
-        ids = {r: self.weights_id(r) for r in self.ranks}
-        if not ids[0] or any(ids[r] != ids[0] for r in self.wranks):
-            qlog.fail("setup", "the checkpoint differs between the nodes (" + " · ".join(
-                f"{self.node(r)}: {ids[r] or 'missing'}" for r in self.ranks) + f") — same files at paths.weights on "
-                f"{'both' if self.world == 2 else 'every node'}")
+        """The tensor table for this checkpoint (stdlib only; on the node with the weight files — the head unless
+        cluster.weights_on is "worker" — then copied to the other ranks); made again when the checkpoint or
+        tools/tensor_table.py changed."""
+        ok, h, ids = self.ckpt()
+        if not ok:
+            qlog.fail("setup", "the checkpoint differs between the nodes: " + self.ckpt_txt(ok, h, ids))
         # the checkpoint and the table's generator: a changed tools/tensor_table.py (e.g. the draft's model.mtp.* rows
         # placed) makes the table again
         with open(os.path.join(REPO, "tools", "tensor_table.py"), "rb") as f:
             gen = hashlib.sha256(f.read()).hexdigest()[:8]
-        stamp = f"{ids[0]} {self.S['paths']['weights']} table {gen}"
+        stamp = f"{ids[h]} {self.S['paths']['weights']} table {gen}"
         tbl = {r: f"{self.work[r]}/results/{self.table_rel()}" for r in self.ranks}
         have = {r: self.sh(r, f"test -s {q(tbl[r])} && cat {q(tbl[r])}.stamp 2>/dev/null").stdout.strip() for r in self.ranks}
-        if have[0] != stamp:
-            qlog.info("setup", "tensor table for this checkpoint")
-            os.makedirs(os.path.dirname(tbl[0]), exist_ok=True)
-            r = subprocess.run([sys.executable, os.path.join(REPO, "tools", "tensor_table.py"), self.S["paths"]["weights"],
-                                tbl[0]], capture_output=True, text=True)
+        if have[h] != stamp:
+            qlog.info("setup", "tensor table for this checkpoint" + (f" (on {self.node(h)}: the weight files are there)"
+                                                                    if h else ""))
+            if h == 0:
+                os.makedirs(os.path.dirname(tbl[0]), exist_ok=True)
+                r = subprocess.run([sys.executable, os.path.join(REPO, "tools", "tensor_table.py"),
+                                    self.S["paths"]["weights"], tbl[0]], capture_output=True, text=True)
+                if not r.returncode:
+                    with open(tbl[0] + ".stamp", "w") as f:
+                        f.write(stamp + "\n")
+            else:  # the worker's copy of this repo (./start.sh synced it), its python3
+                r = self.sh(h, f"mkdir -p {q(os.path.dirname(tbl[h]))} && python3 {q(self.repo[h])}/tools/tensor_table.py "
+                               f"{q(self.S['paths']['weights'])} {q(tbl[h])} && echo {q(stamp)} > {q(tbl[h])}.stamp")
             if r.returncode:
                 qlog.fail("setup", f"tensor table failed: {(r.stdout + r.stderr).strip()[-300:]}")
-            with open(tbl[0] + ".stamp", "w") as f:
-                f.write(stamp + "\n")
         if any(have[r] != stamp for r in self.ranks):
-            for wr in self.wranks:
+            if h:  # made on the worker: to the head first
+                sa, t = self.data_ssh(h)
+                os.makedirs(os.path.dirname(tbl[0]), exist_ok=True)
+                for f in (tbl[h], tbl[h] + ".stamp"):
+                    r = subprocess.run(["rsync", "-a", "-e", shlex.join(sa), f"{t}:{f}", f"{os.path.dirname(tbl[0])}/"],
+                                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                    if r.returncode:
+                        qlog.fail("setup", f"copying the tensor table from {self.node(h)} failed: {r.stderr.strip()[-200:]}")
+            for wr in (x for x in self.wranks if x != h):
                 self.sh(wr, f"mkdir -p {q(os.path.dirname(tbl[wr]))}")
                 sa, t = self.data_ssh(wr)
                 r = subprocess.run(["rsync", "-a", "-e", shlex.join(sa), tbl[0], tbl[0] + ".stamp",
@@ -659,16 +709,14 @@ class Ctl:
             # world > 2: every rank listens on nccl_port + 1 (the ring's bootstrap with its neighbours)
             ports = {0: [sv["port"], c["nccl_port"], c["nccl_port"] + 1],
                      **{r: [c["link_port"]] + ([c["nccl_port"] + 1] if self.world > 2 else []) for r in self.wranks}}
+            if self.holder is not None:  # cluster.weights_on: the node with the files serves the other's reads there
+                ports[self.holder].append(c["weights_port"])
             for r, ps in ports.items():
                 used = self.sh(r, " ".join(f"ss -Htln 'sport = :{x}' | grep -q . && echo {x};" for x in ps)).stdout.split()
                 line(not used, f"ports {self.node(r)}", f"{', '.join(map(str, ps))} " +
                      ("free" if not used else f"in use: {', '.join(used)}"))
-        ids = {r: self.weights_id(r) for r in self.ranks}
-        same = bool(ids[0]) and all(ids[r] == ids[0] for r in self.wranks)
-        line(same, "weights", f"{p['weights']} · " + (
-            f"index {ids[0].split()[0]} · config {ids[0].split()[1]} · {ids[0].split()[2]} shards · "
-            f"{int(ids[0].split()[3]) / 2**30:.0f} GiB · same on {'both' if self.world == 2 else 'all'}" if same else
-            " · ".join(f"{self.node(r)}: {ids[r] or 'missing'}" for r in self.ranks)))
+        ok, h, ids = self.ckpt()
+        line(ok, "weights", self.ckpt_txt(ok, h, ids))
         if bad:
             qlog.error("check", f"not ready: {', '.join(bad)}")
         else:
@@ -693,13 +741,31 @@ class Ctl:
             out[name] = (r.stdout.strip().splitlines() or [""])[-1]
         return out
 
+    def ckpt_copy(self, src, dst, w, small=False, ex=()):
+        """rsync checkpoint folder w from rank src to rank dst (one of them the head; small: without the weight files,
+        WEIGHT_GLOBS — for a node that reads them over the link, cluster.weights_on). → '' or the error."""
+        ex = [*ex, f"--exclude=/{PARTIAL}"] + ([f"--exclude={g}" for g in WEIGHT_GLOBS.split()] if small else [])
+        if src == 0:
+            self.sh(dst, f"mkdir -p {q(w)}")
+            sa, t = self.data_ssh(dst, fast=self.world > 2)
+            a = ["rsync", "-a", *ex, "-e", shlex.join(sa), w + "/", f"{t}:{w}/"]
+        else:  # (world 2: the worker's folder to the head)
+            os.makedirs(w, exist_ok=True)
+            sa, t = self.data_ssh(src)
+            a = ["rsync", "-a", *ex, "-e", shlex.join(sa), f"{t}:{w}/", w + "/"]
+        r = subprocess.run(a, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        return r.stderr.strip()[-200:] if r.returncode else ""
+
     def download(self, only=None, variant=None, dry=False):
         """The checkpoint into paths.weights (variant: one of VARIANTS, else paths.weights_repo @ weights_revision), on the
-        head and then every worker. only: a file pattern (e.g. config.json) —
-        fetch just that, to try the whole path (revision lookup, download, copy to the workers, comparison) without the
-        whole checkpoint. dry: say what would be done; nothing is fetched, linked or copied."""
+        node with the weight files (the head; the worker with cluster.weights_on "worker"), then copied to the others —
+        all of it, or with weights_on "head" / "worker" its small files only (config, tokenizer, template). only: a file
+        pattern (e.g. config.json) — fetch just that, to try the whole path (revision lookup, download, copy,
+        comparison) without the whole checkpoint. dry: say what would be done; nothing is fetched, linked or copied."""
         p = self.S["paths"]
         w, repo, rev = p["weights"].rstrip("/"), p["weights_repo"], p["weights_revision"]
+        hr, small = self.holder or 0, self.holder is not None  # where it is fetched; the others get the small files only
+        hn, others = self.node(hr), [r for r in self.ranks if r != (self.holder or 0)]
         if variant:  # (its own repository when it names one)
             rev, repo = VARIANTS[variant][1], (VARIANTS[variant][3:] or (repo,))[0]
         known = next((k for k, v in VARIANTS.items() if rev and v[1].startswith(rev)), None)
@@ -709,13 +775,15 @@ class Ctl:
         if not w:
             qlog.fail("download", "set paths.weights in serve.local.toml (where the checkpoint goes, same path on "
                                   f"{self.both} nodes)")
-        has = os.path.isfile(os.path.join(w, "config.json")) and not os.path.exists(os.path.join(w, PARTIAL))
+        has = self.sh(hr, f"test -f {q(w)}/config.json && test ! -e {q(w)}/{PARTIAL}").returncode == 0
         src = os.path.join(w, "SOURCE")
-        if has and variant and os.path.isfile(src) and rev[:7] not in open(src).read():
-            qlog.fail("download", f"{w} holds another checkpoint ({open(src).read().strip()[:120]}) — set paths.weights to "
+        srctxt = self.sh(hr, f"cat {q(src)} 2>/dev/null").stdout
+        if has and variant and srctxt and rev[:7] not in srctxt:
+            qlog.fail("download", f"{w} holds another checkpoint ({srctxt.strip()[:120]}) — set paths.weights to "
                                   f"a folder for the {variant} weights")
         if dry:
-            qlog.info("download", f"dry run · nothing is fetched or changed · {what}")
+            qlog.info("download", f"dry run · nothing is fetched or changed · {what}" + (
+                f" · the weight files on {hn}, the small files on the other node (cluster.weights_on)" if small else ""))
             for r in self.ranks:
                 st = self.sh(r, f"if [ -f {q(w)}/{PARTIAL} ]; then echo partial; elif [ -f {q(w)}/config.json ]; then "
                                 f"echo checkpoint; elif [ -z \"$(ls -A {q(w)} 2>/dev/null)\" ]; then echo empty; else echo "
@@ -734,16 +802,16 @@ class Ctl:
             return
         linked = {}
         if only or not has:
-            if os.path.exists(w) and os.listdir(w) and not os.path.exists(os.path.join(w, PARTIAL)):
-                qlog.fail("download", f"{w} exists, is not empty and has no config.json — choose an empty folder")
-            self.build_image((0,))
-            os.makedirs(w, exist_ok=True)
-            open(os.path.join(w, PARTIAL), "w").close()
+            if self.sh(hr, f"test -n \"$(ls -A {q(w)} 2>/dev/null)\" && test ! -e {q(w)}/{PARTIAL}").returncode == 0:
+                qlog.fail("download", f"{w} exists{' on ' + hn if hr else ''}, is not empty and has no config.json — "
+                                      "choose an empty folder")
+            self.build_image((0, hr) if hr else (0,))
+            self.sh(hr, f"mkdir -p {q(w)} && touch {q(w)}/{PARTIAL}")
             if known and not only:
-                qlog.info("download", f"{self.host}: looking for {', '.join(SHARED)} in {os.path.dirname(w)}/*/")
-                linked = {n: v for n, v in self.link_shared(0, w).items() if v}
+                qlog.info("download", f"{hn}: looking for {', '.join(SHARED)} in {os.path.dirname(w)}/*/")
+                linked = {n: v for n, v in self.link_shared(hr, w).items() if v}
                 for n, v in linked.items():
-                    qlog.ok("download", f"{self.host}: {n} · {'already here' if v == 'have' else v + ' (hardlink, same sha256)'}")
+                    qlog.ok("download", f"{hn}: {n} · {'already here' if v == 'have' else v + ' (hardlink, same sha256)'}")
             skip = [*linked, PARTIAL]
             code = ("import shutil, sys\n"
                     "from huggingface_hub import HfApi, snapshot_download\n"
@@ -758,64 +826,67 @@ class Ctl:
                     "shutil.rmtree('/m/.cache', ignore_errors=True)\n")
             log = f"{self.work[0]}/results/setup/download-{time.strftime('%Y%m%d-%H%M%S')}.log"
             os.makedirs(os.path.dirname(log), exist_ok=True)
-            a = ["docker", "run", "--rm", "--label", LABEL, "--user", self.ids(0), "-e", "HOME=/tmp", "-e", "HF_HOME=/tmp/hf",
-                 "-v", f"{w}:/m"] + (["-e", "HF_TOKEN"] if os.environ.get("HF_TOKEN") else []) + \
-                [self.tag, "python3", "-c", code]
-            qlog.info("download", f"{what} → {w}" + (f" ({only})" if only else " (the rest)" if linked else "") + f" · log {log}")
+            tok = os.environ.get("HF_TOKEN", "")
+            a = ["docker", "run", "--rm", "--label", LABEL, "--user", self.ids(hr), "-e", "HOME=/tmp", "-e", "HF_HOME=/tmp/hf",
+                 "-v", f"{w}:/m"] + (["-e", "HF_TOKEN"] if tok else []) + [self.tag, "python3", "-c", code]
+            if hr:  # on the worker: the same over ssh, the token (if any) on stdin — never on a command line
+                a = ["ssh", "-o", "BatchMode=yes", self.workers[hr],
+                     ("read -r HF_TOKEN; export HF_TOKEN; " if tok else "") + shlex.join(a)]
+            qlog.info("download", f"{what} → {hn + ':' if hr else ''}{w}" + (f" ({only})" if only else " (the rest)" if linked
+                                                                           else "") + f" · log {log}")
             with open(log, "w") as f:
-                pr = subprocess.Popen(a, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                pr = subprocess.Popen(a, stdout=f, stderr=subprocess.STDOUT,
+                                      stdin=subprocess.PIPE if hr and tok else subprocess.DEVNULL)
+            if hr and tok:
+                pr.stdin.write((tok + "\n").encode())
+                pr.stdin.close()
             t0, shown = time.time(), time.time()
             while pr.poll() is None:
                 time.sleep(1)
                 if time.time() - shown >= 30:  # a progress line every 30 s
                     shown = time.time()
-                    got = sum(os.path.getsize(os.path.join(d, x)) for d, _, fs in os.walk(w) for x in fs) / 2**30
+                    got = (int(self.sh(hr, f"du -sb {q(w)} | cut -f1").stdout.strip() or 0) if hr else
+                           sum(os.path.getsize(os.path.join(d, x)) for d, _, fs in os.walk(w) for x in fs)) / 2**30
                     qlog.info("download", f"{got:.1f} GiB · {time.time() - t0:.0f} s")
             if pr.returncode:
                 qlog.fail("download", f"failed · {log} (run it again to resume)")
             if not only:
-                with open(src, "w") as f:
-                    f.write(f"{repo} @ {rev}" + (f" ({VARIANTS[known][0]})" if known else "") +
-                            "".join(f"; {n} hardlinked from {v[5:]}" for n, v in linked.items() if v.startswith("link")) + "\n")
-                os.remove(os.path.join(w, PARTIAL))
-            qlog.ok("download", f"{self.host}: done · {time.time() - t0:.0f} s")
+                txt = (f"{repo} @ {rev}" + (f" ({VARIANTS[known][0]})" if known else "") +
+                       "".join(f"; {n} hardlinked from {v[5:]}" for n, v in linked.items() if v.startswith("link")) + "\n")
+                self.sh(hr, f"printf '%s' {q(txt)} > {q(src)} && rm -f {q(w)}/{PARTIAL}")
+            qlog.ok("download", f"{hn}: done · {time.time() - t0:.0f} s")
         else:
-            qlog.info("download", f"{self.host}: {w} already has a checkpoint")
+            qlog.info("download", f"{hn}: {w} already has a checkpoint")
         if only:  # a trial: copy what came, compare checksums, done
-            err = ""
-            for wr in self.wranks:
-                self.sh(wr, f"mkdir -p {q(w)}")
-                sa, t = self.data_ssh(wr)
-                r = subprocess.run(["rsync", "-a", f"--exclude=/{PARTIAL}", "-e", shlex.join(sa), w + "/",
-                                    f"{t}:{w}/"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
-                err += r.stderr.strip()[-200:] if r.returncode else ""
-            sums = {k: self.sh(k, f"cd {q(w)} && find . -type f ! -name {PARTIAL} | sort | xargs md5sum").stdout.strip()
+            err = "".join(self.ckpt_copy(hr, r, w, small=small) for r in others)
+            nw = "".join(f" ! -name {q(g)}" for g in WEIGHT_GLOBS.split()) if small else ""
+            sums = {k: self.sh(k, f"cd {q(w)} && find . -type f ! -name {PARTIAL}{nw} | sort | xargs md5sum").stdout.strip()
                     for k in self.ranks}
-            if err or not sums[0] or any(sums[k] != sums[0] for k in self.wranks):
+            if err or not sums[hr] or any(sums[k] != sums[hr] for k in others):
                 qlog.fail("download", f"trial copy / comparison failed: {err} · {sums}")
-            qlog.ok("download", f"trial ok · {len(sums[0].splitlines())} file(s) on {self.both} nodes · "
-                                f"{' · '.join(x.split()[1] + ' ' + x.split()[0][:8] for x in sums[0].splitlines())}")
+            qlog.ok("download", f"trial ok · {len(sums[hr].splitlines())} file(s) on {self.both} nodes · "
+                                f"{' · '.join(x.split()[1] + ' ' + x.split()[0][:8] for x in sums[hr].splitlines())}")
             return
-        for wr in self.wranks:
-            if self.weights_id(wr) == self.weights_id(0):
+        for wr in others:
+            if not small and self.weights_id(wr) == self.weights_id(0):
                 continue
             ex, n = [], self.node(wr)
-            if known:  # the worker's own sibling folders first: a shared file found there is not sent over the cable
+            if known and not small:  # the worker's own sibling folders first: a shared file found there is not sent
                 for f, v in self.link_shared(wr, w).items():
                     if v:
                         ex.append(f"--exclude=/{f}")
                         qlog.ok("download", f"{n}: {f} · {'already there' if v == 'have' else v + ' (hardlink)'}")
-            qlog.info("download", f"copying to {n}:{w}" + (f" ({self.data_path(wr)})" if self.world > 2 else ""))
-            self.sh(wr, f"mkdir -p {q(w)}")
-            sa, t = self.data_ssh(wr, fast=self.world > 2)
-            r = subprocess.run(["rsync", "-a", *ex, "-e", shlex.join(sa), w + "/", f"{t}:{w}/"],
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
-            if r.returncode:
-                qlog.fail("download", f"copy to {n} failed: {r.stderr.strip()[-200:]}")
-        ids = {r: self.weights_id(r) for r in self.ranks}
-        if not ids[0] or any(ids[r] != ids[0] for r in self.wranks):
-            qlog.fail("download", "the nodes differ: " + " · ".join(f"{self.node(r)} {ids[r]}" for r in self.ranks))
-        qlog.ok("download", f"checkpoint on {self.both} nodes · {ids[0].split()[2]} shards · {int(ids[0].split()[3]) / 2**30:.0f} GiB")
+            qlog.info("download", f"copying {'the small files (config, tokenizer, template) ' if small else ''}to {n}:{w}" +
+                      (f" ({self.data_path(wr)})" if self.world > 2 else ""))
+            err = self.ckpt_copy(hr, wr, w, small=small, ex=ex)
+            if err:
+                qlog.fail("download", f"copy to {n} failed: {err}")
+        ok, h, ids = self.ckpt()
+        if not ok:
+            qlog.fail("download", "the nodes differ: " + self.ckpt_txt(ok, h, ids))
+        qlog.ok("download", (f"checkpoint on {self.both} nodes" if not small else
+                             f"checkpoint on {self.node(h)} · its small files on {self.node(1 - h)}") +
+                f" · {ids[h].split()[2]} shards · {int(ids[h].split()[3]) / 2**30:.0f} GiB")
         for e in EXTRA:  # MODEL: EXTRA_FILES
             self.download_extra(e)
 

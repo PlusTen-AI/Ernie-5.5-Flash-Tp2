@@ -22,7 +22,7 @@ returns text. Then tell the person the URL, the model name (`baidu/ERNIE-5.5-Fla
 
 1. Which machine is the head (rank 0, serves the API) and how it reaches the other one by ssh (`user@host` or a
    `~/.ssh/config` name).
-2. Whether the checkpoint is already on both machines, and at which path (the same path on both). If not: a folder
+2. Whether the checkpoint is already on both machines, and at which path (the same path on both) — or only on one of them (then `cluster.weights_on`: the other reads its half from it while loading). If not: a folder
    with ~154 GiB free on both, and whether to download now.
 3. Optional: a port other than 8888, an API key.
 
@@ -64,6 +64,7 @@ Set the three required values in `serve.local.toml`:
 [cluster]
 worker = "user@worker-host"        # as ssh reaches it from the head
 worker_addr = ["10.0.0.2"]         # the worker's CX7 address from step 2
+# weights_on = "worker"           # only when the weight files are on one machine: "head" / "worker"
 
 [paths]
 weights = "/path/to/ERNIE-5.5-Flash-Preview"   # the same path on both machines
@@ -91,7 +92,7 @@ One line per item, ending in `[check] ready to start`. What a red line means:
 | `docker <node>` | Docker for this user or the NVIDIA Container Toolkit missing on that machine: report |
 | `GPU <node>` | another GPU process, or under ~100 GiB available: report what holds it; ask before anything is stopped |
 | `ports <node>` | 8888 or the cluster ports are taken: set `[server] port` (or `nccl_port` / `link_port`) in `serve.local.toml` |
-| `weights` | missing, or not the same files on both machines |
+| `weights` | missing, or not the same files on both machines (with `weights_on`: the weight files on that one, the small files on the other) |
 
 `image … built here on the first start` is a note, not an error.
 

@@ -17,6 +17,9 @@
 //                   plain E4M3 scales [N, C]; <rule> (any rule above) splits the decoded plane. Both tensors' rows carry
 //                   the rule; either name reads the decoded plane (local_shape / extents / slice are the decoded one's).
 //   skip            not in the table for the loader
+// Where the bytes come from: this node's files (the checkpoint folder), or — XX_WEIGHTS_FROM=ip:port, set by the
+// launcher when cluster.weights_on puts the checkpoint on the other node only — that node's (its engine serves the spans
+// of its tables' files there, XX_WEIGHTS_SERVE; weights.cc). Every read below is the same either way.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -68,14 +71,23 @@ class Weights {
   // csf: the decoded E4M3 plane [16G, C] of `name`'s pair (row-major; `read` += the bytes read from the files) and its dims
   std::vector<uint8_t> csf_plane(const std::string& name, uint64_t* read = nullptr) const;
   std::vector<int64_t> csf_dims(const std::string& name) const;
+  // len bytes of `file` at off → dst: pread from this node (then out of the page cache), or over the link (from_)
+  void span(const std::string& file, uint8_t* dst, uint64_t len, uint64_t off) const;
   std::string dir_;
   int rank_, world_ = 2;
   std::unordered_map<std::string, TensorInfo> t_;
-  std::unordered_map<std::string, int> fds_;
+  std::unordered_map<std::string, int> fds_;  // (empty when from_ is set)
+  std::string from_;                          // XX_WEIGHTS_FROM: the node with the checkpoint, ip:port
 };
 
 // Threads for loading (reads, host-side layout): the CPU's, at most 16. One stream reads NVMe at ~1.5 GB/s, 16 at ~5.
 int load_threads();
+
+// A checkpoint file an engine reads itself instead of through a table (e.g. HY4's Engram rows): true when this node
+// has no checkpoint (XX_WEIGHTS_FROM, cluster.weights_on), and then weights_read gets len bytes at off of `path` (the
+// checkpoint folder + the file's name, as the engine sees it) from the node with the files. Thread-safe.
+bool weights_from_link();
+void weights_read(const std::string& path, void* dst, uint64_t len, uint64_t off);
 
 size_t dtype_size(const std::string& dt);
 

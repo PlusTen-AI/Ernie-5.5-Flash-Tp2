@@ -1,19 +1,320 @@
 #include "core/weights.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/sendfile.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <thread>
 
 #include "core/log.h"
+#include "core/names.h"
 
 namespace PLUS_NS {
+
+// ---- spans over the link (cluster.weights_on "head" / "worker": one node of the pair holds the checkpoint) ---------
+// The rank with the files serves (file, offset, length) spans of its tables' files over TCP on its CX7 address
+// (XX_WEIGHTS_SERVE=ip:port, from its first Weights until the process ends); the rank without them reads every span
+// there (XX_WEIGHTS_FROM=ip:port) instead of from a local file — the same bytes, the same extents, the same layout, so
+// what lands in memory does not change. A request: SpanReq + the file's path as the engine sees it (both ranks mount the
+// checkpoint at the same container path); the answer: SpanResp + its bytes (sendfile).
+// Loading time: both ranks load layer by layer at about the same pace, and much of what one reads the other reads too
+// (strided slices are read through their gaps, replicated tensors whole), so on the node with the files a span's pages
+// stay cached while the next kWindow bytes are read there (its own loading and what it sends), then leave, oldest
+// first — the second read comes from memory and its disk is read about once. Only loading uses any of this: 1 s after
+// the last read the server drops the files' pages and 2 s after it the reader closes its connections (the server's
+// threads for them end); what stays waits in accept / on a condition with no timeout (no CPU, nothing on the step path).
+namespace {
+constexpr uint32_t kSpanMagic = 0x31505350u;  // "PSP1"
+struct SpanReq { uint32_t magic, path_len; uint64_t off, len; };
+struct SpanResp { uint32_t magic; int32_t err; uint64_t len; };
+enum : int32_t { kSpanOk = 0, kSpanUnknown = 1, kSpanOpen = 2, kSpanRange = 3 };
+constexpr uint64_t kWindow = uint64_t(16) << 30;  // bytes a span's pages stay cached for on the node with the files
+
+bool send_all(int s, const void* p, size_t n) {
+  const char* c = static_cast<const char*>(p);
+  while (n) {
+    const ssize_t r = ::send(s, c, n, MSG_NOSIGNAL);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    c += r, n -= size_t(r);
+  }
+  return true;
+}
+bool recv_all(int s, void* p, size_t n) {
+  char* c = static_cast<char*>(p);
+  while (n) {
+    const ssize_t r = ::recv(s, c, n, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    c += r, n -= size_t(r);
+  }
+  return true;
+}
+sockaddr_in span_addr(const std::string& hp, const char* var) {
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  const size_t c = hp.rfind(':');
+  int port = 0;
+  try {
+    port = c == std::string::npos ? 0 : std::stoi(hp.substr(c + 1));
+  } catch (...) {
+  }
+  if (port <= 0 || port > 65535 || inet_pton(AF_INET, hp.substr(0, c).c_str(), &a.sin_addr) != 1)
+    qlog::fail("weights", "%s=%s: not ip:port", var, hp.c_str());
+  a.sin_port = htons(uint16_t(port));
+  return a;
+}
+
+class SpanServer {
+ public:
+  static SpanServer* running() { return inst(); }  // this process's server (null: this node is not the one serving)
+  static SpanServer& at(const std::string& addr) {  // started by the first call; never destroyed (threads to the end)
+    static std::mutex m;
+    std::lock_guard<std::mutex> g(m);
+    if (!inst()) inst() = new SpanServer(addr);
+    return *inst();
+  }
+  void add(const std::string& dir, const std::vector<std::string>& files) {  // a Weights' files become readable
+    std::lock_guard<std::mutex> g(mu_);
+    for (auto& f : files) files_.emplace(dir + "/" + f, -1);
+    cv_.notify_all();
+  }
+  // A span this rank's loading just read from `path`: its pages stay in the window (the other rank may read them too).
+  void keep(const std::string& path, uint64_t off, uint64_t len) {
+    std::vector<Span> out;
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      int& f = files_[path];
+      if (f < 0) f = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+      if (f >= 0) out = keep_locked(f, off, len);
+    }
+    drop(out);
+  }
+  void drop_all() {  // every file's pages out of the page cache, the window emptied
+    std::lock_guard<std::mutex> g(mu_);
+    drop_locked();
+  }
+
+ private:
+  static SpanServer*& inst() {
+    static SpanServer* s = nullptr;
+    return s;
+  }
+  explicit SpanServer(const std::string& addr) {
+    const sockaddr_in a = span_addr(addr, PLUS_ENV("WEIGHTS_SERVE"));
+    const int ls = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (ls < 0 || ::bind(ls, reinterpret_cast<const sockaddr*>(&a), sizeof a) || ::listen(ls, 64))
+      qlog::fail("weights", "cannot listen on %s for the other rank's reads: %s (cluster.weights_port in use?)",
+                 addr.c_str(), std::strerror(errno));
+    qlog::info("weights", "checkpoint here · the other rank reads its part from %s (cluster.weights_on)", addr.c_str());
+    // 1 s after the last read here (its own loading or a span sent): the files' pages dropped whole (the window and the
+    // readahead past the spans); then it waits for the next read with no timeout (no CPU)
+    std::thread([this] {
+      std::unique_lock<std::mutex> g(mu_);
+      for (;;) {
+        cv_.wait(g, [&] { return reads_ != dropped_; });
+        const uint64_t n = reads_;
+        if (cv_.wait_for(g, std::chrono::seconds(1), [&] { return reads_ != n; })) continue;
+        drop_locked();
+        dropped_ = n;
+      }
+    }).detach();
+    std::thread([this, ls] {
+      for (;;) {
+        const int c = ::accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+        if (c >= 0) {
+          std::thread([this, c] { serve(c); }).detach();
+        } else if (errno != EINTR && errno != ECONNABORTED) {
+          return;
+        }
+      }
+    }).detach();
+  }
+  struct Span { int fd; uint64_t off, len; };
+  // the span into the window; → the spans that leave it (their pages dropped by the caller, outside the lock)
+  std::vector<Span> keep_locked(int fd, uint64_t off, uint64_t len) {
+    std::vector<Span> out;
+    win_.push_back({fd, off, len});
+    win_bytes_ += len;
+    while (win_bytes_ > kWindow) {
+      out.push_back(win_.front());
+      win_bytes_ -= win_.front().len;
+      win_.pop_front();
+    }
+    reads_++;
+    cv_.notify_all();
+    return out;
+  }
+  static void drop(const std::vector<Span>& v) {
+    for (auto& w : v) posix_fadvise(w.fd, off_t(w.off), off_t(w.len), POSIX_FADV_DONTNEED);
+  }
+  void drop_locked() {
+    for (auto& [p, fd] : files_)
+      if (fd >= 0) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    win_.clear();
+    win_bytes_ = 0;
+  }
+  // The file's descriptor and size; a path not (yet) in a table here waits for it a while (the other rank may get
+  // ahead of this one's loading), then kSpanUnknown.
+  int32_t open_file(const std::string& path, int* fd, uint64_t* size) {
+    std::unique_lock<std::mutex> g(mu_);
+    if (!cv_.wait_for(g, std::chrono::minutes(30), [&] { return files_.count(path) != 0; })) return kSpanUnknown;
+    int& f = files_[path];
+    if (f < 0) f = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    struct stat st{};
+    if (f < 0 || fstat(f, &st)) return kSpanOpen;
+    *fd = f, *size = uint64_t(st.st_size);
+    return kSpanOk;
+  }
+  void serve(int c) {
+    const int one = 1;
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    std::string path;
+    for (SpanReq q; recv_all(c, &q, sizeof q);) {
+      if (q.magic != kSpanMagic || q.path_len == 0 || q.path_len > 4096) break;
+      path.resize(q.path_len);
+      if (!recv_all(c, path.data(), q.path_len)) break;
+      int fd = -1;
+      uint64_t size = 0, len = q.len;
+      int32_t err = open_file(path, &fd, &size);
+      if (!err && (q.off > size || len > size - q.off)) err = kSpanRange;
+      const SpanResp r{kSpanMagic, err, err ? 0 : len};
+      if (!send_all(c, &r, sizeof r)) break;
+      if (err) continue;
+      off_t o = off_t(q.off);
+      for (uint64_t left = len; left;) {
+        const ssize_t s = ::sendfile(c, fd, &o, size_t(std::min<uint64_t>(left, uint64_t(1) << 30)));
+        if (s < 0 && errno == EINTR) continue;
+        if (s <= 0) goto done;  // (the reader sees the span cut short and stops)
+        left -= uint64_t(s);
+      }
+      std::vector<Span> out;
+      {
+        std::lock_guard<std::mutex> g(mu_);
+        out = keep_locked(fd, q.off, len);
+      }
+      drop(out);
+    }
+  done:
+    ::close(c);
+  }
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::unordered_map<std::string, int> files_;  // readable path → descriptor (−1 until the first read)
+  std::deque<Span> win_;                        // spans read here whose pages stay cached, oldest first
+  uint64_t win_bytes_ = 0;
+  uint64_t reads_ = 0, dropped_ = 0;  // spans read here or sent; the count at the last whole-file drop
+};
+
+class SpanClient {
+ public:
+  static SpanClient& at(const std::string& addr) {
+    static SpanClient* s = new SpanClient(addr);
+    return *s;
+  }
+  void fetch(const std::string& path, uint64_t off, uint64_t len, uint8_t* dst) {
+    const int c = get();
+    const SpanReq q{kSpanMagic, uint32_t(path.size()), off, len};
+    SpanResp r{};
+    if (!send_all(c, &q, sizeof q) || !send_all(c, path.data(), path.size()) || !recv_all(c, &r, sizeof r) ||
+        r.magic != kSpanMagic)
+      qlog::fail("weights", "%s: the read from %s broke off (the other rank stopped?)", path.c_str(), addr_.c_str());
+    if (r.err || r.len != len)
+      qlog::fail("weights", "%s @%llu+%llu on %s: %s", path.c_str(), (unsigned long long)off, (unsigned long long)len,
+                 addr_.c_str(),
+                 r.err == kSpanUnknown ? "not in a tensor table there (the same checkpoint and table on both?)"
+                 : r.err == kSpanOpen  ? "cannot open it there"
+                                       : "beyond the file there (another checkpoint at that path?)");
+    if (!recv_all(c, dst, len))
+      qlog::fail("weights", "%s: the read from %s broke off (the other rank stopped?)", path.c_str(), addr_.c_str());
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      idle_.push_back(c);
+      used_++;
+    }
+    cv_.notify_all();
+  }
+
+ private:
+  explicit SpanClient(const std::string& addr) : addr_(addr), sa_(span_addr(addr, PLUS_ENV("WEIGHTS_FROM"))) {
+    // 2 s after the last read: the connections closed (the other side's threads end with them); a later read
+    // connects again. Then it waits for the next read with no timeout (no CPU)
+    std::thread([this] {
+      std::unique_lock<std::mutex> g(mu_);
+      for (;;) {
+        cv_.wait(g, [&] { return used_ != closed_at_; });
+        const uint64_t n = used_;
+        if (cv_.wait_for(g, std::chrono::seconds(2), [&] { return used_ != n; })) continue;
+        for (int c : idle_) ::close(c);
+        idle_.clear();
+        closed_at_ = n;
+      }
+    }).detach();
+  }
+  int get() {  // an idle connection, else a new one (one per loading thread)
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      if (!idle_.empty()) {
+        const int c = idle_.back();
+        idle_.pop_back();
+        return c;
+      }
+    }
+    // the first connection waits for the other rank (it may still be building the engine); later ones briefly
+    const auto t0 = std::chrono::steady_clock::now();
+    auto said = t0;
+    for (;;) {
+      const int c = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      if (c >= 0 && ::connect(c, reinterpret_cast<const sockaddr*>(&sa_), sizeof sa_) == 0) {
+        const int one = 1;
+        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        if (!reached_.exchange(true))
+          qlog::info("weights", "no checkpoint here · reading this rank's part from %s (cluster.weights_on)", addr_.c_str());
+        return c;
+      }
+      const int e = errno;
+      if (c >= 0) ::close(c);
+      const auto now = std::chrono::steady_clock::now();
+      if (now - t0 > (reached_ ? std::chrono::seconds(20) : std::chrono::seconds(1800)))
+        qlog::fail("weights", "cannot reach %s for the checkpoint: %s", addr_.c_str(), std::strerror(e));
+      if (!reached_ && now - said > std::chrono::seconds(60)) {
+        said = now;
+        qlog::info("weights", "waiting for the rank with the checkpoint at %s", addr_.c_str());
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+  }
+  const std::string addr_;
+  const sockaddr_in sa_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::vector<int> idle_;
+  uint64_t used_ = 0, closed_at_ = 0;  // reads done; the count when the idle connections were last closed
+  std::atomic<bool> reached_{false};
+};
+const char* link_from() {
+  const char* e = std::getenv(PLUS_ENV("WEIGHTS_FROM"));
+  return e && *e ? e : nullptr;
+}
+}  // namespace
 
 static std::vector<std::string> split(const std::string& s, char d) {
   std::vector<std::string> r;
@@ -45,19 +346,32 @@ Weights::Weights(const std::string& model_dir, const std::string& table_tsv, int
   };
   int c_name = col("name"), c_file = col("file"), c_off = col("offset"), c_nb = col("nbytes"), c_dt = col("dtype"),
       c_sh = col("shape"), c_tp = col("tp"), c_bl = col("block"), c_pa = col("part");
+  std::vector<std::string> skipped;  // files of rows the loader skips (served too: e.g. a tower the server reads itself)
   while (std::getline(f, line)) {
     auto v = split(line, '\t');
-    if (v[c_tp] == "skip") continue;
+    if (v[c_tp] == "skip") {
+      skipped.push_back(v[c_file]);
+      continue;
+    }
     TensorInfo ti{v[c_file], v[c_dt], v[c_tp], v[c_bl], v[c_pa], std::stoull(v[c_off]), std::stoull(v[c_nb]), {}};
     if (v[c_sh] != "-") for (auto& d : split(v[c_sh], 'x')) ti.shape.push_back(std::stoll(d));
     if (ti.tp == "-") qlog::fail("weights", "tp column is empty — rebuild the table with tools/tensor_table.py");
     t_.emplace(v[c_name], std::move(ti));
+  }
+  if (const char* e = link_from()) {  // no checkpoint here: spans over the link
+    from_ = e;
+    return;
   }
   for (auto& [n, ti] : t_) {
     if (fds_.count(ti.file)) continue;
     int fd = open((dir_ + "/" + ti.file).c_str(), O_RDONLY);
     if (fd < 0) qlog::fail("weights", "cannot open: %s", ti.file.c_str());
     fds_[ti.file] = fd;
+  }
+  if (const char* e = std::getenv(PLUS_ENV("WEIGHTS_SERVE")); e && *e) {  // and the other rank reads from here
+    std::vector<std::string> files = skipped;
+    for (auto& [f, fd] : fds_) files.push_back(f);
+    SpanServer::at(e).add(dir_, files);
   }
   drop_cache();  // start from an empty page cache for the shard files (left by earlier readers)
 }
@@ -66,6 +380,7 @@ int load_threads() { return std::max(1, std::min<int>(16, std::thread::hardware_
 
 void Weights::drop_cache() const {
   for (auto& [f, fd] : fds_) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  if (SpanServer* sv = SpanServer::running()) sv->drop_all();  // (and the pages kept for the other rank)
 }
 
 Weights::~Weights() {
@@ -284,7 +599,6 @@ constexpr uint64_t kPiece = uint64_t(8) << 20;  // largest single pread
 constexpr uint64_t kSmall = uint64_t(1) << 20;  // extents below this are grouped into spans
 constexpr uint64_t kGap = uint64_t(64) << 10;   // largest hole read through inside a span (readahead reads it anyway)
 struct Unit {
-  int fd;
   uint64_t off, len;  // absolute file span
   uint8_t* direct;    // destination of the whole span, or null
   uint8_t* base;      // slice destination (scatter; csf: the job's dst)
@@ -300,17 +614,26 @@ void pread_full(int fd, uint8_t* dst, uint64_t len, uint64_t off, const std::str
 }
 }  // namespace
 
+void Weights::span(const std::string& file, uint8_t* dst, uint64_t len, uint64_t off) const {
+  if (!from_.empty()) return SpanClient::at(from_).fetch(dir_ + "/" + file, off, len, dst);
+  const int fd = fds_.at(file);
+  pread_full(fd, dst, len, off, file);
+  // drop what was just read from the page cache (no root needed: tens of GB of cached shard pages crowd the memory the
+  // engine allocates next) — on the node serving the other rank a while later, its window (that rank reads it too)
+  if (SpanServer* sv = SpanServer::running()) sv->keep(dir_ + "/" + file, off, len);
+  else posix_fadvise(fd, off, len, POSIX_FADV_DONTNEED);
+}
+
 uint64_t Weights::read_many(const std::vector<Job>& jobs) const {
   std::vector<Unit> units;
   std::vector<const std::string*> ufile;
   for (auto& j : jobs) {
     const auto& ti = info(j.name);
     if (is_csf(ti.tp)) {
-      units.push_back({-1, 0, 0, nullptr, static_cast<uint8_t*>(j.dst), {}, &j.name});
+      units.push_back({0, 0, nullptr, static_cast<uint8_t*>(j.dst), {}, &j.name});
       ufile.push_back(&ti.file);
       continue;
     }
-    const int fd = fds_.at(ti.file);
     auto ex = extents(j.name);
     std::sort(ex.begin(), ex.end(), [](auto& a, auto& b) { return a.src < b.src; });
     uint8_t* dst = static_cast<uint8_t*>(j.dst);
@@ -318,7 +641,7 @@ uint64_t Weights::read_many(const std::vector<Job>& jobs) const {
       if (ex[i].len >= kSmall) {  // big extent: direct pieces
         for (uint64_t a = 0; a < ex[i].len; a += kPiece) {
           const uint64_t n = std::min(kPiece, ex[i].len - a);
-          units.push_back({fd, ti.offset + ex[i].src + a, n, dst + ex[i].dst + a, nullptr, {}});
+          units.push_back({ti.offset + ex[i].src + a, n, dst + ex[i].dst + a, nullptr, {}});
           ufile.push_back(&ti.file);
         }
         i++;
@@ -330,9 +653,9 @@ uint64_t Weights::read_many(const std::vector<Job>& jobs) const {
         k++;
       const uint64_t s0 = ex[i].src, s1 = ex[k - 1].src + ex[k - 1].len;
       if (k == i + 1) {
-        units.push_back({fd, ti.offset + s0, s1 - s0, dst + ex[i].dst, nullptr, {}});
+        units.push_back({ti.offset + s0, s1 - s0, dst + ex[i].dst, nullptr, {}});
       } else {
-        Unit u{fd, ti.offset + s0, s1 - s0, nullptr, dst, {}};
+        Unit u{ti.offset + s0, s1 - s0, nullptr, dst, {}};
         for (size_t m = i; m < k; m++) u.ex.push_back({ex[m].src - s0, ex[m].len, ex[m].dst});
         units.push_back(std::move(u));
       }
@@ -354,15 +677,12 @@ uint64_t Weights::read_many(const std::vector<Job>& jobs) const {
         continue;
       }
       if (u.direct) {
-        pread_full(u.fd, u.direct, u.len, u.off, *ufile[i]);
+        span(*ufile[i], u.direct, u.len, u.off);
       } else {
         buf.resize(u.len);
-        pread_full(u.fd, buf.data(), u.len, u.off, *ufile[i]);
+        span(*ufile[i], buf.data(), u.len, u.off);
         for (auto& x : u.ex) std::memcpy(u.base + x.dst, buf.data() + x.src, x.len);
       }
-      // drop what was just read from the page cache (no root needed): on GB10 the GPU driver allocates from free
-      // pages, and tens of GB of cached shard pages can stall cudaMalloc
-      posix_fadvise(u.fd, u.off, u.len, POSIX_FADV_DONTNEED);
       bytes += u.len;
     }
   };
@@ -382,9 +702,7 @@ void Weights::read(const std::string& name, void* dst) const { read_many({{name,
 std::vector<uint8_t> Weights::raw(const std::string& name) const {
   const auto& ti = info(name);
   std::vector<uint8_t> b(ti.nbytes);
-  const int fd = fds_.at(ti.file);
-  pread_full(fd, b.data(), ti.nbytes, ti.offset, ti.file);
-  posix_fadvise(fd, ti.offset, ti.nbytes, POSIX_FADV_DONTNEED);
+  span(ti.file, b.data(), ti.nbytes, ti.offset);
   return b;
 }
 
@@ -393,6 +711,16 @@ std::vector<uint8_t> Weights::slice(const std::string& name, std::vector<int64_t
   if (!out.empty()) read(name, out.data());
   if (shape_out) *shape_out = local_shape(name);
   return out;
+}
+
+bool weights_from_link() { return link_from() != nullptr; }
+
+void weights_read(const std::string& path, void* dst, uint64_t len, uint64_t off) {
+  if (const char* e = link_from()) return SpanClient::at(e).fetch(path, off, len, static_cast<uint8_t*>(dst));
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) qlog::fail("weights", "cannot open: %s", path.c_str());
+  pread_full(fd, static_cast<uint8_t*>(dst), len, off, path);
+  ::close(fd);
 }
 
 }  // namespace PLUS_NS
