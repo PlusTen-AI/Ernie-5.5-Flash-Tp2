@@ -140,7 +140,7 @@ void Caches::ready(cudaStream_t s) {
       std::vector<const uint8_t*> t(size_t(S_) * k.npages, nullptr);
       for (int sl = 0; sl < S_; sl++)
         for (int g = 0; g < k.npages; g++)
-          if (g % k.split == rank_) t[size_t(sl) * k.npages + g] = base(k, L) + size_t(k.stride) * sl + size_t(g / k.split) * pb;
+          if (g % k.split == rank_ % k.split) t[size_t(sl) * k.npages + g] = base(k, L) + size_t(k.stride) * sl + size_t(g / k.split) * pb;
       const uint8_t** d = nullptr;
       CUDA_CHECK(cudaMalloc(&d, t.size() * sizeof(void*)));
       CUDA_CHECK(cudaMemcpyAsync(d, t.data(), t.size() * sizeof(void*), cudaMemcpyHostToDevice, s));
@@ -164,7 +164,7 @@ PageView Caches::pages(int kind, int layer) const {
   const Kind& k = k_.at(kind);
   if (k.state || !k.page_rows || layer < 0 || layer >= k.layers)
     qlog::fail("cache", "page view %s layer %d", k.name.c_str(), layer);
-  return PageView{k.table[layer], k.npages, k.page_rows, int(k.row), k.ratio, k.split, rank_,
+  return PageView{k.table[layer], k.npages, k.page_rows, int(k.row), k.ratio, k.split, rank_ % k.split,
                   (long long)k.page_rows * (long long)k.row};
 }
 uint8_t* Caches::row_at(int kind, int layer, int slot, long p) const {
@@ -174,7 +174,7 @@ uint8_t* Caches::row_at(int kind, int layer, int slot, long p) const {
   uint8_t* b = base(k, layer) + size_t(k.stride) * slot;
   if (!k.page_rows) return b + size_t(e) * k.row;
   const long g = e / k.page_rows;
-  if (g % k.split != rank_) return nullptr;
+  if (g % k.split != rank_ % k.split) return nullptr;
   return b + size_t(g / k.split) * k.page_rows * k.row + size_t(e % k.page_rows) * k.row;
 }
 uint8_t* Caches::open_at(const Kind& k, int layer, int slot, long q) const {
@@ -182,7 +182,7 @@ uint8_t* Caches::open_at(const Kind& k, int layer, int slot, long q) const {
   uint8_t* b = base(k, layer) + size_t(k.stride) * slot;
   if (!k.page_rows) return b + size_t(e) * k.row;
   const long g = e / k.page_rows;
-  return g % k.split == rank_ ? b + size_t(g / k.split) * k.page_rows * k.row : nullptr;
+  return g % k.split == rank_ % k.split ? b + size_t(g / k.split) * k.page_rows * k.row : nullptr;
 }
 StateView Caches::state(int kind, int layer) const {
   const Kind& k = k_.at(kind);

@@ -36,7 +36,10 @@ fewest tokens left first) — it gets its first token after at most the chunk ru
 take turns, one chunk each (the one served longest ago first). One screen line per finished request.
 Thinking: a budget (server setting or the request's) and the loop guard close the thinking by putting </think> in
 place of the next token (it has not run yet, so nothing else changes). tool_choice required / named: the call's
-opening tokens follow </think> at once (thinking on) or end the prompt (thinking off).
+opening tokens follow </think> at once (thinking on) or end the prompt (thinking off). A reply that opens its own blocks
+(MODEL: chat.think_open, e.g. a message header before its thinking block) counts only inside its thinking blocks; with
+MODEL: chat.think_answer, a thinking the server closed (or whose budget is spent) is not opened again — the opener of
+another thinking block becomes the answer block's (else the model thinks on in a new block past the budget).
 
 Draft rounds (decode.draft; block = the model's drafts a round, server/model.py DRAFTS): the decode step is
 a speculative round over every decoding sequence — the drafts for each (made at the end of the previous round) are
@@ -299,6 +302,7 @@ class Req:
         # answer at once), tokens emitted while thinking, the last LOOP_SPAN of them (loop guard), why the server
         # closed the thinking (if it did)
         self.thinking, self.budget, self.n_think, self.forced = False, None, 0, None
+        self.think_pre = True  # (Scheduler.think_open set: before a thinking block — its tokens are not counted)
         self.tail = collections.deque(maxlen=LOOP_SPAN)
         # runs[p]: how many thinking tokens in a row (ending at the newest) equal the one p before them — looping() /
         # loop_room() from these are the module functions over the tail, without scanning it
@@ -381,7 +385,8 @@ class Scheduler:
 
     def __init__(self, eng, eos, slots, ctx, chunk, think_end=None, loop_guard=True, block=0, kv=None,
                  checkpoints=128, checkpoint_every=8192, prefill_marks=False, copy=False, copy_rows=64, copy_match=8,
-                 vcost=None, decode_chunk=0, prob_drafts=False, msg_start=()):
+                 vcost=None, decode_chunk=0, prob_drafts=False, msg_start=(), think_open=None, think_other=(),
+                 think_answer=None):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
         # server.decode_chunk: prompt rows a prefill step reads while other requests decode (0: the whole chunk)
         self.dchunk = max(MIN_PIECE, decode_chunk) if 0 < decode_chunk < chunk else 0
@@ -390,6 +395,13 @@ class Scheduler:
         self._out, self._ev, self._lk, self._pusher = collections.deque(), threading.Event(), threading.Lock(), None
         self.kv = kv  # kvguard.KvGuard: pool admission and the memory watch (None: neither)
         self.think_end, self.loop_guard = think_end, loop_guard
+        # MODEL: a protocol whose reply opens its own blocks (chat.think_open; None: the reply starts inside the
+        # thinking): a thinking reply counts (budget, loop guard) only inside the blocks think_open opens; a block of
+        # another kind (chat.think_other) ends its thinking; a thinking block closed by think_end lets another follow
+        self.think_open, self.think_other = think_open, set(think_other or ())
+        # MODEL: (with think_open) the answer block's opener, put in place of a thinking block's opener once the
+        # server closed the thinking (budget, loop guard) or the budget is spent (None: another block may follow)
+        self.think_answer = think_answer if think_open is not None else None
         self.block = block  # draft tokens per round (0 = plain decoding; the engine's draft_init has run)
         self.vc = vcost if block else None  # P230 verify_cost: a VerifyCost (None: every draft verified)
         self.peek = getattr(eng, "eng", eng)  # reads that change nothing (the drafts) skip the command link
@@ -758,10 +770,30 @@ class Scheduler:
             r.slot.hist.append(r.last)
             self._deliver(r, t)
 
+    def _no_reopen(self, r):
+        """r may not open another thinking block (think_answer set): the server closed its thinking or its budget is
+        spent."""
+        return self.think_answer is not None and bool(
+            r.forced or (r.thinking and r.budget is not None and r.n_think >= r.budget))
+
     def _think(self, r, t):
         """Thinking budget / loop guard: t, or </think> in its place."""
+        if t == self.think_open and self._no_reopen(r):  # (think_answer) the answer block's opener instead
+            if r.thinking:
+                r.thinking, r.forced = False, r.forced or "budget"
+            return self.think_answer
         if r.thinking and self.think_end is not None:
-            if t == self.think_end:
+            if self.think_open is not None and r.think_pre:  # between blocks: only a thinking block counts
+                if t == self.think_open:
+                    r.think_pre = False
+                elif t in self.think_other:
+                    r.thinking = False
+            elif t == self.think_end:
+                if self.think_open is None:
+                    r.thinking = False
+                else:
+                    r.think_pre = True
+            elif t in self.think_other:  # (a block of another kind opened inside an unclosed thinking block)
                 r.thinking = False
             else:
                 r.n_think += 1
@@ -817,8 +849,9 @@ class Scheduler:
             if self.loop_guard:
                 cap = min(cap, r.loop_room())
         end = self.think_end if r.force and r.thinking else None
+        reopen = self.think_open if self._no_reopen(r) else None  # (a draft that would be replaced: the round's last)
         for i, d in enumerate(drafts[:cap - 1]):
-            if d in self.eos or d == r.stop_tok or d == end:
+            if d in self.eos or d == r.stop_tok or d == end or d == reopen:
                 return i + 1
         return cap
 

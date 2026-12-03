@@ -218,6 +218,11 @@ Comm::Comm(const Topo& t, size_t staging) : rank_(t.rank), world_(t.world) {
     recv_all(fd, &id, sizeof id);
     close(fd);
   }
+  // NCCL carries only small calls while P001 rdma_ar is on (the all-reduces and row gathers go over RDMA; NCCL: the
+  // start's small gathers, an odd-sized all-gather). Its default 64 channels, connected at init, take ~2 GiB a rank
+  // (pinned host 1.15, device 0.4, heap 0.35 — measured 12-03 on Inkling, NCCL 2.30, two rails); 2 channels ~0.6 GiB.
+  // Two ranks' sums (a + b) are the same whatever the channels. A NCCL_MAX_NCHANNELS already set wins.
+  if (patch::on(patch::rdma_ar)) setenv("NCCL_MAX_NCHANNELS", "2", 0);
   NCCL_CHECK(ncclCommInitRank(&nc_, world_, id, rank));
   ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   qlog::ok("comm", "rank%d · NCCL TP%d · %s:%d · %.0f ms", rank, world_, head_ip.c_str(), port, ms);

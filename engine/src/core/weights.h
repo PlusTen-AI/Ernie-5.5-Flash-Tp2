@@ -22,6 +22,7 @@
 // of its tables' files there, XX_WEIGHTS_SERVE; weights.cc). Every read below is the same either way.
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -79,6 +80,11 @@ class Weights {
   std::unordered_map<std::string, int> fds_;  // (empty when from_ is set)
   std::string from_;                          // XX_WEIGHTS_FROM: the node with the checkpoint, ip:port
 };
+
+// The load's end (after the last read): the shard files' readahead pages dropped (drop_cache), the files closed and the
+// table freed (w is null after), and the loaders' freed host buffers (per-thread malloc arenas) given back to the
+// system (malloc_trim) — GB10: device allocations come out of the same memory.
+void weights_done(std::unique_ptr<Weights>& w);
 
 // Threads for loading (reads, host-side layout): the CPU's, at most 16. One stream reads NVMe at ~1.5 GB/s, 16 at ~5.
 int load_threads();

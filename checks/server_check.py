@@ -52,6 +52,9 @@ import zlib
 #   REUSE_SHORT: how many rows of the first turn's prompt a next turn (the reply sent back) may read again — 1 when the
 #     template renders the earlier reply otherwise than it was generated (P146's checkpoint before a prompt's last row),
 #     0 when it keeps the reply as generated (the history continues past the prompt's end).
+#   ANSWER_FRAME: the tokens a plain answer generates beside its text and its end token, hidden by the parser — usage
+#     counts them (vLLM counts every generated token); 0 when the generation prompt opens the answer (default), e.g.
+#     3 for Inkling-2's <|message_model|> <|content_text|> … <|end_message|> (then <|content_model_end_sampling|>).
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server"))
 try:
     import model as _model
@@ -61,6 +64,7 @@ MEDIA = tuple(getattr(_model, "MEDIA", ()))
 IMAGE_ROWS = int(getattr(_model, "IMAGE_ROWS", 0))
 THINK_OFF = tuple(getattr(_model, "THINK_OFF", ()))
 REUSE_SHORT = int(getattr(_model, "REUSE_SHORT", 1))
+ANSWER_FRAME = int(getattr(_model, "ANSWER_FRAME", 0))
 
 ap = argparse.ArgumentParser()
 ap.add_argument("url", nargs="?", default="http://127.0.0.1:8888/v1")
@@ -292,8 +296,9 @@ def api():
     c, j = ask([{"role": "user", "content": "Say OK."}], temperature=0, max_tokens=20)
     txt = j["choices"][0]["message"]["content"]
     c2, j2 = call("/tokenize", {"prompt": txt})
-    say(j["usage"]["completion_tokens"] == j2.get("count", -2) + 1, "usage eos",
-        f"{txt!r}: completion_tokens {j['usage']['completion_tokens']} = {j2.get('count')} text tokens + end token")
+    fr = f" + {ANSWER_FRAME} framing" if ANSWER_FRAME else ""  # (MODEL: server/model.py ANSWER_FRAME)
+    say(j["usage"]["completion_tokens"] == j2.get("count", -2) + 1 + ANSWER_FRAME, "usage eos",
+        f"{txt!r}: completion_tokens {j['usage']['completion_tokens']} = {j2.get('count')} text tokens{fr} + end token")
 
     # endpoints
     c, j = call("/tokenize", {"prompt": "Hello world"})

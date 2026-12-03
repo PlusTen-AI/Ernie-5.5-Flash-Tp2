@@ -23,6 +23,13 @@ int make(int fmt, torch::Tensor w, torch::Tensor s, int k, int split, int pack12
                            split, pack12));
   return int(g_lin.size()) - 1;
 }
+// w bf16 [n, k] (cpu) → its NVFP4 copy (lin_make_nvfp4: draft weights, decode kernel only)
+int make_nvfp4(torch::Tensor w) {
+  TORCH_CHECK(w.device().is_cpu() && w.dtype() == torch::kBFloat16 && w.dim() == 2);
+  w = w.contiguous();
+  g_lin.push_back(lin_make_nvfp4(int(w.size(0)), int(w.size(1)), reinterpret_cast<const bf16*>(w.data_ptr())));
+  return int(g_lin.size()) - 1;
+}
 std::vector<int64_t> info(int h) {
   const Lin& L = g_lin.at(h);
   return {L.n, L.k, L.split, L.npad, L.w ? 1 : 0, L.pk ? 1 : 0};
@@ -72,6 +79,30 @@ std::vector<torch::Tensor> run(std::vector<int64_t> hs, torch::Tensor x, int M, 
   return y;
 }
 
+// the INT8 copy at any M (lin_forward_q8 / _f32; a tree whose linear has it)
+torch::Tensor run_q8(int64_t h, torch::Tensor x, int M, bool f32) {
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous());
+  auto y = outs({h}, x, M, f32)[0];
+  const bf16* xp = reinterpret_cast<const bf16*>(x.data_ptr());
+#if __has_include("kernels/linear/int8_copy.cuh")
+  if (f32) lin_forward_q8_f32(g_lin.at(h), xp, y.data_ptr<float>(), M, cur());
+  else lin_forward_q8(g_lin.at(h), xp, static_cast<bf16*>(y.data_ptr()), M, cur());
+#else
+  TORCH_CHECK(false, "this linear has no INT8 copy");
+#endif
+  return y;
+}
+
+// tests: the INT8 copy's prefill tile forced (lin_q8_tile: -1 = automatic; a tree whose linear has it)
+void q8_tile(int t) {
+#if __has_include("kernels/linear/int8_prefill.cuh")
+  lin_q8_tile(t);
+#else
+  (void)t;
+  TORCH_CHECK(false, "this linear has no INT8 prefill tiles");
+#endif
+}
+
 // ms per call: `iters` back-to-back calls between two events, call i on weight copy group i % groups (cold weights
 // when the groups exceed L2)
 double bench(std::vector<std::vector<int64_t>> groups, torch::Tensor x, int M, bool f32, int iters) {
@@ -98,8 +129,11 @@ double bench(std::vector<std::vector<int64_t>> groups, torch::Tensor x, int M, b
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("make", &make);
+  m.def("make_nvfp4", &make_nvfp4);
   m.def("info", &info);
   m.def("force", &force);
   m.def("run", &run);
+  m.def("run_q8", &run_q8);
+  m.def("q8_tile", &q8_tile);
   m.def("bench", &bench);
 }

@@ -278,6 +278,8 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_en
                   prefill_marks=bool(sv["prefill_marks"]), copy=COPY and settings.patch_on(eng, "copy_draft"),
                   copy_rows=dc["copy_rows"], copy_match=dc["copy_match"], decode_chunk=sv["decode_chunk"],
                   prob_drafts=bool(model.PROB_DRAFTS), msg_start=chat.msg_start,
+                  think_open=getattr(chat, "think_open", None), think_other=getattr(chat, "think_other", ()),
+                  think_answer=getattr(chat, "think_answer", None),
                   vcost=VerifyCost(BLOCK, dc["verify_ms"], dc["draft_ms"]) if BLOCK and settings.patch_on(eng, "verify_cost")
                   else None)
 SERVED = sv["served_name"] or names.SERVED  # the model name in the API (empty setting: plus.toml served)

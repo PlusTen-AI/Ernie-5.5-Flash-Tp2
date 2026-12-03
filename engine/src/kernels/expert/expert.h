@@ -5,8 +5,9 @@
 // over a 16-row pair tile's super-chunks, two in flight (chain.cuh) — × a format policy:
 //   fmt_nvfp4.cuh     NVFP4 W4A16: exact bf16 dequant (e2m1 · e4m3 · 2^k in bf16) for mma.m16n8k16, the pair layout
 //   fmt_nvfp4_a4.cuh  NVFP4 W4A4: mma kind::mxf4nvf4 on the same pair grid, activation quantization, compressed scales
-//   fmt_exl3.cuh      EXL3 (trellis, mul1 codebook): tile loads, exact fp16 decode into mma.m16n8k16 fragments, the
-//                     128-point Hadamard rotation of the activations and outputs
+//   fmt_exl3.cuh      EXL3 (trellis, mul1 or mcg codebook, K 2 / 3 / 3.5 / 4): tile loads, exact fp16 decode into
+//                     mma.m16n8k16 fragments, the 128-point Hadamard rotation of the activations and outputs, expert
+//                     groups (Grp: KT k tiles × a tile pair as one 16-byte load a lane)
 // The regime kernels around the chain (queues, routing, prefill tiles, combine) are the engine's.
 #pragma once
 #include <cstdint>

@@ -2,6 +2,11 @@
 #include "core/stage.h"
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <utility>
 
 #include "core/log.h"
 
@@ -52,6 +57,36 @@ std::vector<ProfLine> prof_take() {
     if (p[i].n) out.push_back(ProfLine{p[i].what, i, p[i].ms, p[i].n});
   p.assign(kProfLines, ProfEnt{});
   return out;
+}
+
+void LoadMem::mark(const char* stage) {
+  CUDA_CHECK(cudaDeviceSynchronize());
+  double m[6] = {};  // MemFree, Cached, Shmem, AnonPages, SUnreclaim, RssAnon (GiB)
+  auto read = [&m](const char* path, std::initializer_list<std::pair<const char*, int>> keys) {
+    FILE* f = std::fopen(path, "r");
+    if (!f) return;
+    char ln[256];
+    while (std::fgets(ln, sizeof ln, f))
+      for (auto& [k, i] : keys)
+        if (!std::strncmp(ln, k, std::strlen(k))) m[i] = std::atof(ln + std::strlen(k)) / 1048576.0;
+    std::fclose(f);
+  };
+  read("/proc/meminfo", {{"MemFree:", 0}, {"Cached:", 1}, {"Shmem:", 2}, {"AnonPages:", 3}, {"SUnreclaim:", 4}});
+  read("/proc/self/status", {{"RssAnon:", 5}});
+  v_.push_back({stage, -(m[0] + (m[1] - m[2]) + (m[3] - m[5])), m[2], m[5], m[4]});
+}
+
+void LoadMem::line(int rank) const {
+  if (v_.size() < 2) return;
+  std::string s;
+  char b[96];
+  for (size_t i = 1; i < v_.size(); i++) {
+    std::snprintf(b, sizeof b, "%s%s %.2f", i > 1 ? " · " : "", v_[i].what, v_[i].own - v_[i - 1].own);
+    s += b;
+  }
+  const Level &a = v_.front(), &z = v_.back();
+  qlog::info("mem", "rank%d · own GiB by stage: %s · total %.2f (pinned host %.2f, heap %.2f, kernel slab %.2f)", rank,
+             s.c_str(), z.own - a.own, z.shm - a.shm, z.anon - a.anon, z.slab - a.slab);
 }
 
 }  // namespace PLUS_NS

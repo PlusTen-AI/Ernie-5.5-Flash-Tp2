@@ -24,6 +24,9 @@ Scenes:
            media state cleared), feed before each chunk of a prompt with media (its slot), idle once a loop pass (work
            left keeps the loop from waiting); a second picture behind the same tokens is not reused past its first row;
            the drafter rounds by (sequences, depth) and the checkpoints saved over (kstats, ck_evicted) counted
+  sse      the HTTP side (server/app.py through stand-ins for fastapi and the chat module, draft rounds): a reply that
+           opens with two tokens the parser hides — with max_tokens 1 the stream still shows its first token (the role
+           chunk comes with it, not before the prefill; vLLM's), usage counts every generated token (vLLM's)
 Every scene also checks the fake engine's contract (positions, kinds, caps, pool books) and kvguard's throws == 0."""
 import os
 import random
@@ -461,9 +464,134 @@ def scene_media():
     check(a.fin == b.fin == c.fin == "length", f"finishes {a.fin} {b.fin} {c.fin}")
 
 
+def scene_sse():
+    """the stream's first chunk and usage on a reply whose first tokens the parser hides (Inkling-2's
+    <|message_model|> <|content_text|>): the role chunk comes with the first generated token; completion_tokens = every
+    generated token (hidden ones and the end token too), max_tokens counting them all"""
+    import asyncio
+    import importlib
+    import io
+    import json
+    HID = (8, 9)  # the reply's framing (ids < SPECIAL): the stand-in parser hides them
+
+    class Parser:
+        def __init__(self, *a, **kw):
+            pass
+
+        def feed(self, toks, final=False):
+            return [("content", f"{t} ") for t in toks if t not in HID]
+
+    class Chat:
+        defaults, prompt = {"temperature": 0.0, "top_k": -1, "top_p": 1.0}, []
+
+        def template_kwargs(self, b):
+            return {}
+
+        def render(self, msgs, tl, thinking, level, kw):
+            return types.SimpleNamespace(reasoning=False, media=())
+
+        def encode_chat(self, rd):
+            return list(self.prompt)
+
+    class FastAPI:
+        def __init__(self):
+            self.routes = {}
+
+        def post(self, path):
+            return lambda fn: self.routes.setdefault(path, fn)
+        get = post
+
+    class Resp:
+        def __init__(self, body=None, status_code=200, media_type=None):
+            self.body, self.status_code = body, status_code
+
+    class HttpReq:
+        def __init__(self, b):
+            self.b = json.dumps(b).encode()
+
+        async def body(self):
+            return self.b
+
+        async def is_disconnected(self):
+            return False
+
+    fa, far, cm = (types.ModuleType(n) for n in ("fastapi", "fastapi.responses", "chat"))
+    fa.FastAPI, fa.Request = FastAPI, object
+    far.JSONResponse = far.PlainTextResponse = far.StreamingResponse = Resp
+    cm.Detok, cm.Parser, cm.TemplateError = object, Parser, type("TemplateError", (Exception,), {})
+    cm.normalize_messages, cm.normalize_tools = (lambda m: m), (lambda t: None)
+    cm.thinking_mode = lambda b: (False, None)
+    stand = {"fastapi": fa, "fastapi.responses": far, "chat": cm, "app": None}
+    try:
+        import model  # noqa: F401  (an exported engine's server/model.py: stdlib; the plus tree's common/ has none)
+    except ImportError:
+        stand["model"] = types.ModuleType("model")
+    saved = {k: sys.modules.get(k) for k in stand}
+    sys.modules.update({k: v for k, v in stand.items() if v is not None})
+    sys.modules.pop("app", None)
+    try:
+        A = importlib.import_module("app")
+        A.open = lambda *a, **kw: io.StringIO()  # (build's timing log: /work/results/serve/timing.log)
+        R = Run(slots=1, block=4)
+        begin = R.eng.spec_begin
+
+        def slow_begin(*a):  # the first token comes 0.3 s after the request: a role chunk sent at once shows
+            time.sleep(0.3)
+            return begin(*a)
+        R.eng.spec_begin = slow_begin
+        reqs, submit = [], R.s.submit
+        R.s.submit = lambda r: (reqs.append(r), submit(r))[1]
+        ch = Chat()
+        app = A.build(ch, R.s, "fake/model", 8192)
+        body = text(5, 42)  # the answer's text: the model continues the prompt's copy (the induction rule)
+        ch.prompt = text(40, 41) + text(4, 43) + list(HID) + body + [EOS] + text(20, 44) + text(4, 43)
+
+        async def ask(mt, stream=True):
+            b = {"messages": [{"role": "user", "content": "x"}], "max_tokens": mt, "temperature": 0, "seed": 1,
+                 "stream": stream, "stream_options": {"include_usage": True}}
+            resp = await app.routes["/v1/chat/completions"](HttpReq(b))
+            if not stream:
+                return resp
+            out = []
+            async for line in resp.body:
+                if line.startswith("data: {"):
+                    out.append((time.time(), json.loads(line[6:])))
+            return out
+
+        async def main():
+            return await ask(1), await ask(50), await ask(50, stream=False)
+        one, full, whole = asyncio.run(main())
+        R.stop()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    for name, got, r, n, fin, txt in (("max_tokens 1", one, reqs[0], 1, "length", ""),
+                                      ("to its end", full, reqs[1], len(HID) + len(body) + 1, "stop",
+                                       "".join(f"{t} " for t in body))):
+        deltas = [c["choices"][0] for _, c in got if c["choices"]]
+        usage = next((c["usage"] for _, c in got if c.get("usage")), {})
+        t_role = next((t for t, c in got if c["choices"] and c["choices"][0]["delta"].get("role")), None)
+        check(deltas and deltas[0]["delta"] == {"role": "assistant", "content": ""},
+              f"{name}: the first chunk is not the role chunk: {deltas[:1]}")
+        check(t_role is not None and r.t_first is not None and t_role >= r.t_first,
+              f"{name}: the role chunk came {(t_role or 0) - (r.t_first or 0):+.3f} s from the first token (before it)")
+        check(sum(1 for d in deltas if "role" in d["delta"]) == 1, f"{name}: role chunks {deltas}")
+        check(deltas[-1]["finish_reason"] == fin and "".join(d["delta"].get("content") or "" for d in deltas) == txt,
+              f"{name}: finish {deltas[-1]['finish_reason']} (want {fin}), content "
+              f"{''.join(d['delta'].get('content') or '' for d in deltas)!r} (want {txt!r})")
+        check(usage.get("completion_tokens") == n, f"{name}: completion_tokens {usage.get('completion_tokens')}, want "
+                                                   f"{n} (every generated token: hidden, text, end)")
+    msg = whole["choices"][0]["message"]
+    check(msg["content"] == "".join(f"{t} " for t in body) and whole["usage"]["completion_tokens"] == len(HID) +
+          len(body) + 1, f"not streamed: content {msg['content']!r} · usage {whole['usage']}")
+
+
 SCENES = {"same": scene_same, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "drain": scene_drain, "world3": lambda: scene_world(3),
-          "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media}
+          "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "sse": scene_sse}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

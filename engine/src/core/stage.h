@@ -4,6 +4,7 @@
 //   stage's wall time (since the previous stage, synchronized) to a table by source line, which prof_take returns and
 //   clears. Lines are the caller's: a second source file adds an offset (e.g. + 4096) to keep its stages apart.
 // Code that changes its scheduling while stages synchronize (side streams, graphs) reads sync_mode().
+// LoadMem: the load's memory by stage — one [mem] line at the end of an engine's start.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -25,5 +26,24 @@ std::vector<ProfLine> prof_take();
 void chk_stage(cudaStream_t s, const char* what, int line);  // the stage `what` (source line) ends here
 void chk_begin(cudaStream_t s);                              // a step begins (mode 2: the clock starts)
 void chk_layer(int L);                                       // the layer named in a failure (−1: none)
+
+// The load's memory by stage. GB10: one memory — device allocations, pinned host buffers and the heap all come out of
+// MemFree. A stage's own GiB = the drop of MemFree + the page cache (Cached − Shmem: the shard reads' readahead,
+// reclaimable) + the other processes' anon pages (AnonPages − this process's RssAnon) — what this process took, whatever
+// else runs on the node; of it pinned host (Shmem), heap (RssAnon) and the kernel's slab for the driver's allocations
+// (SUnreclaim). (A stage's share is approximate — a large free may show in the next stage — the total is not.)
+// Usage: clear(), mark("start"), then mark(<stage>) at the end of each stage, line(rank) once at the end of the start.
+class LoadMem {
+ public:
+  void clear() { v_.clear(); }
+  // the levels after the device's work so far (cudaDeviceSynchronize); `stage` is kept by pointer (a literal)
+  void mark(const char* stage);
+  // [mem] rank<r> · own GiB by stage: <stage> <GiB> · … · total <GiB> (pinned host <GiB>, heap <GiB>, kernel slab <GiB>)
+  void line(int rank) const;
+
+ private:
+  struct Level { const char* what; double own, shm, anon, slab; };
+  std::vector<Level> v_;
+};
 
 }  // namespace PLUS_NS

@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/sendfile.h>
@@ -385,6 +386,12 @@ void Weights::drop_cache() const {
 
 Weights::~Weights() {
   for (auto& [k, fd] : fds_) close(fd);
+}
+
+void weights_done(std::unique_ptr<Weights>& w) {
+  if (w) w->drop_cache();
+  w.reset();
+  malloc_trim(0);
 }
 
 const TensorInfo& Weights::info(const std::string& name) const {

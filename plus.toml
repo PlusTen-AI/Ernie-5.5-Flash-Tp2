@@ -12,15 +12,17 @@ stem = "ernie55"                    # 0.7.0's public stem: owned_by ernie55-engi
 
 # the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
 # with — a plus commit or tag; "" = the tree's current common/ (a living engine)
-common = "common-1.3.1"
+common = "common-1.4.1"
 # model files that replace a common file of the same path — each one a reason
 overrides = [
 ]
 # common files this engine's repo does not have (tools/export.sh leaves them out): the tests of the kernel libraries
 # it does not build (idxsel, delta; their headers stay — common/engine/src/kernels) and the expert library's EXL3
-# policy (no EXL3 weights here)
+# policy with its test binding (no EXL3 weights here)
 omit = [
   "engine/src/kernels/expert/fmt_exl3.cuh",
+  "engine/tests/bind/exl3lib.cpp",
+  "engine/tests/bind/exl3lib_k.cu",
   "engine/tests/bind/idxsel.cpp",
   "engine/tests/bind/idxsel_k.cu",
   "engine/tests/test_delta.py",

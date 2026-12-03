@@ -97,6 +97,15 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   (`--prefill-at`, `--pf-rows`, `--lanes`, `--ab-pf`), wall and staged by stage group (`server/model.py` PROF_GROUPS).
 - `tools/tune.py`: after the patch screen, the same-bit tile table of the model's shapes (synthetic data, no weights,
   one GPU): `models/<m>/engine/src/model/tune_table.h`, read by the build (P900); a shape without a row keeps the rule.
+- `engine/tests/lib_check.py`: the common kernel libraries vs a pinned common revision, bit for bit, no weights (one
+  GPU): from any engine's dev export on the Mac, `python3 engine/tests/lib_check.py --agent <name> [--base common-1.3.1]`
+  writes `scratch/lib_check/<rev>` (the same engine on the base's common layer, this tree's `tests/bind` and `ext.py`
+  over it) and runs through `tools/agent.sh --gpu`: both builds, the same synthetic cases in each (fixed seeds) with the
+  common patches at their defaults and all off, a sha256 per case — linear (bf16, MXFP8 W8A16, P013 / P098 12-bit,
+  NVFP4, K splits, P114 pairs, P671 / P670 parts), the format GEMM (FP8 block, MXFP8 W8A8, e8b), idxsel, the EXL3 mul1
+  policy (K 3 / 3.5 / 4). Run it after a common kernel change, before a pinned engine moves its `common` pin; what it
+  does not run (the engines' MoE / latent / mHC / delta paths, sampling, TP2 comm, the frame) it prints with the test
+  that covers it, and paths new since the base as "new, no base".
 - `patch_check.py --base` keeps the `+name` entries of `XX_PATCHES` (a base with a by-design change switched on).
 - `engine/tests/patch_screen.py`: a new model's (or a changed library's) runtime patches in one TP2 process, one load,
   ~20 min: `XX_TREE=<t> XX_GPU_LOCK=1 tools/tp2.sh screen python3 engine/tests/patch_screen.py`. Each patch not in
@@ -133,3 +142,11 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   before the bench to catch server gaps, and quote it only when no bench ran on the final tree (say which).
 - Floors and knockouts before building, and no profiler counters in the dev containers: see `docs/ladder.md`
   (repeated lessons).
+- A PDL-launched kernel may start before its predecessor's writes land: it reads a predecessor's output only after
+  `griddepcontrol.wait` (a non-PDL predecessor, e.g. a cluster kernel, included). A bitwise on / off test does not
+  catch the race (timing-dependent): review every PDL patch's reads by hand. Inkling 12-03: the drafter's put read the
+  sampler's probability early on one rank → different draft counts → different verify rows → both ranks spun in the
+  all-reduce.
+- Every decision that sizes a collective (draft count, verify rows, a lane split, a skip) is taken from values both
+  ranks hold bit-identically (gathered), or on rank 0 and sent — never from a rank-local value, however equal it
+  should be.

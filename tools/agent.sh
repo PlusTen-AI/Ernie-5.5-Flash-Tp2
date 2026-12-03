@@ -19,7 +19,9 @@ if [ "${1:-}" = --clean ]; then
   on A "rm -rf ${D:?}" && on B "rm -rf ${D:?}" && ok agent "removed $D on $HN · $WN"
   exit
 fi
-lock=""; [ "${1:-}" = --gpu ] && { lock="flock $WORK/cache/gpu.lock"; shift; }
+# --gpu (a timed run): the GPU lock and the node's gpu.share exclusive — no build (gpu.share shared) runs beside a
+# measurement on that node (compiles took CPU and memory bandwidth from timed runs: noisy ms)
+lock=""; [ "${1:-}" = --gpu ] && { lock="flock $WORK/cache/gpu.lock flock -x $WORK/cache/gpu.share"; shift; }
 [ $# -gt 0 ] || bad agent "no command"
 X=(--exclude .git --exclude .claude --exclude .venv --exclude '__pycache__' --exclude .DS_Store --exclude /ref
    --exclude /results --exclude /.work --exclude build --exclude CLAUDE.md --exclude tools/site.local.sh)
@@ -42,7 +44,7 @@ if [ "$node" != any ]; then run "$node" "$lock"; exit; fi
 # any: take the first free GPU lock (flock -n exits 75 when the lock is held), B first; poll every 10 s
 while :; do
   for nd in B A; do
-    run "$nd" "flock -n -E 75 $WORK/cache/gpu.lock"; rc=$?
+    run "$nd" "flock -n -E 75 $WORK/cache/gpu.lock flock -x $WORK/cache/gpu.share"; rc=$?
     [ $rc = 75 ] || exit $rc
   done
   sleep 10

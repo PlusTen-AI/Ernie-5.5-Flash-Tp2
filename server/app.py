@@ -1,12 +1,15 @@
 """OpenAI-compatible HTTP front (rank 0), shaped like vLLM's: /v1/models, /v1/chat/completions, /v1/completions,
 /health. Sampling: request value → generation_config default → OpenAI default (vLLM's priority). Streaming is SSE with
-reasoning_content / content / tool_calls deltas; `stream_options.include_usage` adds a usage chunk; usage carries
-prompt_tokens_details.cached_tokens (prefix reuse: the prompt tokens not read again — a slot's history continued, or a
-prefix checkpoint restored). A dropped client cancels its request. Parameters the engine does not implement (logprobs,
-n > 1, guided decoding) are refused with 400 rather than silently ignored. Image / video parts (MODEL: when the model
-takes them — chat.encode_chat fetches, decodes and preprocesses a render's media) are encoded in worker threads, off
-the event loop: the other requests' streams go on meanwhile; a large body (media as data: URLs) is parsed in a thread
-too, and a prompt's template render and tokenization run in one prep thread."""
+reasoning_content / content / tool_calls deltas, opened by the role chunk when the first token is generated (vLLM's: with
+the engine's first output — not before the prefill; a reply whose first tokens the parser hides still marks its first
+token); `stream_options.include_usage` adds a usage chunk (completion_tokens = every generated token: hidden ones and
+the end token too, as vLLM); usage carries prompt_tokens_details.cached_tokens (prefix reuse: the prompt tokens not read
+again — a slot's history continued, or a prefix checkpoint restored). A dropped client cancels its request. Parameters
+the engine does not implement (logprobs, n > 1, guided decoding) are refused with 400 rather than silently ignored.
+Image / video parts (MODEL: when the model takes them — chat.encode_chat fetches, decodes and preprocesses a render's
+media) are encoded in worker threads, off the event loop: the other requests' streams go on meanwhile; a large body
+(media as data: URLs) is parsed in a thread too, and a prompt's template render and tokenization run in one prep
+thread."""
 import asyncio
 import functools
 import hmac
@@ -412,12 +415,15 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
         async def run():
             """→ events (kind, value) and the final finish reason / token count. Stop strings end the answer (not
             returned); the last len−1 characters of reasoning / content wait — a stop may span pieces."""
-            n = 0
+            n, started = 0, False
             par = Parser(chat, thinking, tl, tc == "none", max_calls=1 if one_call else None,
                          **({"stream": bool(b.get("stream"))} if PARSER_STREAM else {}))
             hold = max(len(s) for s in stops) - 1 if stops else 0
             held = {"reasoning": "", "content": ""}
             async for t, f in tokens(r, q, req):
+                if not started:  # the engine's first output: ("start", None) — the stream's role chunk goes now
+                    started = True
+                    yield ("start", None)
                 n += len(t)
                 evs = par.feed(t, final=f or False)  # (the finish reason: "length" tells a cut-off reply)
                 if stops:
@@ -449,7 +455,6 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
             inc = (b.get("stream_options") or {}).get("include_usage", False)
 
             async def sse():
-                yield f"data: {json.dumps(chunk({'role': 'assistant', 'content': ''}))}\n\n"
                 try:
                     async for x in sse_events():
                         yield x
@@ -460,7 +465,9 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
             async def sse_events():
                 ntool = 0
                 async for kind, v in run():
-                    if kind == "reasoning":
+                    if kind == "start":  # vLLM: the role chunk with the first generated token (one the parser hides too)
+                        yield f"data: {json.dumps(chunk({'role': 'assistant', 'content': ''}))}\n\n"
+                    elif kind == "reasoning":
                         if r.t_sse is None:
                             r.t_sse = time.time()
                             timing(r)

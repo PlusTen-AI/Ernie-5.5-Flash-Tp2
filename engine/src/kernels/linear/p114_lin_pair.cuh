@@ -260,9 +260,10 @@ void init() {
   CUDA_CHECK(cudaDeviceGetAttribute(&g_sms, cudaDevAttrMultiProcessorCount, dev));
 }
 
-// the decode format forward() reads L in at M ≤ 64: P013's 12-bit copy, or the bf16 copy; −1: neither (MXFP8, NVFP4)
+// the decode format forward() reads L in at M ≤ 64: P013's 12-bit copy, or the bf16 copy; −1: neither (MXFP8, NVFP4,
+// an INT8 copy: forward()'s own kernel)
 inline int fmt_of(const Lin& L) {
-  if (L.fmt != WMat::BF16) return -1;
+  if (L.fmt != WMat::BF16 || L.q8) return -1;
   if (L.pk && (!L.w || patch::on(patch::lin_pack12))) return kPack12;
   return L.w ? int(WMat::BF16) : -1;
 }

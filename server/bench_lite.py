@@ -3,7 +3,9 @@ Mirrors the bench's settings (llm docs bench §3–§4): thinking on (reasoning_
 sent (server defaults), seed 1 (1..n at once), answers run to their natural end (max_tokens cap 8192).
   decode 1 … 4 at once — context ≈ --ctx tokens (a fixed document + one question), decode tok/s per stream = completion
                           tokens after the first one / time after the first token; decode steps from /metrics
-  read                  — cold prompts of --read tokens, max_tokens 1 → prompt tokens / time to first token
+  read                  — cold prompts of --read tokens, max_tokens 1 → prompt tokens / time to first token (the first
+                          reasoning / content piece, or the reply's end when its token is one the parser hides — as
+                          the bench)
   next turn             — that conversation + ≈7K new tokens, max_tokens 1 → seconds to first token, reuse %
   together              — the bench's n at once (bench §4.1): n cold --read conversations read first (max_tokens 1), then
                           the same n written at once from the cache (seed 1..n); a reply that ends is replaced at once by
@@ -104,7 +106,10 @@ def stream(messages, max_tokens, seed, out, i):
             if piece and first is None:
                 first = time.time()
             txt += piece
-    out[i] = {"t0": t0, "first": first, "end": time.time(), "usage": usage, "chars": len(txt)}
+    end = time.time()
+    # a reply with no visible text (max_tokens 1 on a model whose reply opens with tokens the parser hides, e.g.
+    # Inkling-2's <|message_model|>): its first token came at its end — the bench's rule (llm bench speed.py chat)
+    out[i] = {"t0": t0, "first": first or end, "end": end, "usage": usage, "chars": len(txt)}
 
 
 def fitted(prompt_tokens, nonce, q):

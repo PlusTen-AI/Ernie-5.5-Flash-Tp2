@@ -1,5 +1,7 @@
 """Build/load test bindings: one torch extension per kernel family (tests/bind/<family>.cpp + engine/src/kernels/<family>.cu
-[+ extra sources]). Built inside the dev container; cache in /work/cache/ext (project). Compiler noise goes to the build log."""
+[+ extra sources]). Built inside the dev container; cache in /work/cache/ext (project). Compiler noise goes to the build log.
+Rebuilds follow what each object's compile read (ninja's deps log: -MMD / nvcc -MD); a file whose content changed since
+the last build gets the current time first, since the copies keep the Mac's times (_changed)."""
 import contextlib
 import io
 import os
@@ -16,6 +18,8 @@ CACHE = os.environ.get(nm.env("EXT_CACHE"), "/work/cache/ext")
 # the names the C++ reads (engine/src/core/names.h): the namespace, the environment prefix, patches.def's entry macro
 NAMES = [f"-DPLUS_NS={nm.SHORT}", f"-DPLUS_ENVP={nm.ENV}", f"-D{nm.ENV}_PATCH=PLUS_PATCH"]
 FLAGS = ["-O3", "--expt-relaxed-constexpr", "-gencode=arch=compute_121a,code=sm_121a", "-lineinfo", "-std=c++17"] + NAMES
+# where the reference writes prompts.json (MODEL: tools/ref): the tests' default is the first of these that exists
+REF_DIRS = ("/work/results/ref", "/work/ref")
 _mods = {}
 
 
@@ -57,11 +61,22 @@ def after_init(E, M, draft=True):
     return None
 
 
+def ref_path(path="", name="prompts.json"):
+    """path when given, else <dir>/name of the first REF_DIRS that has it (else the first: then ext.prompts takes the
+    model's PROMPTS_FALLBACK or says what is missing)."""
+    if path:
+        return path
+    return next((p for p in (os.path.join(d, name) for d in REF_DIRS) if os.path.exists(p)),
+                os.path.join(REF_DIRS[0], name))
+
+
 def prompts(path, names=("doc_long", "en_tools")):
-    """The test texts' token ids, one list per name: tools/ref's prompts.json ({name: ids}), or a file with one
-    "prompt_ids" list instead (MODEL: a reference without prompts.json — e.g. its dump's meta.json, passed as --prompts,
-    or server/model.py PROMPTS_FALLBACK when `path` is missing), which then stands for every name."""
+    """The test texts' token ids, one list per name: tools/ref's prompts.json ({name: ids}; path "" = ref_path's
+    default), or a file with one "prompt_ids" list instead (MODEL: a reference without prompts.json — e.g. its dump's
+    meta.json, passed as --prompts, or server/model.py PROMPTS_FALLBACK when `path` is missing), which then stands for
+    every name."""
     import json
+    path = ref_path(path)
     if not os.path.exists(path):
         import model
         fb = getattr(model, "PROMPTS_FALLBACK", "")
@@ -75,13 +90,36 @@ def prompts(path, names=("doc_long", "en_tools")):
     return [d[n] if n in d else d["prompt_ids"] for n in names]
 
 
+def _deps(family):
+    """The tree files the last build's compiles read (ninja's deps log through `ninja -n -t deps`: -n opens the logs
+    read-only), e.g. a header outside src/ and tests/bind/. [] before the first build or without ninja."""
+    import subprocess
+    d = os.path.join(CACHE, family)
+    if not os.path.exists(os.path.join(d, ".ninja_deps")):
+        return []
+    try:
+        out = subprocess.run(["ninja", "-n", "-t", "deps"], cwd=d, capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    tree = os.path.dirname(ROOT) + os.sep
+    return sorted({os.path.normpath(x) for x in (ln.strip() for ln in out.splitlines() if ln.startswith("    "))
+                   if os.path.normpath(x).startswith(tree)})
+
+
 def _inputs(family, sources=()):
-    """What a family's module is built from: its binding, its sources, every engine header and the bindings' headers
-    (tests/bind/*.h: iface_bind.h)."""
+    """What a family's module is built from: its binding, its sources, every file under src/ and tests/bind/ (headers,
+    patches.def: anything a compile may include) and any other tree file its last build's compiles read (_deps)."""
     import glob
-    return [os.path.join(ROOT, "tests", "bind", f"{family}.cpp")] + [os.path.join(ROOT, s) for s in sources] + \
-        sorted(f for p in ("*.h", "*.cuh") for f in glob.glob(os.path.join(ROOT, "src", "**", p), recursive=True)) + \
-        sorted(glob.glob(os.path.join(ROOT, "tests", "bind", "*.h")))
+    own = [os.path.join(ROOT, "tests", "bind", f"{family}.cpp")] + [os.path.join(ROOT, s) for s in sources]
+    tree = sorted(f for d in ("src", os.path.join("tests", "bind"))
+                  for f in glob.glob(os.path.join(ROOT, d, "**", "*"), recursive=True) if os.path.isfile(f))
+    out, seen = [], set()
+    for f in own + tree + _deps(family):
+        f = os.path.normpath(f)
+        if f not in seen and os.path.isfile(f):
+            seen.add(f)
+            out.append(f)
+    return out
 
 
 def _hashes(files):
@@ -95,8 +133,10 @@ def _hashes(files):
 
 def _changed(family, files):
     """The inputs whose content differs from the last build's (inputs.json beside the module; all of them when it is
-    missing). ninja rebuilds by modification time, and rsync keeps each file's time from the Mac, so a change older
-    than the last build would otherwise be skipped: these files get the current time before the build."""
+    missing). ninja rebuilds by modification time (each object after the files its compile read: the deps log), and
+    rsync keeps each file's time from the Mac, so a change older than the last build would otherwise be skipped: these
+    files get the current time before the build. A file the last build did not record (new, or not followed before) is
+    left to ninja's times: an object reads it only through a source or header that changed, which is touched."""
     import json
     try:
         with open(os.path.join(CACHE, family, "inputs.json")) as f:
@@ -104,7 +144,8 @@ def _changed(family, files):
     except (OSError, ValueError):
         old = None
     now = _hashes(files)
-    return [f for f in files if old is None or old.get(os.path.relpath(f, ROOT)) != now[os.path.relpath(f, ROOT)]], now
+    k = {f: os.path.relpath(f, ROOT) for f in files}
+    return [f for f in files if old is None or old.get(k[f], now[k[f]]) != now[k[f]]], now
 
 
 def stale(family, sources=()):

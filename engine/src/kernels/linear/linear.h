@@ -14,6 +14,17 @@
 // 12-bit copy (no bf16 copy: L.w == nullptr) and every M reads it — M ≤ 64 the decode kernel, M > 64 a tiled prefill
 // kernel that unpacks the same bf16 operands in registers (same MMAs, chains and split sums → every output bitwise the
 // bf16 copy's). With P098 on, a Lin that has both copies also takes that prefill kernel at M > 64.
+// INT8 weight-only copy (W8A16, a model setting, not a patch; int8_copy.cuh): a bf16 Lin uploaded with kInt8Both is also
+// quantized at load on the GPU — per row, groups of 32 consecutive k: scale = fp16(amax / 127) (rn), q = clamp(rint(w /
+// float(scale)), ±127) (half to even), amax 0 (or a scale that rounds to 0) → scale 0, q 0 — and the decode kernel reads
+// that copy at M ≤ 64: per group an fp32 MMA chain of x·q from 0 (two k16 steps), then acc = fma(chain, float(scale),
+// acc) over the groups in ascending k, K splits (fixed per shape) summed in order. kInt8Only keeps only the INT8 copy
+// (L.w == nullptr). Which copy a call reads is its LinCopy argument: kInt8 the INT8 copy at every M, kBf16 the bf16
+// values (bf16 copy, or its lossless 12-bit copy — same bits) at every M, kAuto (default) the INT8 copy when there is no
+// bf16 one or at M ≤ 64, else the bf16 copy. An engine with two copies passes the copy of the step kind (decode-kind
+// kInt8, prefill-kind kBf16), never kAuto: kAuto ties the copy to M. The INT8 copy at M > 64: a tiled GEMM
+// (int8_prefill.cuh) whose every output row is bitwise the decode kernel's (same operands, group chains, scaled adds
+// and split sums). K must be a multiple of 128.
 // Several checkpoint tensors can be fused along N at upload (vLLM's local output order):
 //   e.g. qkv = q_proj ‖ k_proj ‖ v_proj   ·  gate_up = gate_proj ‖ up_proj   (MODEL: the fusions this model uses)
 // Contract (all kernels in this engine): deterministic and batch-invariant — a row's result never depends on M or on
@@ -45,13 +56,24 @@ struct Lin {
   uint32_t* pk_x = nullptr;    // device: exceptions (kb, lane, slot, exact high byte), sorted per tile
   int pk_nx = 0;               // exceptions in pk_x
   bool dec12 = false;          // the 12-bit copy is for decode only — M > 64 reads the bf16 copy (not P098); set at load
+  // INT8 copy (kInt8Both / kInt8Only); null when not built. Per (16-row tile T, k32 block kb), as MXFP8: 512 B, lane (g,t)
+  // at lane·16 = [row 16T+g, k 32kb+8t … +7 | row 16T+g+8, same k]; scales 32 B, fp16 of row 16T+g at 4g, of row
+  // 16T+g+8 at 4g+2.
+  uint8_t* q8 = nullptr;   // device: npad · k bytes
+  uint8_t* q8s = nullptr;  // device: npad / 16 · k / 32 · 32 bytes
+  int split8 = 1;          // K splits of the INT8 copy (from the shape, like split)
 };
 
-// pack12 modes of lin_upload / lin_make (bf16 only): no 12-bit copy · both copies (P013) · the 12-bit copy only (P771 /
-// P098: the bf16 copy is never uploaded; every M reads the 12-bit one)
-enum : int { kPack12None = 0, kPack12Both = 1, kPack12Only = 2 };
+// second-copy modes of lin_upload / lin_make (bf16 only): no 12-bit copy · both copies (P013) · the 12-bit copy only (P771 /
+// P098: the bf16 copy is never uploaded; every M reads the 12-bit one) · INT8 copy + bf16 copy (decode / prefill) · the
+// INT8 copy only (every M)
+enum : int { kPack12None = 0, kPack12Both = 1, kPack12Only = 2, kInt8Both = 3, kInt8Only = 4 };
+// the copy a lin_forward call reads (a Lin with an INT8 copy): the INT8 copy · the bf16 values (bf16 or 12-bit copy) ·
+// automatic (the INT8 copy at M ≤ 64 or when it is the only one, else bf16). A copy the Lin does not have fails.
+enum class LinCopy : int { kAuto = 0, kBf16 = 1, kInt8 = 2 };
 // Upload this rank's slices of `names` (weights; for MXFP8 the matching `<name>_scale` = `...weight_scale` is used),
-// concatenated along N in the given order. pack12 (bf16 only): also build the P013 12-bit copy (checked bit-exact).
+// concatenated along N in the given order. pack12 (bf16 only): also build the P013 12-bit copy (checked bit-exact) or
+// the INT8 copy (quantized per row, so fusions along N are unchanged).
 Lin lin_upload(const Weights& W, const std::vector<std::string>& names, int pack12 = kPack12None);
 // Same from host row-major bytes: w [n,k] (e4m3 or bf16), s [n,k/32] ue8m0 (MXFP8). split 0 = chosen from the shape.
 Lin lin_make(int fmt, int n, int k, const uint8_t* w, const uint8_t* s, int split = 0, int pack12 = kPack12None);
@@ -63,8 +85,13 @@ void lin_free(Lin& L);
 
 // x [M, k] bf16 row-major, 16-byte aligned; M ≤ kMaxRows. No workspace or global state (split-K partials are reduced
 // inside a thread-block cluster), so calls may run concurrently on any streams.
-void lin_forward(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);    // y bf16 [M, n]
-void lin_forward_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s);  // y fp32 [M, n] (logits)
+// c: the copy (LinCopy; a Lin without an INT8 copy reads its one copy whatever c, except kInt8 → fail).
+void lin_forward(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s, LinCopy c = LinCopy::kAuto);  // y bf16 [M, n]
+void lin_forward_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s,
+                     LinCopy c = LinCopy::kAuto);  // y fp32 [M, n] (logits)
+// = lin_forward(…, LinCopy::kInt8): the INT8 copy at any M. M > 64 the tiled INT8 GEMM — every row's bits as at M ≤ 64.
+void lin_forward_q8(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);
+void lin_forward_q8_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s);
 // P114 lin_pair: two Lins on the same x (same K and split, e.g. P700's column halves) as one launch when the patch is
 // on and the shapes allow (M ≤ 32, P772 lin_small64: ≤ 64; one wave); otherwise lin_forward_f32(A), then
 // lin_forward_f32(B). Same bits.
@@ -79,6 +106,8 @@ void lin_forward_parts(const Lin* const* Ls, const bf16* const* xs, bf16* const*
 void lin_p004_tile(int t);
 // Tests only: force the P098 prefill tile (-1 = automatic, 0 = 128×128, 1 = 128×64).
 void lin_p098_tile(int t);
+// Tests only: force the INT8 copy's prefill tile (-1 = automatic, 0 = 128×128, 1 = 128×64, 2 = 128×64 deep; split-1 shapes).
+void lin_q8_tile(int t);
 // Tests only: P114 / P115 warps a CTA (0 = automatic; 1, 2, 4 forced — same bits).
 void lin_p114_warps(int w);
 

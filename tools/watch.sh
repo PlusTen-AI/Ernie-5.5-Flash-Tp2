@@ -6,7 +6,9 @@
 #                 still run later, with nobody reading it)
 #   STALE LOCK    an extension build lock (<work>/dev/<name>/ext/<module>/lock) older than 15 min: an interrupted build
 #                 left it and the next build of that module waits forever
-#   TP2 run       started / finished clean / FAILED? (errors in either rank's log, <work>/results/runs/tp2-*)
+#   TP2 run       started / finished clean / FAILED? (<work>/results/runs/tp2-*): clean = no failure line in either
+#                 rank's log and both ranks' containers exited 0 (the nodes' docker events: a script that stops with
+#                 a plain message, e.g. SystemExit, prints no failure line)
 #   LEFTOVER      a container of this project that exited or never started
 #   LOW MEMORY    MemAvailable < 5 GiB on a node
 #   LONG RUN      a container (not the dev server) up an hour or more
@@ -26,6 +28,24 @@ snap_cmd="ps -eo pid,etimes,args | grep -E '$P' | grep -v grep | grep -oE '^ *[0
   ps -eo etimes,args | grep 'flock $WORK/cache/gpu.share' | grep -v -- ' -s ' | grep -v grep | awk 'NR==1{print \"window\", int(\$1/60)}'"
 ev_cmd="docker events --since $SINCE --until 0s --filter event=start --filter label=project=$N_PROJECT --format '{{.Actor.Attributes.name}}'"
 held=0
+# a failure line in a rank's log: tracebacks, errors, red qlog lines (fail / bad: [cuda] … also without colour), …
+FAIL='Traceback|Error|error:|FAILED|Killed|OOM|out of memory|\[31m|\[cuda\]|timed out'
+# exits <run folder name> <end, epoch s>: each rank's container exit code — the last `die` of <stem>-tp2-<name> on its
+# node (A rank 0, B rank 1; tools/tp2.sh removes the containers, the daemon's events keep the codes) between the run's
+# start (the folder's time stamp, this Mac's clock) and its end (rank1.log written): "rank0 <code> rank1 <code>", ? when
+# the events no longer have it
+exits() {
+  local n t t0 c nd out=""
+  t=${1#tp2-}; n=${t%-*-*}; t=${t#"$n"-}
+  t0=$(date -j -f %Y%m%d-%H%M%S "$t" +%s 2>/dev/null || date -d "${t:0:8} ${t:9:2}:${t:11:2}:${t:13:2}" +%s 2>/dev/null)
+  for nd in A B; do
+    c=""
+    [ -n "$t0" ] && c=$(on $nd "docker events --since $t0 --until $(($2 + 2)) --filter event=die --filter label=project=$N_PROJECT --format '{{.Actor.Attributes.name}} {{.Actor.Attributes.exitCode}}'" 2>/dev/null |
+      awk -v c="$N_STEM-tp2-$n" '$1 == c {x = $2} END {print x}')
+    out="$out rank$([ $nd = A ] && echo 0 || echo 1) ${c:-?}"
+  done
+  echo "${out# }"
+}
 while true; do
   for nd in A B; do
     L=$([ $nd = A ] && echo "$HN" || echo "$WN")
@@ -64,12 +84,17 @@ while true; do
       # a run older than the watch is not announced (its result is read below once)
       [ "$(on A "stat -c %Y $d" 2>/dev/null || echo 0)" -ge "$SINCE" ] && echo "[watch] TP2 run started: $b"
     fi
-    r=$(on A "test -f $d/rank1.log && echo FIN; grep -hE 'Traceback|Error|error:|FAILED|Killed|OOM|out of memory|\[31m|timed out' $d/rank0.log $d/rank1.log 2>/dev/null | head -3" 2>/dev/null)
+    r=$(on A "test -f $d/rank1.log && echo FIN \$(stat -c %Y $d/rank1.log); grep -hE '$FAIL' $d/rank0.log $d/rank1.log 2>/dev/null | head -3" 2>/dev/null)
     if grep -q '^FIN' <<<"$r"; then
       echo "done-$b" >> "$S/seen"
       [ "$(on A "stat -c %Y $d" 2>/dev/null || echo 0)" -ge "$SINCE" ] || continue
       e=$(grep -v '^FIN' <<<"$r" | cut -c1-200 | tr '\n' ' ')
-      [ -n "$e" ] && echo "[watch] TP2 run FAILED? $b: $e" || echo "[watch] TP2 run finished clean: $b"
+      end=$(grep '^FIN' <<<"$r" | head -1 | awk '{print $2}')
+      x=$(exits "$b" "${end:-$(date +%s)}")
+      nz=$(grep -oE 'rank[01] [0-9]+' <<<"$x" | grep -v ' 0$' | sed 's/ / exit /' | tr '\n' ' ')
+      if [ -n "$e$nz" ]; then echo "[watch] TP2 run FAILED? $b: $nz$e"
+      elif [[ $x == *'?'* ]]; then echo "[watch] TP2 run finished, no failure line (exit codes not found: $x): $b"
+      else echo "[watch] TP2 run finished clean: $b"; fi
     fi
   done
   # repeats: container starts per agent / tree / node since SINCE (the trailing Mac pid stripped)

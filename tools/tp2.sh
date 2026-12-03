@@ -87,7 +87,7 @@ cmd="$(printf '%q ' "$@")"
 lk=""
 if [ "$(penv GPU_LOCK)" = 1 ]; then
   lk=/tmp/$N_STEM-tp2lk-$n-$$.pid
-  hold() { on "$1" "rm -f $lk; nohup flock $WORK/cache/gpu.lock bash -c 'echo \$\$ > $lk; exec sleep 14400' >/dev/null 2>&1 &
+  hold() { on "$1" "rm -f $lk; nohup flock $WORK/cache/gpu.lock flock -x $WORK/cache/gpu.share bash -c 'echo \$\$ > $lk; exec sleep 14400' >/dev/null 2>&1 &
     until test -s $lk; do sleep 2; done"; }
   release() { for x in A B; do on $x "test -s $lk && kill \$(cat $lk) 2>/dev/null; rm -f $lk"; done; }
   trap release EXIT; trap 'exit 130' INT TERM

@@ -94,6 +94,9 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
 - `run_graph`: builds the key (shape, switches, a hash of the active patches and env budgets), the part bounds
   (`parse_cuts`), and calls `GraphCache::run(key, nparts, cap, s, comm, eager, part)`.
 - the drafter's forward, and a `SpecTarget` for the round loop (below).
+- the load: `weights_done(w_)` (core/weights.h) after the last read — the shard pages dropped, the table freed, the
+  loaders' heap trimmed; a `LoadMem` (core/stage.h) marked at each load stage, its `[mem]` line at the end. A Lin with
+  two copies (kInt8Both) is read with the step kind's `LinCopy` (kernels/linear/linear.h), never `kAuto`.
 
 ## core/step.h
 - `Sides` — `init(main, nevents)`; `fork(t)`: t waits for what main queued; `mark(t, k)`; `wait(k)`; `join(t, k)`;
@@ -137,6 +140,8 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
 - `chk_stage(s, what, __LINE__)` after each stage (a second source file adds a line offset, e.g. 4096),
   `chk_begin(s)`, `chk_layer(L)`; `set_sync_mode(m)` (1 sync + name the failing stage, 2 also wall ms by line),
   `prof_take()`; `sync_mode()` turns the side streams and graphs off.
+- `LoadMem`: `clear()`, `mark("start")`, `mark(<stage>)` at each load stage's end, `line(rank)` → `[mem] rank<r> · own
+  GiB by stage: …` (device, pinned host, heap and the driver's slab, whatever else runs on the node).
 
 ## Writing a new model
 1. Weights + the op table per layer kind (core/program.h) with each op's reads / writes / rows / collective / weights;

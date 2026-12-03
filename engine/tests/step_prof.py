@@ -64,7 +64,8 @@ ap.add_argument("--rows", default=None, help="verify widths (default 1,2,4,6; th
 ap.add_argument("--reps", type=int, default=8)
 ap.add_argument("--model", default=f"/models/{names.CKPT}")
 ap.add_argument("--table", default="/work/cache/table.tsv")
-ap.add_argument("--prompts", default="/work/results/ref/prompts.json")  # (ext.prompts: or a json with prompt_ids)
+ap.add_argument("--prompts", default="", help="prompts.json, or a json with prompt_ids (default: the first of "
+                "/work/results/ref/prompts.json, /work/ref/prompts.json that exists)")
 ap.add_argument("--rank", type=int, required=True)
 ap.add_argument("--head-ip", required=True)
 ap.add_argument("--port", type=int, default=29611)

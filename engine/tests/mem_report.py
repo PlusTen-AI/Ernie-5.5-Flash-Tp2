@@ -15,8 +15,8 @@ host), this process's host RSS and the node's AnonPages (other processes on the 
 the change since the previous point: before init · after init (target weights, fixed per-slot
 state, workspaces) · after each of the model's init calls (server/model.py INIT_CALLS, then draft_init) · after the pool (P125 kv_pool_init as
 the server calls it: a warm-up of the serving paths, then the pool takes min MemFree of both nodes − --reserve) · after
-one prefill chunk and one verify-shaped step, and (ctx > 78K) a chunk at position 70,000 (nothing should be allocated
-any more) · after close (the engine destroyed, torch's cached blocks released: should be back at "before init"). With
+one prefill chunk and one verify-shaped step, and (ctx > 78K) a chunk at position 70,000 (slot 1 filled up to it in prompt
+chunks first; nothing should be allocated any more) · after close (the engine destroyed, torch's cached blocks released: should be back at "before init"). With
 P125 off (XX_PATCHES=-kv_pool): every slot's ctx positions at init, no pool point."""
 import argparse
 import os
@@ -36,7 +36,8 @@ ap.add_argument("--chunk", type=int, default=4096)
 ap.add_argument("--block", type=int, default=M.DRAFTS + 1, help="verify rows a slot (last + drafts): logit rows = slots × block")
 ap.add_argument("--model", default=f"/models/{names.CKPT}")
 ap.add_argument("--table", default="/work/cache/table.tsv")
-ap.add_argument("--prompts", default="/work/results/ref/prompts.json")
+ap.add_argument("--prompts", default="", help="prompts.json (default: the first of /work/results/ref/prompts.json, "
+                "/work/ref/prompts.json that exists)")
 ap.add_argument("--reserve", type=float, default=15.0, help="GiB kept free (server.memory_free_gib)")
 ap.add_argument("--free", type=float, default=118.0, help="table mode: GiB free on the node before start")
 ap.add_argument("--fixed", type=float, default=4.0,
@@ -140,10 +141,12 @@ E.reset(0)
 E.fill(iface.PROMPT, ids[:a.chunk], list(range(a.chunk)), [0], [0, a.chunk], [])
 E.step(iface.DECODE, ids[a.chunk:a.chunk + a.block], list(range(a.chunk, a.chunk + a.block)), [0], [0, a.block], True,
        [])  # (a verify width's rows on the decode path, all logits)
-if a.ctx > 70000 + a.chunk:  # a chunk at position 70,000 too (long-context paths; slot 1, history set)
+if a.ctx > 70000 + a.chunk:  # a chunk at position 70,000 too (long-context paths; slot 1)
+    far = (base * (70000 // len(base) + 2))[:70000 + a.chunk]
     E.reset(1)
-    E.set_history(1, 70000)
-    E.fill(iface.PROMPT, ids[:a.chunk], list(range(70000, 70000 + a.chunk)), [1], [0, a.chunk], [])
+    at = list(range(0, 70000, a.chunk)) + [70000]  # the history in prompt chunks up to it, as iface 1 fills (positions
+    for p, q in zip(at, at[1:] + [70000 + a.chunk]):  # from the slot's history; set_history may only rewind a slot)
+        E.fill(iface.PROMPT, far[p:q], list(range(p, q)), [1], [0, q - p], [])
 point("after steps")
 if pool:
     print(f"[mem] rank{a.rank} slot 0 holds {E.kv_held(0):,} chunks ({a.chunk + a.block:,} tokens, need "

@@ -11,7 +11,8 @@ Same calls in every run. Stages (the common ones; their sizes are SHAPE's, the m
   dec    slot 1: 12 greedy decode steps through step() (logits), then 4 through run() (greedy) → tokens
   r5     slot 1: one 5-row step, all logits · r16: slot 1 (10 rows) + slot 0 (6 rows) in one step, all logits (kind
          SHAPE verify: LAST, or VERIFY for a binding whose verify-shaped steps take the decode kernels by kind)
-  draft  greedy spec_begin + 3 spec_rounds on slot 1 (tokens, the last verify's logits), draft_at on slot 0 (MODEL:
+  draft  greedy spec_begin + 3 spec_rounds on slot 1 (tokens; the last verify's logits when the binding has the
+         optional spec_logits), draft_at on slot 0 (MODEL:
          when the binding has it)
   copy   a copy round of up to 20 tokens on slot 1 (VERIFY_ROWS − 1 when server/model.py caps a verify; P168
          copy_draft on), then two rounds
@@ -65,8 +66,10 @@ ap.add_argument("--cmp", default="")
 ap.add_argument("--out", default="/work/results/patch-check")
 ap.add_argument("--model", default=f"/models/{names.CKPT}")
 ap.add_argument("--table", default="/work/cache/table.tsv")
-ap.add_argument("--prompts", default="/work/results/ref/prompts.json")  # MODEL: tools/ref writes it (ext.prompts)
-ap.add_argument("--prompts-gen", default="/work/results/ref/prompts_gen.json")
+ap.add_argument("--prompts", default="", help="prompts.json (MODEL: tools/ref writes it; default: the first of "
+                "/work/results/ref/prompts.json, /work/ref/prompts.json that exists)")
+ap.add_argument("--prompts-gen", default="", help="default: prompts_gen.json in the first of /work/results/ref, "
+                "/work/ref that has it")
 ap.add_argument("--vcost", type=int, default=0)
 ap.add_argument("--vcost-only", action="store_true")
 if hook("args"):
@@ -85,6 +88,7 @@ if hook("patches"):
 import ext  # noqa: E402
 import torch  # noqa: E402
 
+a.prompts, a.prompts_gen = ext.ref_path(a.prompts), ext.ref_path(a.prompts_gen, "prompts_gen.json")
 R0 = a.rank == 0
 
 
@@ -266,7 +270,8 @@ def st_draft(R):
     for _ in range(3):
         out += E.spec_round([1], True, [])[0]
     res["draft_tokens"] = torch.tensor(out)
-    res["draft_logits"] = E.spec_logits().cpu()
+    if hasattr(E, "spec_logits"):  # optional in iface 1 (Inkling's binding has none: the tokens only)
+        res["draft_logits"] = E.spec_logits().cpu()
     if hasattr(E, "draft_at"):  # MODEL: drafts from a plain slot's last row (a drafter that drafts only in rounds: none)
         res["draft0"] = torch.tensor(E.draft_at(0, int(res["r16"][-1].argmax()), LONG + 6))
     say(f"[chk] draft tokens {out}" + (f" · drafts at slot 0 {res['draft0'].tolist()}" if "draft0" in res else ""))
@@ -280,7 +285,8 @@ def st_copy(R):
         nc = min(20, getattr(M, "VERIFY_ROWS", 21) - 1)
         cp = E.spec_copy(1, R.T1[100:100 + nc], 0, -1, True)
         res["copy_tokens"] = torch.tensor(cp)
-        res["copy_logits"] = E.spec_logits().cpu()
+        if hasattr(E, "spec_logits"):
+            res["copy_logits"] = E.spec_logits().cpu()
     out = []
     for _ in range(2):
         out += E.spec_round([1], True, [])[0]
