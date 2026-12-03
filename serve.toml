@@ -85,8 +85,8 @@ chunk = 8192            # prompt rows per prefill step (measure the best chunk w
 # same, so 0 is the most throughput; set it for smoother streams.
 decode_chunk = 0
 # KV pool: after a warm-up of the serving paths at start, the pool takes all the memory left on the node with less of
-# it, less memory_free_gib (kept free for the system; GB10's CUDA allocates from free pages, so MemFree counts, not the
-# page cache), at most kv_pool_gib (0 = no cap); every node takes the same. A request is placed when the pool holds its
+# it, less memory_free_gib (kept for the system; MemAvailable counts — GB10's driver takes page cache back for CUDA
+# memory), at most kv_pool_gib (0 = no cap); every node takes the same. A request is placed when the pool holds its
 # prompt + min(max_tokens, output_reserve) beside the running requests' reservations (idle slots give theirs back
 # first), else it waits; a longer reply takes more as it goes and ends with finish "length" only when the pool is full.
 # A prompt no pool could hold is refused (400). Without the pool: start refuses slots × context when their caches do not
@@ -94,7 +94,7 @@ decode_chunk = 0
 memory_free_gib = 12
 kv_pool_gib = 0
 output_reserve = 32768
-# Every node's MemFree is read every 5 s; while any is below this, new requests wait (one [mem] line; /health says
+# Every node's MemAvailable is read every 5 s; while any is below this, new requests wait (one [mem] line; /health says
 # "low memory"); running ones go on.
 memory_floor_gib = 4
 # Prefix checkpoints (patches.prefix_ckpt, needs the KV pool): a prompt that leaves a slot's history part-way (the

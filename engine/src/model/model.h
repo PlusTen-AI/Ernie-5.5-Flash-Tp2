@@ -88,7 +88,7 @@ class Engine {
   // server's n buffers are shared by all slots (iface 1).
   // kv_pool_init (both ranks, before the first request, after dspark_init and a warm-up of the serving paths so their
   // lazy allocations are already taken): every slot reset, then the pool grows (or shrinks) to its chunks + the room
-  // left = min over both nodes of MemFree − reserve_gib (GB10: CUDA allocates from free pages), at most max_gib in all
+  // left = min over both nodes of MemAvailable − reserve_gib, at most max_gib in all
   // (> 0) — the same chunk count on both ranks. Returns the chunk count (0: P125 off).
   size_t kv_pool_init(double reserve_gib, double max_gib);
   bool kv_pool() const { return pool_ != nullptr; }
@@ -99,7 +99,7 @@ class Engine {
   size_t kv_copies(long q) const { return cache_->share_copies(q); }     // chunks it copies
   size_t kv_free() const { return cache_->free_chunks(); }
   size_t kv_total() const { return cache_->total_chunks(); }
-  // both nodes' MemFree in GiB [rank0, rank1] (a collective: every rank calls it in the same order)
+  // both nodes' MemAvailable in GiB [rank0, rank1] (a collective: every rank calls it in the same order)
   std::vector<double> mem_free_gib();
   bool ckpt_on() const { return cache_->ckpt_on(); }
   void ckpt_init(int n) { cache_->ckpt_init(n, s_); }

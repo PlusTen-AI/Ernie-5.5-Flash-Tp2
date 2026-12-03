@@ -25,7 +25,7 @@ cache's shared blocks — nothing read again, no second copy — only the chunks
 slot idle longest starts over. The same bits as reading the whole prompt.
 Memory (kvguard.KvGuard, P125 kv_pool): the slots' caches come from one shared pool; a request is placed when the pool
 can hold its prompt + min(max_tokens, server.output_reserve) beside the running requests' reservations (idle slots give
-theirs back first), a reply takes more as it grows, and new requests wait while either node's MemFree is below
+theirs back first), a reply takes more as it grows, and new requests wait while either node's MemAvailable is below
 server.memory_floor_gib.
 
 Each loop iteration: at most one prefill chunk, then one decode step over every decoding sequence (Engine step +

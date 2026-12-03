@@ -85,16 +85,17 @@ KV_POOL = S["patches"].get("kv_pool", settings.patch_names(ROOT).get("kv_pool", 
 for x in os.environ.get(names.env("PATCHES"), "").split(","):
     if x.strip() in ("+kv_pool", "-kv_pool"):
         KV_POOL = x.strip()[0] == "+"
-# Refuse what cannot fit instead of allocating until it fails. GB10: CUDA allocates from free pages only (the page cache
-# does not make room — drop caches before a start), so the check reads MemFree (MODEL: server/model.py MEM_FIELD, an
-# engine whose pool and memory watch go by another /proc/meminfo field, e.g. MemAvailable). A rank takes
+# Refuse what cannot fit instead of allocating until it fails. The check reads MemAvailable: GB10's driver takes page
+# cache back for CUDA memory (measured: 82.7 GiB allocated with 29.6 GiB free and 89.5 GiB cached), so cached pages do
+# not stand in the way (MODEL: server/model.py MEM_FIELD, an engine whose pool and memory watch go by another
+# /proc/meminfo field). A rank takes
 # model.engine_gib (MODEL: its weights + workspaces + a chunk's activations) + its slots' fixed state (model.SLOT_BYTES
 # each) + the caches (model.TOKEN_BYTES a token) — with the pool at least one chunk's prompt (kv_pool_init takes the
 # rest and checks again), else slots × context up front.
 if model.ENGINE_GIB <= 0 or model.TOKEN_BYTES <= 0:
     qlog.fail("serve", "MODEL: server/model.py ENGINE_GIB / TOKEN_BYTES (/ SLOT_BYTES) not filled in")
 ENGINE_GIB = model.engine_gib(sv["chunk"])
-MEM_FIELD = getattr(model, "MEM_FIELD", "MemFree")
+MEM_FIELD = getattr(model, "MEM_FIELD", "MemAvailable")
 with open("/proc/meminfo") as f:
     free = next(int(x.split()[1]) for x in f if x.startswith(MEM_FIELD + ":")) / 1048576
 toks = (max(sv["chunk"], 8192) if KV_POOL else sv["slots"] * sv["context"])

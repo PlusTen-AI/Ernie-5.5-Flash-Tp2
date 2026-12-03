@@ -19,19 +19,19 @@ output_reserve tokens' worth as it goes and ends with finish "length" only when 
 throws "KV pool full" only if this accounting was wrong (before anything changed, on every rank): that slot's request
 ends, the server goes on.
 
-Watch: every MEM_POLL_S seconds (idle too: the loop wakes for it) both nodes' MemFree through one tiny collective
+Watch: every MEM_POLL_S seconds (idle too: the loop wakes for it) both nodes' MemAvailable through one tiny collective
 (engine mem_free, mirrored to every rank). Below server.memory_floor_gib on any node no new request is placed (one [mem]
 warn line; /health "low memory"); placing resumes when both are above it again. /metrics: pool chunks total / used /
-promised, MemFree per node (snapshot taken by the scheduler thread: the HTTP thread never calls the engine).
-MODEL (server/model.py MEM_FIELD, optional): the /proc/meminfo field the engine's mem_free reads, when it is not MemFree
-(e.g. MemAvailable for an engine whose pool is sized by it) — the [mem] lines, /health's key and the metric name say it."""
+promised, MemAvailable per node (snapshot taken by the scheduler thread: the HTTP thread never calls the engine).
+MODEL (server/model.py MEM_FIELD, optional): the /proc/meminfo field the engine's mem_free reads, when it is not
+MemAvailable — the [mem] lines, /health's key and the metric name say it."""
 import time
 
 import names
 import qlog
 
 SLACK = 64        # rows a request may write past its tokens in one call (verify + draft rows, forced tokens)
-MEM_POLL_S = 5.0  # seconds between MemFree reads
+MEM_POLL_S = 5.0  # seconds between the memory reads
 SNAP_S = 0.5      # seconds between two /metrics · /health snapshots of the pool (O(running requests) engine reads)
 
 
@@ -40,7 +40,7 @@ def _ranks(f):
     return " · ".join(f"rank{i} {g:.1f}" for i, g in enumerate(f))
 
 class KvGuard:
-    def __init__(self, eng, ctx, output_reserve, floor_gib, world=2, mem="MemFree"):
+    def __init__(self, eng, ctx, output_reserve, floor_gib, world=2, mem="MemAvailable"):
         """eng: rank 0's engine module itself (pool queries: not mirrored); the scheduler's mirror makes the calls that
         change state or run collectives (reset, mem_free). world: the ranks (mem_free's values). mem: the meminfo field
         mem_free reads (MODEL: server/model.py MEM_FIELD) — its name in the lines, /health and /metrics."""
@@ -197,7 +197,7 @@ class KvGuard:
 
     # ---- memory watch -------------------------------------------------------------------------------------------
     def poll(self, sched):
-        """every node's MemFree every MEM_POLL_S s (a collective through the mirror); the floor decides admission"""
+        """every node's memory (MEM_FIELD) every MEM_POLL_S s (a collective through the mirror); the floor decides admission"""
         now = time.time()
         if now - self.t_poll >= self.poll_s:
             self.t_poll = now

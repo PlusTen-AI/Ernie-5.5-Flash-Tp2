@@ -305,7 +305,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
                 txt += f'{names.METRIC}decode_{name}_total{{b="{B}"}} {x}\n'
         for i, busy, n in sched.slot_status():
             txt += f'{names.METRIC}slot_tokens{{slot="{i}",busy="{int(busy)}"}} {n}\n'
-        if getattr(sched, "kv", None) is not None:  # KV pool chunks, MemFree per node
+        if getattr(sched, "kv", None) is not None:  # KV pool chunks, MemAvailable per node
             txt += sched.kv.metrics()
         if METRICS is not None:  # MODEL: the model's own lines (e.g. names an earlier release of it exported)
             txt += METRICS(sched)

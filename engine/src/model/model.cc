@@ -530,15 +530,15 @@ Engine::~Engine() {
 
 // ---- the caches (P125 kv_pool, P146 prefix_ckpt) ----------------------------------------------------------------
 namespace {
-double mem_free_local() {  // MemFree (GiB): GB10's CUDA allocations come from free pages only, not the page cache
+double mem_free_local() {  // MemAvailable (GiB): GB10's driver takes page cache back for CUDA memory
   FILE* f = std::fopen("/proc/meminfo", "r");
   if (!f) qlog::fail("kv pool", "cannot read /proc/meminfo");
   char k[64], u[16];
   long v = -1, x;
   while (std::fscanf(f, "%63s %ld %15s", k, &x, u) == 3)
-    if (!std::strcmp(k, "MemFree:")) v = x;
+    if (!std::strcmp(k, "MemAvailable:")) v = x;
   std::fclose(f);
-  if (v < 0) qlog::fail("kv pool", "no MemFree in /proc/meminfo");
+  if (v < 0) qlog::fail("kv pool", "no MemAvailable in /proc/meminfo");
   return v / 1048576.0;
 }
 }  // namespace
@@ -587,7 +587,7 @@ size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
   if (max_gib > 0) want = std::min(want, long(max_gib * 1073741824.0 / KvPool::kChunk));
   const size_t least = cache_->need(std::min<long>(c_.ctx, c_.max_rows + c_.logit_rows));
   if (want < long(least))
-    qlog::fail("kv pool", "room for %.2f GiB of caches (MemFree rank0 %.1f, rank1 %.1f GiB, %.1f GiB kept free%s) — not "
+    qlog::fail("kv pool", "room for %.2f GiB of caches (MemAvailable rank0 %.1f, rank1 %.1f GiB, %.1f GiB kept free%s) — not "
                "even one %d-token sequence", want * double(KvPool::kChunk) / 1073741824.0, f[0], f[1], reserve_gib,
                max_gib > 0 ? ", capped" : "", c_.max_rows + c_.logit_rows);
   if (!pool_->resize(size_t(want))) qlog::fail("kv pool", "resize to %ld chunks: chunks still mapped", want);
@@ -616,7 +616,7 @@ size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
   // (the DSA rows split by position: half a token's on each rank)
   const double per_tok =
       double(dc_.size()) * (kMlaRowBytes + kIdxRowBytes) / 2 + double(hc_.size()) * kKvRowBytes / kRatio;
-  qlog::ok("kv pool", "rank%d · %ld chunks · %.2f GiB · ≈ %.2fM tokens (%.0f B a token; one request ≤ %ld) · MemFree "
+  qlog::ok("kv pool", "rank%d · %ld chunks · %.2f GiB · ≈ %.2fM tokens (%.0f B a token; one request ≤ %ld) · MemAvailable "
            "rank0 %.2f, rank1 %.2f GiB (before: %.2f / %.2f, %.1f kept free%s; %ld chunks back for their overhead)",
            c_.rank, want, want * double(KvPool::kChunk) / 1073741824.0, want * double(KvPool::kChunk) / per_tok / 1e6,
            per_tok, lo, g[0], g[1], f[0], f[1], reserve_gib, max_gib > 0 ? ", capped" : "", drop);
