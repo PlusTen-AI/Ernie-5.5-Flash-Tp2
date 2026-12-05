@@ -191,18 +191,22 @@ void mxfp8(const uint16_t* w, size_t n, int k, std::vector<uint8_t>& q, std::vec
   for (auto& x : th) x.join();
 }
 
-// P803 conf_gate: the drafts of q a round verifies by its gate (model.h set_gate): > 0 while Π σ(conf) ≥ gate, < 0 the
-// best expected tokens per ms by cost (spec_cost's table), 0 all
+// P803 conf_gate: the drafts of q a round verifies by its gate (model.h set_gate): > 0 while Π σ(conf) ≥ gate, < 0 by
+// cost (spec_cost's table): while each next draft raises the expected tokens per ms, 0 all. Both are stopping times:
+// draft j is verified or not by conf ≤ j alone, and conf j reads only drafts before j (markov_w1[:, prev]) — never by a
+// later conf, which reads draft j itself: a rule that looks past j (the best over all lengths) verifies drafts
+// conditioned on their own value and biases sampled output (DSpark, arXiv 2607.05147, App. A).
 int verify_len(const SpecSeq& q, float gate, const std::vector<float>* cost) {
   const auto& conf = q.conf;
   const int n = int(q.drafts.size());
-  if (gate < 0.f && cost && !cost->empty() && int(conf.size()) >= n) {  // the best expected tokens per ms
+  if (gate < 0.f && cost && !cost->empty() && int(conf.size()) >= n) {  // expected tokens per ms, stopped at the first fall
     float s = 1.f, e = 1.f, best = 1.f / (*cost)[0];
     int k = 0;
     for (int j = 1; j <= n && j < int(cost->size()); j++) {
       s *= sigm(conf[j - 1]);
       e += s;
-      if (e / (*cost)[j] > best) best = e / (*cost)[j], k = j;
+      if (!(e / (*cost)[j] > best)) break;
+      best = e / (*cost)[j], k = j;
     }
     return k;
   }
@@ -906,12 +910,14 @@ void Engine::spec_round_cost(const std::vector<float>& ms, int rmax) {
 
 // The verify length (drafts) of each sequence of a round (target().lengths). P803 conf_gate off: every draft; on:
 // verify_len by the slot's gate — and P805 verify_joint (a spec_round_cost table): the gate < 0 sequences' lengths
-// chosen together, maximizing the round's expected emitted tokens over its ms: for every total R the most expected
-// tokens take the largest products p_b,j = Π_{i ≤ j} σ(conf_b,i) (a sequence's products only fall, so its picks are a
-// prefix: picking the largest next one is exact), then the R with the best tokens / ms(B, R) (the smallest on ties).
-// The other sequences' rows and expected tokens count in it as they are. P804 cap_verify: no row past the cap (a round
-// emits at most q.cap tokens; cap tokens need cap − 1 drafts). Host fp32 on the same confidences and table: the same
-// lengths on both ranks.
+// chosen together for the round's expected emitted tokens over its ms: rows are added one at a time, each the largest
+// next product p_b,j = Π_{i ≤ j} σ(conf_b,i) of any sequence (a sequence's products only fall, so its picks are a
+// prefix), while each one raises tokens / ms(B, R) — the first pick that does not (ties included) ends the round's
+// rows. A stopping time: whether a sequence's draft j is verified depends on its conf ≤ j and the other sequences'
+// values, never on its conf > j (those read draft j itself; the best R over all totals would verify drafts by their own
+// value and bias sampled output — verify_len above). The other sequences' rows and expected tokens count in it as
+// they are. P804 cap_verify: no row past the cap (a round emits at most q.cap tokens; cap tokens need cap − 1
+// drafts). Host fp32 on the same confidences and table: the same lengths on both ranks.
 std::vector<int> Engine::spec_lengths(const std::vector<SpecSeq*>& seqs) const {
   const int B = int(seqs.size()), W = rcost_rmax_ + 1;
   const bool gate = patch::on(patch::conf_gate), capv = patch::on(patch::cap_verify);
@@ -947,9 +953,10 @@ std::vector<int> Engine::spec_lengths(const std::vector<SpecSeq*>& seqs) const {
         if (v > g) g = v, c = int(i);
       }
     if (c < 0) break;
+    if (!((E + g) / ms[R + 1] > best)) break;  // the first pick that does not raise tokens / ms ends the rows
     p[c] = g, nx[c]++, R++, E += g;
     pick.push_back(c);
-    if (E / ms[R] > best) best = E / ms[R], bm = pick.size();
+    best = E / ms[R], bm = pick.size();
   }
   for (size_t i = 0; i < bm; i++) k[jb[pick[i]]]++;
   return k;

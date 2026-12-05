@@ -101,8 +101,11 @@ collectives (q of all heads, the partials) and a merge — measured with those a
   Positional caches (DSA latent / indexer keys on their owner, compressed entries) need nothing.
 - **Verify length**: fixed (`depth`), gated by the draft's confidence head (P803 conf_gate: verify draft j while
   Π_{i≤j} σ(conf_i) ≥ gate), or (the default, `[decode] verify = "cost"`, P805 verify_joint) chosen for the whole round:
-  the total rows whose expected tokens (the confidence products) per ms of the round's measured cost by sequences and
-  rows is best; never past the round's cap (P804 cap_verify).
+  rows added one at a time (the largest next confidence product of any sequence) while each raises the expected tokens
+  per ms of the round's measured cost by sequences and rows, ending at the first that does not; never past the round's
+  cap (P804 cap_verify). Both rules are stopping times: draft j is verified or not by the confidences up to j, which
+  read only the drafts before it. A rule that looks past j (the best total over all lengths, P805 before 1.4.1) decides
+  draft j by its own value — conf j + 1 reads it — and biases sampled output (DSpark, arXiv 2607.05147, App. A).
 - **Serving** (`server/scheduler.py`, the common scheduler; `[decode]` in serve.toml / serve.model.toml): the decode
   step is one round over every decoding sequence with its own sampling settings; a prompt's last chunk is a plain
   step whose logits row gives the first token (`spec_begin`, then its drafts). Each sequence's cap — max_tokens, the

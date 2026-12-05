@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.4.1 — 2026-12-05
+- fix (sampled output): `[decode] verify = "cost"` (the default, P805 `verify_joint`, and `verify_len`'s cost rule) took the number of drafts to verify as the best expected tokens per ms over every length up to the cap. Draft j's confidence head reads draft j − 1, so that choice looked at a draft's own value when deciding whether to verify it: drafts that make the next ones look good were verified more often, and at temperature > 0 the output was no longer exactly the model's distribution (DSpark, arXiv 2607.05147, App. A). Rows are now added while each raises the expected tokens per ms and stop at the first that does not — a stopping time: whether draft j is verified depends only on the drafts before it. Greedy requests were not affected (the accepted tokens are the model's argmax either way); the gate rule (`verify = "gate"`) was already a stopping time
+- the common layer stays `common-1.4.1`; image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.0 — 2026-12-03
 - memory: NCCL sets up 2 channels instead of its default (up to 64) while P001 `rdma_ar` is on (the default): the all-reduces and the row gathers go over RDMA, and NCCL carries only the start's small gathers and an odd-sized all-gather. About 1.5 GiB a rank less pinned host, device and heap memory (measured with NCCL 2.30 on another engine of the same common layer), which the KV pool takes; the same sums and bytes. A `NCCL_MAX_NCHANNELS` already set wins
 - fix (server): a streamed reply's first chunk (the role chunk) goes out with the first generated token, as vLLM's, not before the prefill — a client that timed the first chunk read a time to first token of about 0 s; `bench_lite.py` read: a reply whose first token the parser hides gets its first token at its end (the bench's rule); `checks/server_check.py`: the model hook ANSWER_FRAME (default 0, as here)
