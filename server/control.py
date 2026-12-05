@@ -18,8 +18,9 @@ has none to the ranks across the ring), and big copies (image, checkpoint, repo)
                                         (cluster.weights_on "head" / "worker": fetched on that node, the other one
                                         gets only the small files)
                                         (HF_TOKEN used if set); model.SHARED files are hardlinked from a sibling
-                                        checkpoint folder that has them; --dry-run: what it would do, nothing fetched
-                                        or changed
+                                        checkpoint folder that has them; then the files model.download_extra(S)
+                                        names (a setting's, e.g. an option's adapter) beside the weight files;
+                                        --dry-run: what it would do, nothing fetched or changed
   stop                                  both ranks down; their logs are kept in <work>/results/serve/ for 7 days
   status                                containers and /health
   logs [N]                              rank 0's last N screen lines
@@ -69,6 +70,10 @@ PARTIAL = f".{names.STEM}-download"  # in a checkpoint folder while ./start.sh d
 # MODEL (server/model.py EXTRA_FILES, optional): files from another repo beside the checkpoint (fetched with it, checked
 # by sha256, mounted read-only, named to the engine in an environment variable, a patch off on a node without it)
 EXTRA = getattr(model, "EXTRA_FILES", ())
+# MODEL (server/model.py download_extra(S), optional): files a setting asks for inside the checkpoint folder (e.g. an
+# option's adapter) → [(repo, revision, file, dest relative to the checkpoint folder, sha256 or None)], [] = none; fetched
+# by ./start.sh download as the checkpoint is (in the image, on the node(s) with its weight files)
+DOWNLOAD_EXTRA = getattr(model, "download_extra", None)
 
 
 def q(s):
@@ -799,6 +804,7 @@ class Ctl:
                     ok = self.sh(r, f"echo $(sha256sum < {q(f)} 2>/dev/null | cut -c1-64)").stdout.strip() == e["sha256"]
                     qlog.info("download", f"{self.node(r)}: {e['what']} {f} · " + ("present" if ok else
                                           f"would fetch from {e['repo']} @ {e['rev'][:7]}"))
+            self.download_hook(dry=True)  # MODEL: download_extra(S)
             return
         linked = {}
         if only or not has:
@@ -812,43 +818,11 @@ class Ctl:
                 linked = {n: v for n, v in self.link_shared(hr, w).items() if v}
                 for n, v in linked.items():
                     qlog.ok("download", f"{hn}: {n} · {'already here' if v == 'have' else v + ' (hardlink, same sha256)'}")
-            skip = [*linked, PARTIAL]
-            code = ("import shutil, sys\n"
-                    "from huggingface_hub import HfApi, snapshot_download\n"
-                    f"repo, pre = {repo!r}, {rev!r}\n"
-                    "api = HfApi()\n"
-                    "rev = pre if len(pre) == 40 else next((c.commit_id for b in api.list_repo_refs(repo).branches\n"
-                    "    for c in api.list_repo_commits(repo, revision=b.name) if c.commit_id.startswith(pre)), None)\n"
-                    "if not rev: sys.exit(f'no commit {pre} in {repo}')\n"
-                    "print('revision', rev, flush=True)\n"
-                    f"snapshot_download(repo, revision=rev, local_dir='/m', allow_patterns={[only] if only else None!r}, "
-                    f"ignore_patterns={skip!r})\n"
-                    "shutil.rmtree('/m/.cache', ignore_errors=True)\n")
             log = f"{self.work[0]}/results/setup/download-{time.strftime('%Y%m%d-%H%M%S')}.log"
-            os.makedirs(os.path.dirname(log), exist_ok=True)
-            tok = os.environ.get("HF_TOKEN", "")
-            a = ["docker", "run", "--rm", "--label", LABEL, "--user", self.ids(hr), "-e", "HOME=/tmp", "-e", "HF_HOME=/tmp/hf",
-                 "-v", f"{w}:/m"] + (["-e", "HF_TOKEN"] if tok else []) + [self.tag, "python3", "-c", code]
-            if hr:  # on the worker: the same over ssh, the token (if any) on stdin — never on a command line
-                a = ["ssh", "-o", "BatchMode=yes", self.workers[hr],
-                     ("read -r HF_TOKEN; export HF_TOKEN; " if tok else "") + shlex.join(a)]
             qlog.info("download", f"{what} → {hn + ':' if hr else ''}{w}" + (f" ({only})" if only else " (the rest)" if linked
                                                                            else "") + f" · log {log}")
-            with open(log, "w") as f:
-                pr = subprocess.Popen(a, stdout=f, stderr=subprocess.STDOUT,
-                                      stdin=subprocess.PIPE if hr and tok else subprocess.DEVNULL)
-            if hr and tok:
-                pr.stdin.write((tok + "\n").encode())
-                pr.stdin.close()
-            t0, shown = time.time(), time.time()
-            while pr.poll() is None:
-                time.sleep(1)
-                if time.time() - shown >= 30:  # a progress line every 30 s
-                    shown = time.time()
-                    got = (int(self.sh(hr, f"du -sb {q(w)} | cut -f1").stdout.strip() or 0) if hr else
-                           sum(os.path.getsize(os.path.join(d, x)) for d, _, fs in os.walk(w) for x in fs)) / 2**30
-                    qlog.info("download", f"{got:.1f} GiB · {time.time() - t0:.0f} s")
-            if pr.returncode:
+            t0 = time.time()
+            if self.hf_fetch(hr, w, repo, rev, log, allow=[only] if only else None, ignore=[*linked, PARTIAL]):
                 qlog.fail("download", f"failed · {log} (run it again to resume)")
             if not only:
                 txt = (f"{repo} @ {rev}" + (f" ({VARIANTS[known][0]})" if known else "") +
@@ -876,6 +850,8 @@ class Ctl:
                     if v:
                         ex.append(f"--exclude=/{f}")
                         qlog.ok("download", f"{n}: {f} · {'already there' if v == 'have' else v + ' (hardlink)'}")
+            if small and DOWNLOAD_EXTRA:  # (download_extra's files stay where the weight files are, as they do)
+                ex += [f"--exclude=/{x[3]}" for x in DOWNLOAD_EXTRA(self.S) or ()]
             qlog.info("download", f"copying {'the small files (config, tokenizer, template) ' if small else ''}to {n}:{w}" +
                       (f" ({self.data_path(wr)})" if self.world > 2 else ""))
             err = self.ckpt_copy(hr, wr, w, small=small, ex=ex)
@@ -889,6 +865,111 @@ class Ctl:
                 f" · {ids[h].split()[2]} shards · {int(ids[h].split()[3]) / 2**30:.0f} GiB")
         for e in EXTRA:  # MODEL: EXTRA_FILES
             self.download_extra(e)
+        self.download_hook()  # MODEL: download_extra(S)
+
+    def hf_fetch(self, hr, d, repo, rev, log, allow=None, ignore=None, moves=()):
+        """snapshot_download of repo @ rev (a full commit, or a prefix looked up in its branches) into folder d on rank
+        hr — in the image, never on the host (HF_TOKEN from this shell if set; to a worker on stdin, never on a command
+        line); moves: (fetched path, name in d) renamed once it is there. Output to log, a progress line every 30 s.
+        → the return code."""
+        code = ("import os, shutil, sys\n"
+                "from huggingface_hub import HfApi, snapshot_download\n"
+                f"repo, pre = {repo!r}, {rev!r}\n"
+                "api = HfApi()\n"
+                "rev = pre if len(pre) == 40 else next((c.commit_id for b in api.list_repo_refs(repo).branches\n"
+                "    for c in api.list_repo_commits(repo, revision=b.name) if c.commit_id.startswith(pre)), None)\n"
+                "if not rev: sys.exit(f'no commit {pre} in {repo}')\n"
+                "print('revision', rev, flush=True)\n"
+                f"snapshot_download(repo, revision=rev, local_dir='/m', allow_patterns={allow!r}, "
+                f"ignore_patterns={ignore!r})\n"
+                "shutil.rmtree('/m/.cache', ignore_errors=True)\n"
+                f"for a, b in {list(moves)!r}:\n"
+                "    os.replace('/m/' + a, '/m/' + b)\n")
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        tok = os.environ.get("HF_TOKEN", "")
+        a = ["docker", "run", "--rm", "--label", LABEL, "--user", self.ids(hr), "-e", "HOME=/tmp", "-e", "HF_HOME=/tmp/hf",
+             "-v", f"{d}:/m"] + (["-e", "HF_TOKEN"] if tok else []) + [self.tag, "python3", "-c", code]
+        if hr:  # on the worker: the same over ssh, the token (if any) on stdin — never on a command line
+            a = ["ssh", "-o", "BatchMode=yes", self.workers[hr],
+                 ("read -r HF_TOKEN; export HF_TOKEN; " if tok else "") + shlex.join(a)]
+        with open(log, "w") as f:
+            pr = subprocess.Popen(a, stdout=f, stderr=subprocess.STDOUT,
+                                  stdin=subprocess.PIPE if hr and tok else subprocess.DEVNULL)
+        if hr and tok:
+            pr.stdin.write((tok + "\n").encode())
+            pr.stdin.close()
+        t0, shown = time.time(), time.time()
+        while pr.poll() is None:
+            time.sleep(1)
+            if time.time() - shown >= 30:  # a progress line every 30 s
+                shown = time.time()
+                got = (int(self.sh(hr, f"du -sb {q(d)} | cut -f1").stdout.strip() or 0) if hr else
+                       sum(os.path.getsize(os.path.join(p, x)) for p, _, fs in os.walk(d) for x in fs)) / 2**30
+                qlog.info("download", f"{got:.1f} GiB · {time.time() - t0:.0f} s")
+        return pr.returncode
+
+    def download_hook(self, dry=False):
+        """The files model.download_extra(S) names (a setting's, e.g. an option's adapter; [] or no hook: nothing, no
+        line) into the checkpoint folder where its weight files are — fetched on that node (the head; the worker with
+        cluster.weights_on "worker"), copied to the others only with weights_on "both"; a file already there with its
+        sha256 (none given: present) is kept. dry: what it would do."""
+        fs = list(DOWNLOAD_EXTRA(self.S) or ()) if DOWNLOAD_EXTRA else []
+        if not fs:
+            return
+        w = self.S["paths"]["weights"].rstrip("/")
+        hr = self.holder or 0
+        ranks = (hr,) if self.holder is not None else self.ranks
+
+        def good(r, dest, oid):
+            f = q(os.path.join(w, dest))
+            if oid is None:
+                return self.sh(r, f"test -s {f}").returncode == 0
+            return self.sh(r, f"echo $(sha256sum < {f} 2>/dev/null | cut -c1-64)").stdout.strip() == oid
+        if dry:
+            for r in ranks:
+                for repo, rev, name, dest, oid in fs:
+                    qlog.info("download", f"{self.node(r)}: {os.path.join(w, dest)} · " + (
+                        "present" if good(r, dest, oid) else f"would fetch {name} from {repo} @ {rev[:7]}"))
+            return
+        todo = [x for x in fs if not good(hr, x[3], x[4])]
+        groups = {}  # (repo, revision, folder) → its files: one fetch each
+        for x in todo:
+            groups.setdefault((x[0], x[1], os.path.dirname(x[3])), []).append(x)
+        if groups:
+            self.build_image((0, hr) if hr else (0,))
+        for (repo, rev, sub), xs in groups.items():
+            d = os.path.join(w, sub) if sub else w
+            log = f"{self.work[0]}/results/setup/download-extra-{time.strftime('%Y%m%d-%H%M%S')}.log"
+            qlog.info("download", f"{repo} @ {rev[:7]} {', '.join(x[2] for x in xs)} → "
+                                  f"{self.node(hr) + ':' if hr else ''}{d} · log {log}")
+            self.sh(hr, f"mkdir -p {q(d)}")
+            t0 = time.time()
+            if self.hf_fetch(hr, d, repo, rev, log, allow=[x[2] for x in xs], ignore=None,
+                             moves=[(x[2], os.path.basename(x[3])) for x in xs if x[2] != os.path.basename(x[3])]):
+                qlog.fail("download", f"failed · {log} (run it again to resume)")
+            bad = [x[3] for x in xs if not good(hr, x[3], x[4])]
+            if bad:
+                qlog.fail("download", f"{', '.join(bad)}: sha256 differs from the one expected · {log}")
+            qlog.ok("download", f"{self.node(hr)}: done · {time.time() - t0:.0f} s")
+        for wr in (r for r in ranks if r != hr):  # (weights_on "both": fetched on the head, copied over the link)
+            miss = [x[3] for x in fs if not good(wr, x[3], x[4])]
+            if not miss:
+                continue
+            n = self.node(wr)
+            sa, t = self.data_ssh(wr, fast=self.world > 2)
+            for dest in miss:
+                f = os.path.join(w, dest)
+                self.sh(wr, f"mkdir -p {q(os.path.dirname(f))}")
+                r = subprocess.run(["rsync", "-a", "-e", shlex.join(sa), f, f"{t}:{f}"],
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                if r.returncode:
+                    qlog.fail("download", f"copy of {dest} to {n} failed: {r.stderr.strip()[-200:]}")
+            bad = [x[3] for x in fs if not good(wr, x[3], x[4])]
+            if bad:
+                qlog.fail("download", f"{n}: {', '.join(bad)} differs after the copy")
+        qlog.ok("download", f"{', '.join(x[3] for x in fs)} in {w} on " +
+                (f"{self.both} nodes" if self.holder is None else self.node(hr)) + (" · present" if not todo else "") +
+                " · " + ", ".join(f"{os.path.basename(x[3])} sha256 {x[4][:12]}" for x in fs if x[4]))
 
     # ---- commands ------------------------------------------------------------------------------------------------
     def start(self):
