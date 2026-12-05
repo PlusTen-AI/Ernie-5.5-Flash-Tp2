@@ -11,8 +11,11 @@ container = "ernie55-tp2-plus"      # the server's container (the development se
 stem = "ernie55"                    # 0.7.0's public stem: owned_by ernie55-engine, .ernie55-download, ernie55-… tool names
 
 # the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
-# with — a plus commit or tag; "" = the tree's current common/ (a living engine)
-common = "common-1.4.1"
+# with: "" = the tree's current common/ (every engine — common is a library); a plus tag only for a stopped engine
+common = ""
+# the plus tree only (tools/release.sh): the public GitHub repo and the ops folder's name
+repo = "PlusTen-AI/Ernie-5.5-Flash-Tp2"
+folder = "ERNIE-5.5-Flash-Plus"
 # model files that replace a common file of the same path — each one a reason
 overrides = [
 ]

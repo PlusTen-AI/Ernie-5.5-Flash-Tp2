@@ -25,7 +25,9 @@ the Jinja Chat with its own, with its request normalisation (end of this file).
 
 Media (MODEL: server/media.py, a model with image / video inputs): user messages' image / video parts are kept in
 order (Messages.media), the template writes their placeholders and encode_chat expands them (Prompt.media: the feature
-rows and the patch bytes, fed by the scheduler). A model without media.py refuses media parts."""
+rows and the patch bytes, fed by the scheduler, which lets go of an item's bytes once its rows are fed). A request's
+media rows are capped by server.max_media_tokens (media_items; app.py). A model without media.py refuses media parts."""
+import inspect
 import json
 import os
 from dataclasses import dataclass
@@ -149,6 +151,16 @@ def _text(i, role, c, media_parts=None):
     return "\n".join(texts)
 
 
+def media_items(m, parts, cap):
+    """m.items(parts) (MODEL: server/media.py Media) for a request's media parts in authored order — with cap, the
+    request's image / video tokens at most (server.max_media_tokens; 0 = none), when the model's Media.items takes a
+    max_tokens argument: it then counts them from the media's headers and refuses (MediaError, a 400) before decoding.
+    The HTTP front checks the expanded plan's rows against the same cap in any case (app.py encode)."""
+    if cap and "max_tokens" in inspect.signature(m.items).parameters:
+        return m.items(parts, max_tokens=cap)
+    return m.items(parts)
+
+
 class Messages(list):
     """normalize_messages' result: the conversation, and its image / video parts in authored order (.media)"""
     media = ()
@@ -239,6 +251,8 @@ class MRendered(hr.Rendered):
 
 
 class Chat:
+    media_tokens = 0  # a request's image / video tokens at most (server.max_media_tokens, set by main.py; 0 = no cap)
+
     def __init__(self, model_dir, plain_specials=True):
         self.seg = SpanTokenizer(model_dir)
         self.model_dir, self._media = model_dir, None
@@ -338,7 +352,7 @@ class Chat:
         # feeds the tower's embeddings into those rows (media.feed)
         if self._media is None:
             self._media = media.Media(self.model_dir)
-        items = self._media.items(list(mp))
+        items = media_items(self._media, list(mp), self.media_tokens)
         ex, spans = self._media.expand(ids, items, self.encode)
         p = Prompt(ex)
         p.media = media.Plan(items, spans)

@@ -49,6 +49,13 @@
 // P120 ar_plan — the small-call plan: all-gathers LL only up to 8 KiB (fused above), LL calls with 4 KiB of data per
 // block, a gather's stream offsets by 32-bit division.
 // All three move the same bytes into the same places: results unchanged.
+// P708 rdma_replay_seq — the host's call count (P119 / P131's "one count") kept through CUDA-graph replays: a graph's
+// calls count on the device (ctl->seq + 1) and advance it at every launch, so without this the first captured call
+// switches P131's copy-engine path and P707's puts off for the rest of the process (the host could no longer name a
+// call's seq). The graph cache counts the calls it captures in each graph (calls()) and reports every later launch
+// (replayed(k): the count += k — the first launch after the capture ran the calls the capture counted), and a call
+// while a stream is capturing still takes the device-counted kernels. P119's host seq stays off once captured (its
+// small calls keep the device count). The same bytes, the same sums.
 // P707 zc_a2a — zero-copy puts: zc_alloc() gives NIC-registered memory (cuMemCreate on the host NUMA node, GPU + CPU
 // mapped at one address — streams at cudaMalloc speed, but its lines do not stay in L2 across kernels (8 MiB written
 // by one kernel, read by the next: 215 vs 835 GB/s), so only receive rows go there; registered on every rail, base +
@@ -101,6 +108,9 @@ class RdmaAR final : public Transport {  // "pair": world 2 (core/transport.h)
   void put(const ZcPut* p, int np, cudaStream_t s) override;
   int rails() const override;
   size_t max_elems() const override;
+  // P708 (above): calls issued so far (the host count, captured ones included); a graph launch that ran k calls
+  unsigned long long calls() const;
+  void replayed(unsigned long long k);
   // tests: large-call tuning in-process (> 0 / ≥ 0 to change): chunk KiB, copy / add blocks, copy groups ahead of the
   // adds, xfer_only (1: move the bytes without the copy / add — the transport's own rate; results are garbage)
   void tune(int chunk_kb, int copy_blocks, int add_blocks, int ahead, int xfer_only);

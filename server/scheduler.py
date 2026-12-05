@@ -57,7 +57,8 @@ yet run, and a slot's history is exactly what plain decoding leaves. A forced to
 it: the engine drops that sequence's drafts (spec_last) and its next round verifies none — one plain target step over
 the forced token — whose row the drafts resume from. Greedy requests get plain decoding's tokens bit for bit.
 How many drafts a round verifies: every one (the base), or with P230 verify_cost (VerifyCost below) for all its
-sequences together the counts with the most expected emitted tokens per ms of the round — the expected tokens from each
+sequences together rows added while each raises the expected emitted tokens per ms of the round (a stopping time:
+a draft is verified or not by the estimates up to it, never by later ones) — the expected tokens from each
 draft's acceptance estimate (a drafter's confidence head when it has one, calibrated online by the round outcomes;
 without it the running acceptance rate of each draft position), the ms from decode.verify_ms / draft_ms. Verifying a prefix of the
 drafts is standard speculative verification too: greedy requests keep plain decoding's tokens, sampled ones the same
@@ -144,10 +145,12 @@ except ModuleNotFoundError as e:
 # whether work remains (the loop then does not wait for a request); place(eng, slot, plan) — a request took slot (its
 # caches continued, restored, shared or reset; plan: its prompt's media plan, None for a prompt without media), before
 # its first chunk: the slot's media state set — or cleared for a prompt without media (e.g. the rotary positions an
-# earlier prompt's images left there)
+# earlier prompt's images left there); release(item) — a media item whose prompt rows are all fed lets go of its
+# payload (the frame's rule without it: _release)
 FEED_SLOT = media is not None and "slot" in __import__("inspect").signature(media.feed).parameters
 MEDIA_IDLE = getattr(media, "idle", None) if media is not None else None
 MEDIA_PLACE = getattr(media, "place", None) if media is not None else None
+MEDIA_RELEASE = getattr(media, "release", None) if media is not None else None
 MEDIA_IDLE_S = 0.25  # the media side's work a loop pass (its gap between steps)
 
 LOOP_SPAN, LOOP_PERIOD = 256, 8  # loop guard: the last 256 thinking tokens repeat a pattern of ≤ 8 tokens
@@ -178,8 +181,8 @@ class VerifyCost:
     head's own probability as the prior instead of a burn-in); without it the same over draft position i with prior
     VC_P0. Sequence b verifying k_b drafts is expected to emit 1 + Σ_{j<k_b} Π_{i≤j} est_b,i tokens; a round of B
     sequences and R = Σ (1 + k_b) rows costs ms(R) = verify_ms[R − 1] (past the table: along its last step) + draft_ms.
-    lengths() picks, for every R, the largest products (each sequence's fall along its drafts, so a prefix of each: the
-    largest next one is exact), then the R with the most expected tokens per ms (the smallest on ties). learn() takes a sequence-round's labels: drafts 0 … n − 1 accepted (n = emitted − 1),
+    lengths() adds rows one at a time, each the largest next product (each sequence's fall along its drafts, so a
+    prefix of each), while each raises the expected tokens per ms — a stopping time (lengths()). learn() takes a sequence-round's labels: drafts 0 … n − 1 accepted (n = emitted − 1),
     then draft n rejected (n < k), or — every verified one accepted, k < drafts — whether the target's own next token is
     draft k (greedy: exactly its acceptance; sampled, one-hot q: drawn with p(x), its acceptance probability), so cut
     drafts keep getting labels. Rank 0 only: the lengths reach the engine as the round's caps (cap = k + 1)."""
@@ -209,27 +212,28 @@ class VerifyCost:
         return [(a + VC_PRIOR * VC_P0) / (t + VC_PRIOR) for t, a in self.pos[:n]]
 
     def lengths(self, items):
-        """items: per sequence (drafts it may verify, their estimates) → drafts each verifies"""
+        """items: per sequence (drafts it may verify, their estimates) → drafts each verifies. Rows are added one at a
+        time (the largest next product of any sequence) while each raises the expected tokens per ms; the first that
+        does not (ties included) ends the round's rows. A stopping time: whether a sequence's draft j is verified
+        depends on its estimates ≤ j and the other sequences' values, never on its estimates past j — those may read
+        draft j itself (a confidence head reads the previous draft), and choosing the best total over all lengths would
+        then verify drawn drafts by their own value and bias sampled output (DSpark, arXiv 2607.05147, App. A). MODEL:
+        a draft's estimate must not read that draft (only the drafts before it)."""
         B = len(items)
         R, E = B, float(B)
-        p, nx, pick = [1.0] * B, [0] * B, []
-        best, bm = E / self.ms(R), 0
+        p, nx = [1.0] * B, [0] * B
+        best = E / self.ms(R)
         while True:
             c, g = -1, -1.0
             for i, (n, e) in enumerate(items):
                 if nx[i] < n and p[i] * e[nx[i]] > g:
                     c, g = i, p[i] * e[nx[i]]
-            if c < 0:
+            if c < 0 or not (E + g) / self.ms(R + 1) > best:
                 break
             p[c], nx[c] = g, nx[c] + 1
             R, E = R + 1, E + g
-            pick.append(c)
-            if E / self.ms(R) > best:
-                best, bm = E / self.ms(R), len(pick)
-        k = [0] * B
-        for c in pick[:bm]:
-            k[c] += 1
-        return k
+            best = E / self.ms(R)
+        return nx
 
     def learn(self, conf, drafts, k, toks):
         """one sequence-round: conf / drafts as they were, k verified, toks the engine's emitted tokens"""
@@ -368,6 +372,26 @@ def _media_rows(P):
     """{first row of each feature run: (digest, group)} of a prompt with media (chat.Prompt.media), else {}"""
     pl = getattr(P, "media", None)
     return {sp.row: (pl.items[sp.item].digest, sp.group) for sp in pl.spans} if pl else {}
+
+
+def _release(item):
+    """the frame's rule for a fed media item (MODEL: media.release instead): every attribute holding a buffer — a numpy
+    array, a torch tensor, bytes — is set to None (the decoded pixels / patches the request no longer needs: host memory
+    is the GPU's on GB10); its digest, grid and the plan's spans stay (prefix reuse: _media_rows)"""
+    for k, v in list(getattr(item, "__dict__", {}).items()):
+        if isinstance(v, (bytes, bytearray, memoryview)) or hasattr(v, "nbytes"):
+            setattr(item, k, None)
+
+
+def _media_fed(pl, c1):
+    """after the feed of a chunk ending at c1: the items of plan pl whose rows all lie below c1 let go of their payload
+    (a request's rows are fed once — its read position only moves on, and a step that fails ends the request)"""
+    end = {}
+    for sp in pl.spans:
+        end[sp.item] = max(end.get(sp.item, 0), sp.row + sp.n)
+    for k, e in end.items():
+        if e <= c1:
+            (MEDIA_RELEASE or _release)(pl.items[k])
 
 
 def _mlcp(s, P):
@@ -714,6 +738,7 @@ class Scheduler:
             else:
                 media.feed(self.eng, P.media, c0, c1)
             s.media.update({k: v for k, v in _media_rows(P).items() if c0 <= k < c1})
+            _media_fed(P.media, c1)
         if c1 < len(P):
             # the next token goes with the chunk: the drafter writes its last row now (none held over), so a checkpoint
             # here holds the drafter's state as a later step from it expects (a restore = the cold read, drafts too)

@@ -49,6 +49,18 @@
 
 namespace PLUS_NS {
 
+// P708 rdma_replay_seq (kernels/comm/rdma_ar.h): the world-2 transport's call count for the graph cache (core/step.h
+// GraphCache: a graph's calls counted at its capture, every later launch reported). Set by Comm while its RDMA
+// transport exists; empty: nothing counted. (Header-only: a build with this header but not comm.cc links.)
+struct GraphCalls {
+  std::function<unsigned long long()> issued;        // the transport's calls issued so far
+  std::function<void(unsigned long long)> replayed;  // a launch ran this many of them
+};
+inline GraphCalls& graph_calls() {
+  static GraphCalls g;
+  return g;
+}
+
 class Comm {
  public:
   // staging: P079 ar_staging's size — bf16 elements of one transport call with the patch on (its pinned staging; larger

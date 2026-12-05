@@ -118,10 +118,18 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
 
     async def encode(rd):
         """chat.encode_chat(rd); a render with image / video parts (rd.media, MODEL:) is encoded in the media threads —
-        the fetch, decode and preprocessing happen there while the event loop keeps serving the other requests."""
+        the fetch, decode and preprocessing happen there while the event loop keeps serving the other requests. Its
+        media rows (the plan's spans) above chat.media_tokens (server.max_media_tokens; 0 = no cap) are a 400 — the
+        model's media.py refuses them from the headers first when it can (chat.media_items)."""
         if not getattr(rd, "media", ()):
             return await off(chat.encode_chat, rd)
-        return await asyncio.get_running_loop().run_in_executor(media_pool, chat.encode_chat, rd)
+        p = await asyncio.get_running_loop().run_in_executor(media_pool, chat.encode_chat, rd)
+        pl, cap = getattr(p, "media", None), getattr(chat, "media_tokens", 0)
+        n = sum(sp.n for sp in pl.spans) if pl else 0
+        if cap and n > cap:
+            raise BadRequest(f"the request's images / video take {n} prompt rows; this server takes at most {cap} a "
+                             f"request (server.max_media_tokens)")
+        return p
 
     def err(code, msg, param=None):
         """vLLM's error body: {"error": {message, type, param, code}}."""

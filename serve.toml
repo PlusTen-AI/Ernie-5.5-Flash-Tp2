@@ -120,6 +120,12 @@ drain_seconds = 30      # ./stop.sh: how long running requests get to finish
 # tokens (a plain tokenizer would turn a written special-token string into the real token). Prompts without such text:
 # same tokens. false = the plain tokenizer's view (as vLLM).
 plain_specials = true
+# Image / video tokens a request at most (a model that reads media, server/media.py): the prompt rows its pictures and
+# clips take, all of them together; more gets a 400 — counted from the media's headers before any is decoded where the
+# model's media.py can (Media.items' max_tokens), else after preprocessing, before the request is queued. The decoded
+# media of a request are held until its prefill has fed them. 0 = the model's own (server/model.py MAX_MEDIA_TOKENS;
+# none there = no cap). Not read by a text-only model.
+max_media_tokens = 0
 start_timeout = 900     # ./start.sh: seconds to wait until every rank is ready
 # Optional API key: clients then send "Authorization: Bearer <key>" for /v1/*. Put it in serve.local.toml or the
 # environment (XX_SERVER_API_KEY), not on a command line.

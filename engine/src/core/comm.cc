@@ -222,7 +222,9 @@ Comm::Comm(const Topo& t, size_t staging) : rank_(t.rank), world_(t.world) {
   // start's small gathers, an odd-sized all-gather). Its default 64 channels, connected at init, take ~2 GiB a rank
   // (pinned host 1.15, device 0.4, heap 0.35 — measured 12-03 on Inkling, NCCL 2.30, two rails); 2 channels ~0.6 GiB.
   // Two ranks' sums (a + b) are the same whatever the channels. A NCCL_MAX_NCHANNELS already set wins.
-  if (patch::on(patch::rdma_ar)) setenv("NCCL_MAX_NCHANNELS", "2", 0);
+  // Only when P076 rdma_gather is on too: an engine that keeps its all-gathers on NCCL (Qwen: P076 off) keeps NCCL's
+  // default channels (its gathers' speed unchanged).
+  if (patch::on(patch::rdma_ar) && patch::on(patch::rdma_gather)) setenv("NCCL_MAX_NCHANNELS", "2", 0);
   NCCL_CHECK(ncclCommInitRank(&nc_, world_, id, rank));
   ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   qlog::ok("comm", "rank%d · NCCL TP%d · %s:%d · %.0f ms", rank, world_, head_ip.c_str(), port, ms);
@@ -252,7 +254,11 @@ Comm::Comm(const Topo& t, size_t staging) : rank_(t.rank), world_(t.world) {
                                                          : size_t(32) << 19;
     t0 = std::chrono::steady_clock::now();
     if (world_ == 2) {
-      rd_ = std::make_unique<RdmaAR>(rank, head_ip, port + 1, elems);
+      auto* r = new RdmaAR(rank, head_ip, port + 1, elems);
+      rd_.reset(r);
+      // P708: graph launches (core/step.h GraphCache) report the calls they replay — counted whatever the patch's state,
+      // used only while it is on (kernels/comm/rdma_ar.h)
+      graph_calls() = GraphCalls{[r] { return r->calls(); }, [r](unsigned long long k) { r->replayed(k); }};
     } else {
       Topo tt = t;
       const char* lk = std::getenv(PLUS_ENV("LINKS"));  // tests: the rails when the binding had none (cfg.links)
@@ -270,6 +276,7 @@ Comm::~Comm() {
   if (cs_) cudaStreamSynchronize(cs_);
   trace_write();
   for (auto& e : tr_pool_) cudaEventDestroy(e);
+  if (world_ == 2 && rd_) graph_calls() = GraphCalls{};  // (P708)
   rd_.reset();
   if (nc_) ncclCommDestroy(nc_);
   for (auto& e : done_)

@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.4.2 — 2026-12-06
+- common: the latest common layer — engines are no longer pinned to a common version; outputs at the defaults unchanged
+- image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.1 — 2026-12-05
 - fix (sampled output): `[decode] verify = "cost"` (the default, P805 `verify_joint`, and `verify_len`'s cost rule) took the number of drafts to verify as the best expected tokens per ms over every length up to the cap. Draft j's confidence head reads draft j − 1, so that choice looked at a draft's own value when deciding whether to verify it: drafts that make the next ones look good were verified more often, and at temperature > 0 the output was no longer exactly the model's distribution (DSpark, arXiv 2607.05147, App. A). Rows are now added while each raises the expected tokens per ms and stop at the first that does not — a stopping time: whether draft j is verified depends only on the drafts before it. Greedy requests were not affected (the accepted tokens are the model's argmax either way); the gate rule (`verify = "gate"`) was already a stopping time
 - the common layer stays `common-1.4.1`; image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

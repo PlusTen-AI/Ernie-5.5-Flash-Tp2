@@ -24,10 +24,14 @@ Scenes:
            media state cleared), feed before each chunk of a prompt with media (its slot), idle once a loop pass (work
            left keeps the loop from waiting); a second picture behind the same tokens is not reused past its first row;
            the drafter rounds by (sequences, depth) and the checkpoints saved over (kstats, ck_evicted) counted
+  mfree    the frame's media memory: an item's payload let go after the chunk with its last row (never before a feed
+           that reads it), its digest kept — the same picture again is reused past its rows; a request over
+           server.max_media_tokens gets a 400 from the HTTP front
   sse      the HTTP side (server/app.py through stand-ins for fastapi and the chat module, draft rounds): a reply that
            opens with two tokens the parser hides — with max_tokens 1 the stream still shows its first token (the role
            chunk comes with it, not before the prefill; vLLM's), usage counts every generated token (vLLM's)
 Every scene also checks the fake engine's contract (positions, kinds, caps, pool books) and kvguard's throws == 0."""
+import contextlib
 import os
 import random
 import socket
@@ -104,7 +108,7 @@ class Client:
     def wait(self, s=WAIT_S):
         t0 = time.time()
         while not self.ev.wait(0.02):
-            if self.th is not None and not self.th.is_alive():
+            if self.th is not None and not self.th.is_alive() and not self.ev.is_set():
                 raise AssertionError(f"request #{self.r.id}: the scheduler thread died (traceback above)")
             if time.time() - t0 > s:
                 raise AssertionError(f"request #{self.r.id} not finished after {s:.0f} s (state {self.r.state}, "
@@ -464,13 +468,137 @@ def scene_media():
     check(a.fin == b.fin == c.fin == "length", f"finishes {a.fin} {b.fin} {c.fin}")
 
 
+def scene_mfree():
+    """the frame's media memory: an item's payload is let go after the chunk with its last row (scheduler._media_fed,
+    the default _release: buffers → None, the digest kept) and never before a feed that reads it; the same picture sent
+    again is still reused past its rows (the digest); the HTTP front's cap on a request's media rows
+    (server.max_media_tokens → chat.media_tokens): a 400"""
+    import asyncio
+    import scheduler as S
+    seen = []  # (c0, c1, the payload there) for every chunk that touches a picture's rows
+
+    class M:
+        @staticmethod
+        def feed(eng, plan, c0, c1):
+            for sp in plan.spans:
+                if c0 < sp.row + sp.n and sp.row < c1:
+                    seen.append((c0, c1, plan.items[sp.item].px is not None))
+
+    class Prompt(list):
+        media = None
+
+    def pic(ids, digest, row, n):
+        p = Prompt(ids)
+        p.media = types.SimpleNamespace(items=[types.SimpleNamespace(digest=digest, grid=(1, 1, n), px=bytearray(n))],
+                                        spans=[types.SimpleNamespace(item=0, group=0, row=row, n=n)])
+        return p
+
+    saved = S.media, S.FEED_SLOT, S.MEDIA_IDLE, S.MEDIA_PLACE, S.MEDIA_RELEASE
+    S.media, S.FEED_SLOT, S.MEDIA_IDLE, S.MEDIA_PLACE, S.MEDIA_RELEASE = M, False, None, None, None
+    try:
+        R = Run(slots=1, chunk=128, block=4, checkpoints=4)
+        P = chat(600, 33)
+        pa, pb = pic(P, "x", 200, 300), pic(P, "x", 200, 300)  # rows 200 … 499 over chunks 128 … 512; then again
+        a, b = Client(pa, 20), Client(pb, 20)
+        for x, p in ((a, pa), (b, pb)):
+            x.r.prompt, x.th = p, R.t
+            R.s.submit(x.r)
+            x.wait()
+        R.stop()
+    finally:
+        S.media, S.FEED_SLOT, S.MEDIA_IDLE, S.MEDIA_PLACE, S.MEDIA_RELEASE = saved
+    ia, ib = pa.media.items[0], pb.media.items[0]
+    check(len(seen) >= 3 and all(x[2] for x in seen), f"feeds over the picture {seen} (the payload there at each)")
+    check(ia.px is None and ia.digest == "x" and ia.grid == (1, 1, 300), f"after its prefill: payload {ia.px is not None}"
+          f", digest {ia.digest!r}, grid {ia.grid}")
+    check(b.r.cached >= 500 and ib.px is None, f"the same picture again: reused {b.r.cached} (want past row 500), "
+                                               f"payload let go {ib.px is None}")
+
+    class Chat:  # the HTTP side: a render with media whose plan holds 300 rows, against a cap of 256
+        defaults, media_tokens = {"temperature": 0.0, "top_k": -1, "top_p": 1.0}, 256
+
+        def template_kwargs(self, b):
+            return {}
+
+        def render(self, msgs, tl, thinking, level, kw):
+            return types.SimpleNamespace(reasoning=False, media=({"type": "image_url"},))
+
+        def encode_chat(self, rd):
+            return pic(text(600, 34), "z", 200, 300)
+
+    with _app(object) as A:
+        R = Run(slots=1, block=4)
+        app = A.build(Chat(), R.s, "fake/model", 8192)
+        resp = asyncio.run(app.routes["/v1/chat/completions"](_HttpReq({"messages": [{"role": "user", "content": "x"}],
+                                                                       "max_tokens": 4})))
+        R.stop()
+    body = __import__("json").dumps(resp.body)
+    check(resp.status_code == 400 and "server.max_media_tokens" in body, f"cap: {resp.status_code} {body[:160]}")
+
+
+class _HttpReq:
+    """a request body for the stand-in HTTP front"""
+
+    def __init__(self, b):
+        self.b = __import__("json").dumps(b).encode()
+
+    async def body(self):
+        return self.b
+
+    async def is_disconnected(self):
+        return False
+
+
+@contextlib.contextmanager
+def _app(parser):
+    """server/app.py imported with stand-ins for fastapi and the chat module (no uvicorn, no tokenizer): → the module;
+    the stand-in FastAPI's routes are app.routes[path], a response's .status_code / .body"""
+    import importlib
+    import io
+
+    class FastAPI:
+        def __init__(self):
+            self.routes = {}
+
+        def post(self, path):
+            return lambda fn: self.routes.setdefault(path, fn)
+        get = post
+
+    class Resp:
+        def __init__(self, body=None, status_code=200, media_type=None):
+            self.body, self.status_code = body, status_code
+
+    fa, far, cm = (types.ModuleType(n) for n in ("fastapi", "fastapi.responses", "chat"))
+    fa.FastAPI, fa.Request = FastAPI, object
+    far.JSONResponse = far.PlainTextResponse = far.StreamingResponse = Resp
+    cm.Detok, cm.Parser, cm.TemplateError = object, parser, type("TemplateError", (Exception,), {})
+    cm.normalize_messages, cm.normalize_tools = (lambda m: m), (lambda t: None)
+    cm.thinking_mode = lambda b: (False, None)
+    stand = {"fastapi": fa, "fastapi.responses": far, "chat": cm, "app": None}
+    try:
+        import model  # noqa: F401  (an exported engine's server/model.py: stdlib; the plus tree's common/ has none)
+    except ImportError:
+        stand["model"] = types.ModuleType("model")
+    saved = {k: sys.modules.get(k) for k in stand}
+    sys.modules.update({k: v for k, v in stand.items() if v is not None})
+    sys.modules.pop("app", None)
+    try:
+        A = importlib.import_module("app")
+        A.open = lambda *a, **kw: io.StringIO()  # (build's timing log: /work/results/serve/timing.log)
+        yield A
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
 def scene_sse():
     """the stream's first chunk and usage on a reply whose first tokens the parser hides (Inkling-2's
     <|message_model|> <|content_text|>): the role chunk comes with the first generated token; completion_tokens = every
     generated token (hidden ones and the end token too), max_tokens counting them all"""
     import asyncio
-    import importlib
-    import io
     import json
     HID = (8, 9)  # the reply's framing (ids < SPECIAL): the stand-in parser hides them
 
@@ -493,45 +621,8 @@ def scene_sse():
         def encode_chat(self, rd):
             return list(self.prompt)
 
-    class FastAPI:
-        def __init__(self):
-            self.routes = {}
-
-        def post(self, path):
-            return lambda fn: self.routes.setdefault(path, fn)
-        get = post
-
-    class Resp:
-        def __init__(self, body=None, status_code=200, media_type=None):
-            self.body, self.status_code = body, status_code
-
-    class HttpReq:
-        def __init__(self, b):
-            self.b = json.dumps(b).encode()
-
-        async def body(self):
-            return self.b
-
-        async def is_disconnected(self):
-            return False
-
-    fa, far, cm = (types.ModuleType(n) for n in ("fastapi", "fastapi.responses", "chat"))
-    fa.FastAPI, fa.Request = FastAPI, object
-    far.JSONResponse = far.PlainTextResponse = far.StreamingResponse = Resp
-    cm.Detok, cm.Parser, cm.TemplateError = object, Parser, type("TemplateError", (Exception,), {})
-    cm.normalize_messages, cm.normalize_tools = (lambda m: m), (lambda t: None)
-    cm.thinking_mode = lambda b: (False, None)
-    stand = {"fastapi": fa, "fastapi.responses": far, "chat": cm, "app": None}
-    try:
-        import model  # noqa: F401  (an exported engine's server/model.py: stdlib; the plus tree's common/ has none)
-    except ImportError:
-        stand["model"] = types.ModuleType("model")
-    saved = {k: sys.modules.get(k) for k in stand}
-    sys.modules.update({k: v for k, v in stand.items() if v is not None})
-    sys.modules.pop("app", None)
-    try:
-        A = importlib.import_module("app")
-        A.open = lambda *a, **kw: io.StringIO()  # (build's timing log: /work/results/serve/timing.log)
+    HttpReq = _HttpReq
+    with _app(Parser) as A:
         R = Run(slots=1, block=4)
         begin = R.eng.spec_begin
 
@@ -562,12 +653,6 @@ def scene_sse():
             return await ask(1), await ask(50), await ask(50, stream=False)
         one, full, whole = asyncio.run(main())
         R.stop()
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = v
     for name, got, r, n, fin, txt in (("max_tokens 1", one, reqs[0], 1, "length", ""),
                                       ("to its end", full, reqs[1], len(HID) + len(body) + 1, "stop",
                                        "".join(f"{t} " for t in body))):
@@ -591,7 +676,8 @@ def scene_sse():
 
 SCENES = {"same": scene_same, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "drain": scene_drain, "world3": lambda: scene_world(3),
-          "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "sse": scene_sse}
+          "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
+          "sse": scene_sse}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

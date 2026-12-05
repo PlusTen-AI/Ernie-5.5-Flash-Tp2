@@ -80,6 +80,11 @@ MAX_CONTEXT = model.MAX_CONTEXT  # MODEL: the model's positions
 WRAP = hasattr(model, "wrap")
 if not 1 <= sv["context"] <= MAX_CONTEXT:
     qlog.fail("serve", f"server.context {sv['context']:,}: 1 … {MAX_CONTEXT:,} tokens (the model's limit)")
+# a request's image / video tokens at most (server.max_media_tokens; 0 = MODEL: server/model.py MAX_MEDIA_TOKENS, none
+# there = no cap): chat.media_tokens, read by the HTTP front (app.py encode) and passed to the model's media.py
+if sv["max_media_tokens"] < 0:
+    qlog.fail("serve", f"server.max_media_tokens {sv['max_media_tokens']}: 0 (the model's own) or a token count")
+MEDIA_TOKENS = sv["max_media_tokens"] or int(getattr(model, "MAX_MEDIA_TOKENS", 0) or 0)
 # P125 kv_pool (patches.kv_pool; the engine reads the same switch from XX_PATCHES, set from [patches] by the launcher)
 KV_POOL = S["patches"].get("kv_pool", settings.patch_names(ROOT).get("kv_pool", False))
 for x in os.environ.get(names.env("PATCHES"), "").split(","):
@@ -254,6 +259,7 @@ from scheduler import Scheduler, VerifyCost  # noqa: E402
 eng = load_engine(0)
 facts = init_engine(eng, 0)
 chat = Chat(a.model, bool(sv["plain_specials"]))
+chat.media_tokens = MEDIA_TOKENS
 m = link.Mirror(model.wrap(eng, 0, S) if WRAP else eng, socks)
 for f in model.INIT_CALLS:  # MODEL: extra engine calls after init (both ranks)
     t0 = time.time()

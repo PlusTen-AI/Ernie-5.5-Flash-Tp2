@@ -708,6 +708,7 @@ struct RdmaAR::Impl {
   // replay advances it without the host)
   unsigned long long hseq = 0, hswept[2] = {0, 0};
   bool captured = false;
+  bool capturing = false;  // P708: the current call is being captured (its seq counts on the device)
   long long timeout_ns = 0;
   // P131 rdma_ce: large calls by the copy engines and stream memory operations (a call on this path knows its seq at
   // issue: hseq above — the one count of P119 and P131 — is ctl->seq on the GPU after it, the proxy's count)
@@ -1103,6 +1104,8 @@ void RdmaAR::tune(int chunk_kb, int copy_blocks, int add_blocks, int ahead, int 
   if (xfer_only >= 0) I.xfer_only = xfer_only;
 }
 size_t RdmaAR::max_elems() const { return d_->max_elems; }
+unsigned long long RdmaAR::calls() const { return d_->hseq; }  // P708
+void RdmaAR::replayed(unsigned long long k) { d_->hseq += k; }
 int RdmaAR::proxy_cpu() const { return d_->cpu; }
 void RdmaAR::probe(bool on) {
   Impl& I = *d_;
@@ -1156,7 +1159,12 @@ static int ll_plan(const RdmaAR::Impl& I, Args& a, size_t bytes, size_t ll_block
 // (GEQ, the wraparound compare of wait_flag). An all-gather then needs no SM at all; an all-reduce / reduce-scatter
 // keeps its add kernels (k_add, unchanged: the same sums). Under compute load the kernels' short launches waited for SM
 // slots (the copies and the 1-warp wait cannot share an SM with register-heavy GEMM / attention CTAs).
-bool ce_ok(const RdmaAR::Impl& I) { return I.ce && !I.captured && patch::on(patch::rdma_ce); }  // (not once captured)
+// (not once captured — with P708 the host count follows the graph replays: then not for a call being captured,
+// call_seq's `capturing`)
+bool ce_usable(const RdmaAR::Impl& I) {
+  return I.ce && (!I.captured || patch::on(patch::rdma_replay_seq)) && patch::on(patch::rdma_ce);
+}
+bool ce_ok(const RdmaAR::Impl& I) { return ce_usable(I) && !I.capturing; }
 CUdeviceptr dptr(const void* p) { return CUdeviceptr(reinterpret_cast<uintptr_t>(p)); }
 void ce_check(CUresult r) {
   if (r != CUDA_SUCCESS) qlog::fail("rdma", "P131 stream memory operation failed (%d)", int(r));
@@ -1248,11 +1256,12 @@ static Plan small_plan(const RdmaAR::Impl& I) {
 static unsigned long long call_seq(RdmaAR::Impl& I, Args& a, cudaStream_t s, bool ll) {
   const unsigned long long seq = ++I.hseq;
   a.seq = 0, a.sweep = 0;
-  const bool hs = patch::on(patch::ar_host_seq);
-  if (I.captured || !(hs || ce_ok(I))) return seq;
+  I.capturing = false;
+  const bool hs = patch::on(patch::ar_host_seq) && !I.captured;  // (P119: the device count once captured)
+  if (!hs && !ce_ok(I)) return seq;
   cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
   CUDA_CHECK(cudaStreamIsCapturing(s, &st));
-  if (st != cudaStreamCaptureStatusNone) return I.captured = true, seq;
+  if (st != cudaStreamCaptureStatusNone) return I.captured = I.capturing = true, seq;
   if (!hs) return seq;
   a.seq = seq;
   if (ll && seq - I.hswept[seq & 1] >= (1u << 20)) a.sweep = 1, I.hswept[seq & 1] = seq;
@@ -1523,7 +1532,7 @@ static int zc_find(const RdmaAR::Impl& I, const void* p, size_t n, size_t& off) 
   return -1;
 }
 
-bool RdmaAR::put_ready() const { return d_->nzc && ce_ok(*d_); }
+bool RdmaAR::put_ready() const { return d_->nzc && ce_usable(*d_); }
 
 // dst inside one region; src inside one (then no copy) or anywhere the GPU reads (then staged through send[p], ≤ the
 // staging per call: put() splits a longer range in several calls)
@@ -1569,7 +1578,7 @@ void RdmaAR::put(const ZcPut* pc, int np, cudaStream_t s) {
   for (auto& ch : calls) {
     Args a{};
     const unsigned long long seq = call_seq(I, a, s, false);  // (P119 / P131: the one count)
-    if (I.captured) qlog::fail("rdma", "put inside a stream capture");
+    if (I.capturing || !ce_ok(I)) qlog::fail("rdma", "put inside a stream capture (or after one without P708)");
     const int p = int(seq & 1), C = int(ch.size());
     const size_t sb = kBulk + size_t(p) * I.stride;  // send[p]
     ce_seq(I, seq, s);

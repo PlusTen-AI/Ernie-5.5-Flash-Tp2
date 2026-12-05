@@ -70,6 +70,9 @@ class L2Prefetch {
 // launches them back to back; later calls replay.
 // Launching a ~2000-node graph holds the GPU idle until it returns; in parts only the first part's launch is exposed.
 // At most cap entries are kept (least recently used out). run() returns the nodes it captured (0: eager or replay).
+// P708 rdma_replay_seq: the transport calls each graph holds (counted at its capture through graph_calls().issued,
+// core/comm.h) are reported at every later launch (graph_calls().replayed) — the transport's host count stays the
+// device's.
 class GraphCache {
  public:
   ~GraphCache() { clear(); }
@@ -86,6 +89,7 @@ class GraphCache {
     std::vector<cudaGraphExec_t> exec;  // the parts in launch order
     long used = 0;
     bool made = false;  // false: seen once (ran eagerly)
+    unsigned long long calls = 0;  // P708: transport calls captured in its parts
   };
   std::vector<Ent> g_;
   long tick_ = 0, made_ = 0;

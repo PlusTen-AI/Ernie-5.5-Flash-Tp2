@@ -89,8 +89,11 @@ size_t GraphCache::run(const std::vector<long>& key, int nparts, size_t cap, cud
   }
   it->used = ++tick_;
   size_t nodes = 0;
+  GraphCalls& gc = graph_calls();
+  const bool fresh = !it->made;  // (the launch below runs the calls the capture counted)
   if (!it->made) {
     const auto t0 = std::chrono::steady_clock::now();
+    const unsigned long long c0 = gc.issued ? gc.issued() : 0;
     for (int p = 0; p < nparts; p++) {
       cudaGraph_t g = nullptr;
       cudaGraphExec_t x = nullptr;
@@ -105,9 +108,11 @@ size_t GraphCache::run(const std::vector<long>& key, int nparts, size_t cap, cud
       it->exec.push_back(x);
     }
     it->made = true;
+    it->calls = gc.issued ? gc.issued() - c0 : 0;
     ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     all_ms_ += ms_, made_++;
   }
+  if (!fresh && it->calls && gc.replayed) gc.replayed(it->calls);  // P708 (before the launch: host order = GPU order)
   for (cudaGraphExec_t x : it->exec) CUDA_CHECK(cudaGraphLaunch(x, s));
   return nodes;
 }
