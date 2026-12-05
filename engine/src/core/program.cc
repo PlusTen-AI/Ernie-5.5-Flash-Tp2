@@ -71,7 +71,7 @@ const char* coll_name(PColl::Kind k) {
 
 struct Program::Inst {
   const POp* op;
-  int layer, line;
+  int layer, line;  // line: the op's table index (its stage lines: stage.h chk_op)
   std::vector<int> rk, wk;  // buffer keys read / written (the collective's included)
   std::vector<int> dk;      // the bytes it reads as they were before it (rk without an all-reduce buffer its run writes)
   std::string cname;        // "<op> coll" (the collective's stage name)
@@ -124,16 +124,16 @@ int Program::bkey(int b, int layer) const {
 
 void Program::flatten() {
   const int nl = nlayers();
-  int line = 4096;  // stage lines: 4096 + the op's table index (collectives + 2048)
   std::vector<int> base(kinds_.size());
   const int npre = int(pre_.size());
   {
     int o = npre;
     for (size_t k = 0; k < kinds_.size(); k++) base[k] = o, o += int(kinds_[k].size());
-    if (o + int(post_.size()) > 2048) qlog::fail("program", "%d ops in the table (≤ 2048)", o + int(post_.size()));
+    if (o + int(post_.size()) > kStageOps)
+      qlog::fail("program", "%d ops in the table (≤ %d: stage.h)", o + int(post_.size()), kStageOps);
   }
   auto add = [&](const POp& o, int layer, int idx) {
-    Inst in{&o, layer, line + idx, {}, {}, {}, o.name + " coll"};
+    Inst in{&o, layer, idx, {}, {}, {}, o.name + " coll"};
     for (int b : o.reads) in.rk.push_back(bkey(b, layer));
     for (int b : o.writes) in.wk.push_back(bkey(b, layer));
     if (o.coll.kind == PColl::kAllReduce) {
@@ -627,7 +627,7 @@ void Program::exec(const Plan& P, int part) {
           const Inst& in = insts_[x.inst];
           const PCtx c{side(x.sid), x.sid, in.layer, x.r0, x.n, x.lane, rank};
           in.op->run(c);
-          chk_stage(c.s, in.op->name.c_str(), in.line);
+          chk_op(c.s, in.op->name.c_str(), in.line, false);
           break;
         }
         case It::kColl: {
@@ -652,7 +652,7 @@ void Program::exec(const Plan& P, int part) {
           }
           if (async) tk[x.a] = t;
           else if (t >= 0) comm_->join(t, main_);
-          chk_stage(main_, in.cname.c_str(), in.line + 2048);
+          chk_op(main_, in.cname.c_str(), in.line, true);
           break;
         }
         case It::kGather: {

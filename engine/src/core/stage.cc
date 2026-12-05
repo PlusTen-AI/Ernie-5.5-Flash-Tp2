@@ -13,7 +13,7 @@
 namespace PLUS_NS {
 
 namespace {
-constexpr int kProfLines = 8192;
+constexpr int kProfLines = kStageLines;
 int g_sync = 0;
 int g_layer = -1;
 struct ProfEnt {
@@ -28,8 +28,8 @@ std::vector<ProfEnt>& prof() {
 std::chrono::steady_clock::time_point g_t;
 }  // namespace
 
-void chk_stage(cudaStream_t s, const char* what, int line) {
-  if (!g_sync) return;
+namespace {
+void stage_at(cudaStream_t s, const char* what, int line) {
   cudaError_t e = cudaStreamSynchronize(s);
   if (e == cudaSuccess) e = cudaGetLastError();
   if (e != cudaSuccess) qlog::fail("sync", "layer %d · %s (line %d): %s", g_layer, what, line, cudaGetErrorString(e));
@@ -39,6 +39,19 @@ void chk_stage(cudaStream_t s, const char* what, int line) {
     p.what = what, p.ms += std::chrono::duration<double, std::milli>(now - g_t).count(), p.n++;
     g_t = now;
   }
+}
+}  // namespace
+
+void chk_stage(cudaStream_t s, const char* what, int line) {
+  if (!g_sync) return;
+  if (line < 0 || line >= kStageProg)
+    qlog::fail("sync", "stage %s: line %d outside the model lines 0 … %d (stage.h)", what, line, kStageProg - 1);
+  stage_at(s, what, line);
+}
+void chk_op(cudaStream_t s, const char* what, int op, bool coll) {
+  if (!g_sync) return;
+  if (op < 0 || op >= kStageOps) qlog::fail("sync", "stage %s: op %d outside 0 … %d (stage.h)", what, op, kStageOps - 1);
+  stage_at(s, what, (coll ? kStageColl : kStageProg) + op);
 }
 void chk_begin(cudaStream_t s) {
   if (g_sync == 2) {

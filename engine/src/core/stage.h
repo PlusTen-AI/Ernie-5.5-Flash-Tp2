@@ -3,6 +3,10 @@
 //   sync mode 0: off · 1: synchronize after every stage and name the first stage whose kernel failed · 2: also add each
 //   stage's wall time (since the previous stage, synchronized) to a table by source line, which prof_take returns and
 //   clears. Lines are the caller's: a second source file adds an offset (e.g. + 4096) to keep its stages apart.
+// The line space (one table, no two regions overlap): model sources [0, kStageProg) — each file's __LINE__ plus its own
+// offset (model.cc 0, a drafter file + 2048 / 6144 / 7168 / 8192 …); core/program's ops kStageProg + the op's table index
+// (chk_op; < kStageOps ops, Program::flatten checks) and their collectives kStageColl + the index. A line outside its
+// region fails (qlog) instead of landing in another's.
 // Code that changes its scheduling while stages synchronize (side streams, graphs) reads sync_mode().
 // LoadMem: the load's memory by stage — one [mem] line at the end of an engine's start.
 #pragma once
@@ -23,7 +27,13 @@ void set_sync_mode(int m);
 int sync_mode();
 std::vector<ProfLine> prof_take();
 
+constexpr int kStageProg = 16384;                  // first program line (model source lines stay below)
+constexpr int kStageOps = 2048;                    // ops in one program table, at most
+constexpr int kStageColl = kStageProg + kStageOps;  // first collective line
+constexpr int kStageLines = kStageColl + kStageOps;
+
 void chk_stage(cudaStream_t s, const char* what, int line);  // the stage `what` (source line) ends here
+void chk_op(cudaStream_t s, const char* what, int op, bool coll);  // core/program: op `op` (its collective) ends here
 void chk_begin(cudaStream_t s);                              // a step begins (mode 2: the clock starts)
 void chk_layer(int L);                                       // the layer named in a failure (−1: none)
 

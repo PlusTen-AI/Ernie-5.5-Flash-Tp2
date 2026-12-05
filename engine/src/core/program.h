@@ -51,7 +51,7 @@
 //
 // Collectives go through PComm (CommP = Comm; tests use a one-GPU stand-in). In sync mode (stage.h) a plan has no side
 // streams, prefetches or graph parts (its lanes stay: the rows each call takes) and each call is a chk_stage named
-// after its op (lines 4096 + the op's table index): step_prof by op name.
+// after its op (stage.h chk_op: lines kStageProg + the op's table index): step_prof by op name.
 #pragma once
 #include <cuda_runtime.h>
 
