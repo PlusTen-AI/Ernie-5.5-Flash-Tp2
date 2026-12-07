@@ -194,8 +194,8 @@ def load(root=REPO, overrides=(), env=None):
     if c["node_addrs"] and len(c["node_addrs"]) != len(c["nodes"]):
         raise SettingsError(f"cluster.node_addrs: {len(c['node_addrs'])} address(es) for {len(c['nodes'])} "
                             "cluster.nodes (one address a worker)")
-    if c["world"] > 2 and not c["nodes"]:
-        raise SettingsError(f"cluster.world {c['world']}: list the workers in cluster.nodes")
+    # (world > 2 without cluster.nodes loads, as world 2 without cluster.worker does — a model's default world may be 4
+    # before serve.local.toml names the nodes; ./start.sh check / start say what is missing)
     p = s["paths"]
     for k, v in p.items():  # every path-like value: ~ expanded (keys of a model's own included)
         if isinstance(v, str) and v:

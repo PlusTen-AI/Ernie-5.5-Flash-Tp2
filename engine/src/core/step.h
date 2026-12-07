@@ -73,15 +73,29 @@ class L2Prefetch {
 // P708 rdma_replay_seq: the transport calls each graph holds (counted at its capture through graph_calls().issued,
 // core/comm.h) are reported at every later launch (graph_calls().replayed) — the transport's host count stays the
 // device's.
+// A bounded set (optional — a model turns it on; off: the LRU above): freeze(true) — from then on a key the cache does
+// not hold runs eagerly and is not kept (never captured), the keys it holds stay (a held key seen only once captures
+// on its next use, as before); clear() then destroys the graphs but keeps the keys (each captured again at its next
+// use). A model runs its serving shapes twice before its KV pool takes the room left, then freezes: no graph memory
+// after start, whatever shapes come.
 class GraphCache {
  public:
-  ~GraphCache() { clear(); }
-  void clear();  // every graph destroyed
+  ~GraphCache() {
+    frozen_ = false;
+    clear();
+  }
+  void clear();  // every graph destroyed (frozen: the keys kept)
   size_t run(const std::vector<long>& key, int nparts, size_t cap, cudaStream_t s, const std::function<void()>& eager,
              const std::function<void(int)>& part);
   long made() const { return made_; }      // graphs captured so far
   double last_ms() const { return ms_; }   // capture + instantiate time of the last capture
   double all_ms() const { return all_ms_; }
+  void freeze(bool on) { frozen_ = on; }
+  bool frozen() const { return frozen_; }
+  size_t keys() const { return g_.size(); }  // keys held
+  size_t held() const;                       // … of them with graphs
+  size_t nodes() const;                      // nodes of the graphs held
+  long outside() const { return out_; }      // runs of keys outside the frozen set (eager)
 
  private:
   struct Ent {
@@ -90,10 +104,12 @@ class GraphCache {
     long used = 0;
     bool made = false;  // false: seen once (ran eagerly)
     unsigned long long calls = 0;  // P708: transport calls captured in its parts
+    size_t nodes = 0;
   };
   std::vector<Ent> g_;
-  long tick_ = 0, made_ = 0;
+  long tick_ = 0, made_ = 0, out_ = 0;
   double ms_ = 0, all_ms_ = 0;
+  bool frozen_ = false;
 };
 // cut points of a graph in parts: "a,b,…" (increasing, 0 < x < n; others dropped)
 std::vector<int> parse_cuts(const std::string& s, int n);

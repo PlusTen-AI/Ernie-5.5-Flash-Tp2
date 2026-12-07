@@ -103,8 +103,24 @@ trap 'for x in A B; do on $x "docker rm -f $C" >/dev/null 2>&1; done; exit 130' 
 [ "$(penv TP2_HEAD_ENV)" = 1 ] && { harg=""; pass="$pass -e ${N_ENV}_HEAD_IP=$head_ip"; }
 on B "docker rm -f $C >/dev/null 2>&1; docker run -d --name $C $common $(envs "$W") $pass $N_IMAGE:dev $cmd --rank 1 $harg >/dev/null" \
   || bad tp2 "rank 1 did not start"
+# rank 1 exiting non-zero (or its container gone) stops rank 0, which would otherwise wait in a collective for a peer
+# that is no longer there — holding the pair (checked every 5 s while rank 0 runs)
+watch_r1() {
+  local st
+  while sleep 5; do
+    st=$(on B "docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' $C 2>/dev/null") || st=gone
+    case $st in
+      "true "*) ;;
+      "false 0") return ;;
+      *) warn tp2 "rank 1 ${st:-gone} — stopping rank 0"; on A "docker stop -t 5 $C >/dev/null 2>&1"; return ;;
+    esac
+  done
+}
+watch_r1 & wp=$!
+trap 'kill $wp 2>/dev/null; for x in A B; do on $x "docker rm -f $C" >/dev/null 2>&1; done; exit 130' INT TERM
 on A "mkdir -p $RUN; docker rm -f $C >/dev/null 2>&1; docker run --name $C $common $(envs "$H") $pass $N_IMAGE:dev $cmd --rank 0 $harg 2>&1 | tee $RUN/rank0.log"
 rc=$?
+kill $wp 2>/dev/null; wait $wp 2>/dev/null
 R1=/tmp/.${N_STEM}_r1.$$
 on B "docker wait $C >/dev/null 2>&1; docker logs $C" > $R1 2>&1; on A "cat > $RUN/rank1.log" < $R1; rm -f $R1
 r1=$(on B "docker inspect -f {{.State.ExitCode}} $C 2>/dev/null")

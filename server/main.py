@@ -277,7 +277,8 @@ from kvguard import KvGuard  # noqa: E402
 # takes the room left (the same chunk count on all)
 if KV_POOL:  # (the binding's kv_pool_init(reserve_gib, max_gib, warm); positional: the link forwards no keywords)
     m.kv_pool_init(float(sv["memory_free_gib"]), float(sv["kv_pool_gib"]), True)
-kv = KvGuard(eng, sv["context"], sv["output_reserve"], float(sv["memory_floor_gib"]), WORLD, MEM_FIELD)
+kv = KvGuard(eng, sv["context"], sv["output_reserve"], float(sv["memory_floor_gib"]), WORLD, MEM_FIELD,
+             float(sv["memory_wait_seconds"]))
 sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_end=chat.think_end,
                   loop_guard=S["thinking"]["loop_guard"], block=BLOCK, kv=kv,
                   checkpoints=sv["checkpoints"], checkpoint_every=sv["checkpoint_every"],
@@ -289,7 +290,12 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_en
                   vcost=VerifyCost(BLOCK, dc["verify_ms"], dc["draft_ms"]) if BLOCK and settings.patch_on(eng, "verify_cost")
                   else None)
 SERVED = sv["served_name"] or names.SERVED  # the model name in the API (empty setting: plus.toml served)
-front.app = build(chat, sched, SERVED, kv.max_tokens(), S["thinking"], int(sv["max_tokens"]))
+GUIDE = None
+if settings.patch_on(eng, "tool_grammar"):  # P808: tool_choice required / named under the call's grammar (grammar.py)
+    import grammar  # noqa: E402
+    GUIDE, why = grammar.make(chat, facts["vocab"], eng)
+    (qlog.ok if GUIDE is not None else qlog.warn)("grammar", f"P808 tool_grammar · {why}")
+front.app = build(chat, sched, SERVED, kv.max_tokens(), S["thinking"], int(sv["max_tokens"]), guide=GUIDE)
 d = chat.defaults
 pool = (f"KV pool {kv.total * 2 / 1024:.1f} GiB · ≤ {kv.max_tokens():,} tokens a request" if kv.pool else
         f"{sv['context'] // 1024}K each")

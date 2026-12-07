@@ -25,8 +25,9 @@ cache's shared blocks — nothing read again, no second copy — only the chunks
 slot idle longest starts over. The same bits as reading the whole prompt.
 Memory (kvguard.KvGuard, P125 kv_pool): the slots' caches come from one shared pool; a request is placed when the pool
 can hold its prompt + min(max_tokens, server.output_reserve) beside the running requests' reservations (idle slots give
-theirs back first), a reply takes more as it grows, and new requests wait while either node's MemAvailable is below
-server.memory_floor_gib.
+theirs back first), a reply takes more as it grows, and new requests wait while a node's MemAvailable is below
+server.memory_floor_gib (the engine first gives back what it can rebuild, its optional mem_reclaim) — each at most
+server.memory_wait_seconds, then it ends with an error (HTTP 503); running requests are never cut.
 
 Each loop iteration: at most one prefill chunk, then one decode step over every decoding sequence (Engine step +
 sampling on the GPU: penalties, temperature, min_p, top-k, top-p — deterministic and batch-invariant; the Philox
@@ -53,7 +54,13 @@ cap − 1 of them. Every rule above holds token for token because a round
 never emits past a point where the server could change or end the reply: its cap stops at max_tokens, at the context's
 end, at the thinking budget's and the loop guard's first possible forced token, and at a draft that is an end token,
 the one-call stop token or (tool_choice forcing pending) </think> — so a forced token is always the round's last, not
-yet run, and a slot's history is exactly what plain decoding leaves. A forced token has no target row that produced
+yet run, and a slot's history is exactly what plain decoding leaves.
+P808 tool_grammar (a request with a grammar matcher, Req.gm — app.py, grammar.py): from its forced call opening on
+(thinking off: the first draw; on: the draw after the injected opening) each draw of that sequence is made under the
+matcher's next-token mask, sent with the step (spec_mask, used once by the slot's next draw: spec_begin, run, or a
+round's row 0), and the drawn token fed to the matcher; while constrained the sequence emits one token a round (cap 1;
+the engine verifies none of its drafts, and no copy round runs for it) — the other sequences keep their drafts and
+their tokens. The matcher's end ends the constraint; a mask still pending when the request ends is cleared. A forced token has no target row that produced
 it: the engine drops that sequence's drafts (spec_last) and its next round verifies none — one plain target step over
 the forced token — whose row the drafts resume from. Greedy requests get plain decoding's tokens bit for bit.
 How many drafts a round verifies: every one (the base), or with P230 verify_cost (VerifyCost below) for all its
@@ -119,7 +126,8 @@ change nothing. Every step names its kind (iface.PROMPT / LAST / INJECT / DECODE
   ckpt_drop(id) · peek.ckpt_on() · peek.ckpt_need(pos) → pool chunks of one checkpoint at history pos (the layout is the
   engine's) · peek.ckpt_chunks(id) → the chunks buffer id maps.
   kvguard: peek.kv_on / kv_total / kv_need / kv_held / kv_sole (chunks only that slot maps) / kv_shared(q) (chunks a
-  share at q maps from the holder) / kv_copies(q) (chunks it copies) / kv_free, mem_free()."""
+  share at q maps from the holder) / kv_copies(q) (chunks it copies) / kv_free, mem_free(), mem_reclaim() (optional:
+  memory the engine rebuilds on its next use, given back below the floor)."""
 import collections
 import math
 import queue
@@ -315,10 +323,15 @@ class Req:
         # prefix_out = the same tokens already appended to the prompt, emitted first (thinking off), stop_tok = end
         # the reply after this token (named, or parallel_tool_calls false)
         self.force, self.prefix_out, self.stop_tok, self.inj = None, None, None, None
+        # P808: the call's grammar matcher (grammar.Matcher: mask() → bytes, accept(tokens) → bool, done) — active once
+        # the forced opening is placed (force None); gm_pend: a mask was sent and no draw has used it yet
+        self.gm, self.gm_pend = None, False
         self.min_p, self.pen = 0.0, (1.0, 0.0, 0.0)  # min_p; (repetition, frequency, presence) penalties
         self.n_prompt = len(prompt)  # the prompt without tokens forced onto its end (tool_choice, thinking off)
         self.reuse = "reset"
         self.error = None  # why the server refused it (sent to the client)
+        self.retry_after = None  # a refusal the client may retry: seconds (the HTTP front's Retry-After)
+        self.t_low = None  # kvguard: when it began waiting while memory is below the floor (None: not waiting so)
         self.cp, self.cp_nodraft = None, False  # P168: copy state (copy_draft.State); a copy went on: no drafter drafts
         self.cpn = [0, 0, 0, 0]  # P168 copy rounds of this request: rounds, taken whole, rows verified, tokens emitted
         self.cend = None  # server.decode_chunk: the end of the prompt chunk being read in pieces
@@ -760,8 +773,10 @@ class Scheduler:
             self._ck_take(s)  # P146: at len(P) − 1 (the prompt's rest was one row: no fill before it)
         if self.block:  # draft rounds: a plain step (its logits row gathered), the first token and the first drafts from it
             self.eng.step(iface.LAST, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], False, [])
+            self._gm_send([r])
             t = self._begin(r)
         else:  # (the kernels of a LAST step are the binding's table, docs/iface.md §1.3)
+            self._gm_send([r])
             t = self.eng.run(iface.LAST, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], *self._args([r], [len(P)]))[0]
         s.hist += P[c0:c1]
         r.pf = c1
@@ -785,6 +800,7 @@ class Scheduler:
             x[3] += 1
         pos = [len(r.slot.hist) for r in rs]
         self._flush()
+        self._gm_send(rs)
         toks = self.eng.run(iface.DECODE, [r.last for r in rs], pos, [r.slot.i for r in rs], list(range(B + 1)),
                             *self._args(rs, [p + 1 for p in pos]))
         x = self.rstats.setdefault(B, [0, 0.0, 0.0, 0])
@@ -838,9 +854,29 @@ class Scheduler:
         the reply on its last): thinking budget / loop guard, tool_choice forcing, then out."""
         out = [self._think(r, t) for t in toks]
         r.last = out[-1]
+        if self._gm(r):  # P808: the drawn token(s) into the call's grammar (its mask chose them)
+            r.gm_pend = False
+            if not r.gm.accept(out):
+                qlog.warn("grammar", f"#{r.id}: token(s) {out} outside the call's grammar — the rest is not constrained")
+                r.gm = None
+            elif r.gm.done:
+                r.gm = None
         if r.force and not r.thinking and r.last == self.think_end:  # the call's opening follows </think> at once
             r.state, r.inj, r.force = "inject", list(r.force), None
         self._emit(r, out)
+
+    # ---- P808 tool_grammar ------------------------------------------------------------------------------------------
+    @staticmethod
+    def _gm(r):
+        """r decodes under its call grammar now (a matcher, and the forced opening placed)"""
+        return r.gm is not None and r.force is None
+
+    def _gm_send(self, rs):
+        """the next-token mask of each constrained sequence of rs, for the engine's next draw of its slot"""
+        for r in rs:
+            if self._gm(r):
+                self.eng.spec_mask(r.slot.i, r.gm.mask())
+                r.gm_pend = True
 
     # ---- draft rounds -------------------------------------------------------------------------------------------
     def _begin(self, r):
@@ -866,7 +902,10 @@ class Scheduler:
         """Tokens r's next round may emit: up to max_tokens and the context's end (its rows stay below ctx), to the
         thinking budget's and the loop guard's first possible forced token, and to the first draft that would end the
         reply (an end token, the one-call stop token) or, with tool_choice forcing pending, close the thinking (draft i
-        is emitted as token i + 1). drafts: the round's (the drafter's or a copy's)."""
+        is emitted as token i + 1). drafts: the round's (the drafter's or a copy's). P808: one while the sequence is
+        constrained (it verifies no drafts)."""
+        if self._gm(r):
+            return 1
         cap = max(1, min(r.max_tokens - r.n_out, self.ctx - len(r.slot.hist)))
         if r.thinking and self.think_end is not None:
             if r.budget is not None:
@@ -904,7 +943,7 @@ class Scheduler:
             y[4] += 1
         self._prevk = None
         if self.copy:
-            if B == 1 and self._copy_round(rs[0], t0):
+            if B == 1 and not self._gm(rs[0]) and self._copy_round(rs[0], t0):  # (P808: no copies while constrained)
                 return
             nd = [r for r in rs if r.cp_nodraft]  # a copy that went on made no drafts: from its verify row now
             for r in nd:
@@ -912,7 +951,7 @@ class Scheduler:
             if nd:
                 self.eng.spec_draft([r.slot.i for r in nd])
         peek = self.peek
-        ds = [list(peek.spec_drafts(r.slot.i)) for r in rs]
+        ds = [[] if self._gm(r) else list(peek.spec_drafts(r.slot.i)) for r in rs]  # (P808: none verified)
         caps = [self._cap(r, d) for r, d in zip(rs, ds)]
         vc = self.vc
         cf = [list(self.conf(r.slot.i)) if self.conf else [] for r in rs] if vc else None
@@ -924,6 +963,7 @@ class Scheduler:
             caps = [c if self.pdraw and r.temp > 0 else min(c, k + 1) for r, c, k in zip(rs, caps, ks)]
         e0 = self.vstats(False) if self.vstats else None
         self._flush()
+        self._gm_send(rs)
         outs = self.eng.spec_round([r.slot.i for r in rs], True, caps)
         nv = list(peek.spec_verified())  # the drafts each sequence verified (the engine's rule: caps, prob drafts, …)
         x = self.rstats.setdefault(B, [0, 0.0, 0.0, 0])
@@ -1026,6 +1066,7 @@ class Scheduler:
                 self.eng.pen_add(s.i, ids)
             self.eng.step(iface.INJECT, ids, list(range(p, p + len(ids))), [s.i], [0, len(ids)], False, [])
             s.hist += ids
+            self._gm_send([r])
             t = self._begin(r)
             r.state, r.inj = "decode", None
             self._emit(r, list(T))
@@ -1111,6 +1152,10 @@ class Scheduler:
             self._flush(True)
 
     def _finish(self, r, why):
+        if r.gm_pend:  # P808: a mask no draw used (the step before it ended the request): cleared
+            r.gm_pend = False
+            self.eng.spec_mask(r.slot.i, b"")
+        r.gm = None
         r.state = "done"
         if r in self.running:
             self.running.remove(r)
@@ -1184,6 +1229,8 @@ class Scheduler:
                     self._finish(r, "abort")
             if self.draining and not (self.waiting or self.running):
                 return
+            if self.kv is not None:  # waiting while memory stays below the floor: at most memory_wait_seconds
+                self.kv.overdue(self)
             while self.waiting:
                 got = self._place(self.waiting[0])
                 if got is None:  # refused (it got its error)

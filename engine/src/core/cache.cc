@@ -71,13 +71,25 @@ int Caches::state_kind(const std::string& name, size_t bytes, int layers, int sp
   return int(k_.size()) - 1;
 }
 
+int Caches::ring_kind(const std::string& name, size_t row_bytes, int layers, long ring_rows) {
+  if (ready_ || !row_bytes || layers < 1 || ring_rows < 1 || (size_t(ring_rows) * row_bytes) % 16)
+    qlog::fail("cache", "ring kind %s", name.c_str());
+  Kind k{name, false, row_bytes, layers};
+  k.ring = ring_rows, k.lb = up(size_t(ring_rows) * row_bytes, kAlign);
+  k.pack = pool_ && layers > 1 && size_t(ring_rows) * row_bytes < KvPool::kChunk;
+  k_.push_back(std::move(k));
+  return int(k_.size()) - 1;
+}
+
 size_t Caches::bytes(const Kind& k, long tokens) const {  // this rank's bytes of a slot holding `tokens` positions
+  if (k.ring) return k.pack ? k.lb * k.layers : ring_rows_bytes(k, covered(tokens));
   const long e = (covered(tokens) + k.ratio - 1) / k.ratio;
   if (!k.page_rows) return size_t(e) * k.row;
   const long g = (e + k.page_rows - 1) / k.page_rows;  // pages; split: ⌈g / split⌉ on every rank (the same pool counts)
   return size_t((g + k.split - 1) / k.split) * k.page_rows * k.row;
 }
 uint8_t* Caches::base(const Kind& k, int layer) const {
+  if (k.pack) return static_cast<uint8_t*>(pool_->ptr(k.arr.at(0))) + k.lb * size_t(layer);
   return pool_ ? static_cast<uint8_t*>(pool_->ptr(k.arr.at(layer))) : k.mem.at(layer);
 }
 
@@ -85,7 +97,8 @@ void Caches::ready(cudaStream_t s) {
   if (ready_) return;
   for (auto& k : k_) {
     if (!k.state) {
-      size_t most = bytes(k, max_pos_);
+      // (a ring: its whole rows as address range whatever the context — the kernels' row = position mod ring rows)
+      size_t most = k.ring ? (k.pack ? k.lb * k.layers : size_t(k.ring) * k.row) : bytes(k, max_pos_);
       if (k.stride_rows) {  // whole rows a slot (with the pool: whole stride_rows rows, chunk multiples)
         const size_t u = (pool_ ? size_t(k.stride_rows) : 1) * k.row;
         most = (most + u - 1) / u * u;
@@ -98,7 +111,7 @@ void Caches::ready(cudaStream_t s) {
         most = c * KvPool::kChunk;
       }
       if (pool_) {
-        for (int L = 0; L < k.layers; L++) k.arr.push_back(pool_->add(most, S_));
+        for (int L = 0; L < arrays(k); L++) k.arr.push_back(pool_->add(most, S_));
         k.stride = (long long)(KvPool::chunks_for(most) * KvPool::kChunk);
       } else {  // P125 off: whole, zeroed
         k.stride = (long long)(k.stride_rows ? most : up(most, kAlign));
@@ -157,7 +170,7 @@ void Caches::ready(cudaStream_t s) {
 
 PosView Caches::pos(int kind, int layer) const {
   const Kind& k = k_.at(kind);
-  if (k.state || layer < 0 || layer >= k.layers) qlog::fail("cache", "pos view %s layer %d", k.name.c_str(), layer);
+  if (k.state || k.ring || layer < 0 || layer >= k.layers) qlog::fail("cache", "pos view %s layer %d", k.name.c_str(), layer);
   return PosView{base(k, layer), k.stride, int(k.row), k.ratio};
 }
 PageView Caches::pages(int kind, int layer) const {
@@ -170,6 +183,7 @@ PageView Caches::pages(int kind, int layer) const {
 uint8_t* Caches::row_at(int kind, int layer, int slot, long p) const {
   const Kind& k = k_.at(kind);
   if (k.state) qlog::fail("cache", "row_at: %s is a state", k.name.c_str());
+  if (k.ring) return base(k, layer) + size_t(k.stride) * slot + size_t(p % k.ring) * k.row;
   const long e = p / k.ratio;
   uint8_t* b = base(k, layer) + size_t(k.stride) * slot;
   if (!k.page_rows) return b + size_t(e) * k.row;
@@ -189,6 +203,11 @@ StateView Caches::state(int kind, int layer) const {
   if (!k.state || layer < 0 || layer >= k.layers) qlog::fail("cache", "state view %s layer %d", k.name.c_str(), layer);
   return StateView{k.mem[layer], k.stride, (long long)k.row, k.pages, k.dlive};
 }
+RingView Caches::ring(int kind, int layer) const {
+  const Kind& k = k_.at(kind);
+  if (!k.ring || layer < 0 || layer >= k.layers) qlog::fail("cache", "ring view %s layer %d", k.name.c_str(), layer);
+  return RingView{base(k, layer), k.stride, int(k.ring), int(k.row)};
+}
 RecView Caches::rec(int kind, int layer) const {
   const Kind& k = k_.at(kind);
   if (!k.rec_rows || layer < 0 || layer >= k.layers) qlog::fail("cache", "record view %s layer %d", k.name.c_str(), layer);
@@ -200,7 +219,7 @@ size_t Caches::need(long tokens) const {
   size_t n = 0;
   if (pool_)
     for (const auto& k : k_)
-      if (!k.state) n += size_t(k.layers) * KvPool::chunks_for(bytes(k, tokens));
+      if (!k.state) n += size_t(arrays(k)) * KvPool::chunks_for(bytes(k, tokens));
   return n;
 }
 
@@ -310,6 +329,7 @@ size_t Caches::ckpt_bytes(long q) const {
   size_t n = 0;
   for (const auto& k : k_) {
     if (k.state) n += size_t(k.layers) * k.row;
+    else if (k.ring) n += size_t(k.layers) * ring_rows_bytes(k, q);
     else if (k.ratio > 1 && q % k.ratio) n += size_t(k.layers) * open_bytes(k);
   }
   return n;
@@ -338,7 +358,8 @@ void Caches::ckpt_init(int n, cudaStream_t s) {
   if (ck_.empty()) {  // address ranges only: a buffer's chunks are mapped at its save
     ck_max_ = 0;
     for (const auto& k : k_)
-      if (k.state || k.ratio > 1) ck_max_ += size_t(k.layers) * (k.state ? k.row : open_bytes(k));
+      if (k.state || k.ring || k.ratio > 1)
+        ck_max_ += size_t(k.layers) * (k.state ? k.row : k.ring ? ring_rows_bytes(k, k.ring) : open_bytes(k));
     ck_.assign(n, Ck{});
     if (ck_max_) {
       const int first = pool_->add(ck_max_, n);
@@ -352,7 +373,7 @@ void Caches::ckpt_init(int n, cudaStream_t s) {
   for (auto& e : ck_) ck_free(e);
 }
 
-// the checkpoint's bytes ⇄ the slot's live state pages and its pooled kinds' open rows
+// the checkpoint's bytes ⇄ the slot's live state pages, its rings' rows below q and its pooled kinds' open rows
 void Caches::move(int slot, long q, uint8_t* ck, bool save, cudaStream_t s) {
   auto cp = [&](uint8_t* c, uint8_t* live, size_t n) {
     CUDA_CHECK(cudaMemcpyAsync(save ? c : live, save ? live : c, n, cudaMemcpyDeviceToDevice, s));
@@ -362,6 +383,9 @@ void Caches::move(int slot, long q, uint8_t* ck, bool save, cudaStream_t s) {
     if (k.state) {
       for (int L = 0; L < k.layers; L++, o += k.row)
         cp(ck + o, k.mem[L] + size_t(k.stride) * slot + size_t(k.hlive[slot]) * k.row, k.row);
+    } else if (k.ring) {
+      const size_t n = ring_rows_bytes(k, q);
+      for (int L = 0; L < k.layers; L++, o += n) cp(ck + o, base(k, L) + size_t(k.stride) * slot, n);
     } else if (k.ratio > 1 && q % k.ratio) {  // (a split kind: the owner copies, both count the bytes)
       for (int L = 0; L < k.layers; L++, o += open_bytes(k))
         if (uint8_t* p = open_at(k, L, slot, q)) cp(ck + o, p, open_bytes(k));
@@ -406,19 +430,22 @@ void Caches::span(const Kind& k, long q, size_t& lo, size_t& hi) const {
   hi = size_t((g1 + k.split - 1) / k.split) * pb;
 }
 
-size_t Caches::share_maps(long q) const {
+size_t Caches::share_maps(long q) const {  // (rings: never shared)
   size_t n = 0, lo, hi;
   if (pool_)
     for (const auto& k : k_)
-      if (!k.state) span(k, q, lo, hi), n += size_t(k.layers) * (lo / KvPool::kChunk);
+      if (!k.state && !k.ring) span(k, q, lo, hi), n += size_t(k.layers) * (lo / KvPool::kChunk);
   return n;
 }
 
-size_t Caches::share_copies(long q) const {
+size_t Caches::share_copies(long q) const {  // (rings: q's rows + slack mapped new, filled from the checkpoint)
   size_t n = 0, lo, hi;
   if (pool_)
-    for (const auto& k : k_)
-      if (!k.state) span(k, q, lo, hi), n += size_t(k.layers) * (KvPool::chunks_for(hi) - lo / KvPool::kChunk);
+    for (const auto& k : k_) {
+      if (k.state) continue;
+      if (k.ring) n += size_t(arrays(k)) * KvPool::chunks_for(bytes(k, q));
+      else span(k, q, lo, hi), n += size_t(k.layers) * (KvPool::chunks_for(hi) - lo / KvPool::kChunk);
+    }
   return n;
 }
 
@@ -436,6 +463,13 @@ long Caches::ckpt_restore(int slot, int id, long hist, cudaStream_t s) {
   bool cut = false;
   for (const auto& x : k_) {
     if (x.state) continue;
+    if (x.ring) {  // (never shared: its chunks past q's rows + slack go back)
+      for (int a : x.arr) {
+        const size_t have = pool_->mapped(a + slot) / C, keep = KvPool::chunks_for(bytes(x, q));
+        back += have > keep ? have - keep : 0;
+      }
+      continue;
+    }
     span(x, q, lo, hi);
     for (int a : x.arr) {
       const size_t have = pool_->mapped(a + slot) / C;
@@ -459,6 +493,10 @@ long Caches::ckpt_restore(int slot, int id, long hist, cudaStream_t s) {
     if (x.slot == slot && x.pos > q) ck_free(x);
   for (const auto& x : k_) {
     if (x.state) continue;
+    if (x.ring) {  // (q's rows + slack stay mapped: the checkpoint's rows go back into them below)
+      for (int a : x.arr) pool_->shrink(a + slot, bytes(x, q));
+      continue;
+    }
     span(x, q, lo, hi);
     for (int a : x.arr) {
       const size_t have = pool_->mapped(a + slot) / C;
@@ -494,6 +532,11 @@ long Caches::ckpt_share(int dst, int id, long src_hist, cudaStream_t s) {
   size_t lo, hi;
   for (const auto& x : k_) {  // below lo the holder's chunks mapped again, up to hi copies of its chunks
     if (x.state) continue;
+    if (x.ring) {  // its own chunks for q's rows + slack (the checkpoint's rows copied in below)
+      for (int a : x.arr)
+        if (!pool_->grow(a + dst, bytes(x, q), s)) qlog::fail("kv pool", "slot %d: no chunk for a ring (counted before)", dst);
+      continue;
+    }
     span(x, q, lo, hi);
     for (int a : x.arr) {
       if (pool_->mapped(a + src) < KvPool::chunks_for(hi) * C)

@@ -1,8 +1,11 @@
 // test_ring.cu — the ring transport (kernels/comm/ring.h) on N ranks: bits and µs. No torch, no engine: built with
-// nvcc from ring.cu and this file (tools/ring_test.sh builds and runs it on the nodes).
+// nvcc from ring.cu, model/patches.cc and this file in an engine export (tools/ring_test.sh builds and runs it on the
+// nodes), e.g. nvcc … -DPLUS_NS=<short> -DPLUS_ENVP=<ENV> -D<ENV>_PATCH=PLUS_PATCH -I engine/src
+// engine/src/kernels/comm/ring.cu engine/src/model/patches.cc engine/tests/test_ring.cu -libverbs
 //
 //   test_ring --rank R --world N --links "<links>" [--port P]   one rank per node (links: core/transport.h format,
 //                                                                 next=<hca>/<ip>/<peer_ip>[/<gid>]+…;prev=…)
+//   test_ring --rank R --world N --links "<links>" --large 1   P709's large variants (run_large below), no bit cases
 //   test_ring --loop N --hca <dev>[,<dev2>] --ip <ip>[,<ip2>]     N ranks as threads on this node's one GPU, every
 //                                                                 rail looped back on the given device(s) — the
 //                                                                 protocol (relays, flags, sums) without the cables;
@@ -12,9 +15,13 @@
 // (fp32 adds in rank order, one bf16 rounding — the transport's rule) and compares its result bit for bit; then the
 // ranks all-gather {hash of every result but the reduce-scatter's (a different part on each rank), mismatches} and
 // rank 0 checks they are the same on every rank.
+// Every case runs three times: P709 ring_bulk off (the base), on (its defaults), and on with the bulk all-reduce forced
+// (threshold 0, 64 KiB chunks: many chunks, short last ones) — each against the same CPU reference (the patch keeps the
+// bits); the hash covers all three.
 // µs: per size, K back-to-back all-reduces captured in one CUDA graph (as the engine's step graph runs them), replayed;
-// the per-call time = replay time / K (median replay). Sizes: 64 B, 10 KB, 48 KiB (a GLM-5.3 verify step at c = 1:
-// 6 rows × 4096 bf16), 1 MiB.
+// the per-call time = replay time / K (median replay). Sizes: Ergo's decode / verify rows (1, 8, 9, 32, 36) × 8192 and
+// 16384 bf16 (16 KiB … 1152 KiB), each with P709 off, on with the all-exchange (balanced relays) and on with the bulk
+// all-reduce — which path is faster where (the bulk threshold).
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -28,6 +35,7 @@
 
 #include "core/names.h"
 #include "kernels/comm/ring.h"
+#include "model/patches.h"
 
 using namespace PLUS_NS;
 
@@ -88,9 +96,26 @@ const Case kCases[] = {
     {"all-reduce fp32 4099 (tail)", AR32, 4099},
     {"reduce-scatter bf16 4096 / part", RS16, 4096},
     {"all-gather 6 rows · 1024 + 256 B pieces", AG, 6},
+    {"all-reduce bf16 [1, 8192] (Ergo decode)", AR16, 8192},
+    {"all-reduce bf16 [9, 8192] (Ergo verify c=1)", AR16, 73728},
+    {"all-reduce bf16 [36, 16384] (Ergo verify c=4)", AR16, 589824},
+    {"all-reduce bf16 1 MiB + 192 B (bulk tail)", AR16, 524384},
+    {"all-reduce fp32 256 Ki (bulk fp32)", AR32, 262144},
+    {"reduce-scatter bf16 196608 / part (2 calls)", RS16, 196608},
+    {"reduce-scatter bf16 100000 / part (pieces, short last)", RS16, 100000},
 };
 constexpr int kCases_n = int(sizeof kCases / sizeof kCases[0]);
 constexpr size_t kBufBytes = size_t(4) << 20;
+constexpr int kPasses = 3;  // P709 off · on · on with the bulk all-reduce forced (64 KiB chunks)
+// every rank alike, between barriers (--loop: one process-wide switch, the ranks' threads at different calls); passes
+// in order, so the defaults stand until pass 2
+void set_mode(RingRdma& R, bool on, long long bulk_from, int bulk_kb) {
+  R.barrier();
+  patch::set(patch::ring_bulk, on);
+  R.tune(bulk_from, bulk_kb, -1);
+  R.barrier();
+}
+void set_pass(RingRdma& R, int pass) { set_mode(R, pass > 0, pass == 2 ? 0 : -1, pass == 2 ? 64 : -1); }
 
 // AG layout: per row, piece 0 = 1024 B (src rows 1024 apart), piece 1 = 256 B (src rows 512 apart); dst row =
 // [piece 0 of ranks 0 … N−1 | piece 1 of ranks 0 … N−1]
@@ -113,15 +138,18 @@ struct Result {
   std::vector<double> us;  // per timed size
 };
 
-const size_t kTimeBytes[] = {64, 10240, 49152, size_t(1) << 20};
-const int kTimeK[] = {200, 200, 100, 20};
+const int kTimeRows[] = {1, 8, 9, 32, 36};
+constexpr int kTimeN = 10, kVariants = 3;  // rows × {8192, 16384}; P709 off · all-exchange (balanced) · bulk
+const char* const kVariantName[kVariants] = {"base", "P709 all-exchange", "P709 bulk"};
 
-// one rank: every case (bits), then the timings
+// one rank: every case (bits) in every pass, then the timings
 void run_rank(RingRdma& R, int rank, int world, bool timing, char* d_in, char* d_aux, Result& res, bool verbose) {
   cudaStream_t s;
   CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
   std::vector<char> h(kBufBytes), want(kBufBytes);
-  for (int c = 0; c < kCases_n; c++) {
+  for (int cp = 0; cp < kPasses * kCases_n; cp++) {
+    const int c = cp % kCases_n, pass = cp / kCases_n;
+    if (c == 0) set_pass(R, pass);
     const Case& C = kCases[c];
     size_t out_bytes = 0, out_off = 0;
     std::fill(want.begin(), want.end(), 0);
@@ -188,16 +216,18 @@ void run_rank(RingRdma& R, int rank, int world, bool timing, char* d_in, char* d
     res.mism += bad;
     if (C.kind != RS16) res.hash = fnv(res.hash, h.data() + out_off, out_bytes);  // (RS: each rank its own part)
     if (bad || verbose)
-      std::printf("[test] rank %d · %-44s %s", rank, C.name, bad ? "" : "= CPU reference\n");
+      std::printf("[test] rank %d · pass %d · %-48s %s", rank, pass, C.name, bad ? "" : "= CPU reference\n");
     if (bad) std::printf("%lld bytes differ from the CPU reference (first at byte %zu)\n", bad, first);
   }
   if (timing) {
     char* d = d_aux;
     CUDA_CHECK(cudaMemsetAsync(d, 0, kBufBytes, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
-    for (int t = 0; t < 4; t++) {
-      const size_t n = kTimeBytes[t] / 2;
-      const int K = kTimeK[t];
+    for (int t = 0; t < kVariants * kTimeN; t++) {
+      const int v = t / kTimeN, z = t % kTimeN;
+      if (z == 0) set_mode(R, v > 0, v == 2 ? 0 : 1LL << 40, 4096);
+      const size_t n = size_t(kTimeRows[z / 2]) * (z % 2 ? 16384 : 8192);
+      const int K = n * 2 > (size_t(300) << 10) ? 50 : 100;
       for (int i = 0; i < 3; i++) R.all_reduce_bf16(reinterpret_cast<bf16*>(d), n, s);
       cudaGraph_t g;
       cudaGraphExec_t ge;
@@ -299,10 +329,91 @@ std::vector<std::string> split(const std::string& s, char c) {
   return v;
 }
 
+// --large 1: Comm's staging (32 MiB a call), a [4096, 8192] bf16 all-reduce (64 MiB) eager — 1 warm call, then 8 timed —
+// in P709's variants (results not checked: zeros; the bits of the default are test_comm's): base, the bulk all-reduce at
+// 8 MiB chunks (copies under a transfer on all 16 / 8 / 4 blocks; without its copies and sums: the transfer alone) and
+// at 4 MiB; then the reduce-scatters of a prefill lane (SP) — base, one post a call, in pieces (k_rsbulk)
+int run_large(const Topo& t, int rank) {
+  const size_t n = size_t(4096) * 8192;
+  char* d;
+  CUDA_CHECK(cudaMalloc(&d, 2 * n));
+  CUDA_CHECK(cudaMemset(d, 0, 2 * n));
+  cudaStream_t s;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  struct V {
+    const char* name;
+    bool on;
+    int kb, blocks, skip, copy_blocks;
+  };
+  const V vs[] = {{"base", false, 8192, 16, 0, 0},
+                  {"bulk 8 MiB chunks · 16 blocks", true, 8192, 16, 0, 0},
+                  {"bulk 8 MiB · 16 · copies on 8 blocks", true, 8192, 16, 0, 8},
+                  {"bulk 8 MiB · 16 · copies on 4 blocks", true, 8192, 16, 0, 4},
+                  {"bulk 8 MiB · 16, transfer only", true, 8192, 16, 7, 0},
+                  {"bulk 4 MiB · 16", true, 4096, 16, 0, 0}};
+  {
+    RingRdma R(t, size_t(16) << 20);
+    for (const V& v : vs) {
+      set_mode(R, v.on, 0, v.kb);
+      R.tune(-1, -1, v.blocks, v.skip, v.copy_blocks);
+      R.all_reduce_bf16(reinterpret_cast<bf16*>(d), n, s);
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      R.barrier();
+      cudaEvent_t a, b;
+      CUDA_CHECK(cudaEventCreate(&a));
+      CUDA_CHECK(cudaEventCreate(&b));
+      CUDA_CHECK(cudaEventRecord(a, s));
+      for (int i = 0; i < 8; i++) R.all_reduce_bf16(reinterpret_cast<bf16*>(d), n, s);
+      CUDA_CHECK(cudaEventRecord(b, s));
+      CUDA_CHECK(cudaEventSynchronize(b));
+      float ms = 0;
+      CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+      if (rank == 0)
+        std::printf("[large] all-reduce bf16 [4096, 8192] 64 MiB · %-40s %7.2f ms · %6.2f GB/s\n", v.name, ms / 8,
+                    2.0 * n / (ms / 8) / 1e6);
+      cudaEventDestroy(a), cudaEventDestroy(b);
+    }
+    R.tune(-1, -1, -1, 0, 0);
+    // the reduce-scatters of a prefill lane (SP): [1024, 16384] (the MoE row, 8 MiB a part) and [1024, 8192] (attention,
+    // 4 MiB a part) — base, one reduce-scatter post a call, in pieces
+    struct W {
+      const char* name;
+      bool on;
+      int pipe;
+    };
+    const W ws[] = {{"base", false, 1}, {"reduce-scatter post", true, 0}, {"reduce-scatter posts in pieces", true, 1}};
+    for (size_t part : {size_t(1024) * 16384 / 4, size_t(1024) * 8192 / 4})
+      for (const W& w : ws) {
+        set_mode(R, w.on, -1, 8192);
+        R.tune(-1, -1, -1, -1, -1, w.pipe);
+        R.reduce_scatter_bf16(reinterpret_cast<bf16*>(d), part, s);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        R.barrier();
+        cudaEvent_t a, b;
+        CUDA_CHECK(cudaEventCreate(&a));
+        CUDA_CHECK(cudaEventCreate(&b));
+        CUDA_CHECK(cudaEventRecord(a, s));
+        for (int i = 0; i < 16; i++) R.reduce_scatter_bf16(reinterpret_cast<bf16*>(d), part, s);
+        CUDA_CHECK(cudaEventRecord(b, s));
+        CUDA_CHECK(cudaEventSynchronize(b));
+        float ms = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+        if (rank == 0)
+          std::printf("[large] reduce-scatter bf16 %2zu MiB (%zu MiB a part) · %-32s %7.3f ms · %6.2f GB/s of input\n",
+                      8 * part >> 20, 2 * part >> 20, w.name, ms / 16, 8.0 * part / (ms / 16) / 1e6);
+        cudaEvent_t* e[2] = {&a, &b};
+        for (auto* x : e) cudaEventDestroy(*x);
+      }
+    R.tune(-1, -1, -1, -1, -1, 1);
+  }
+  CUDA_CHECK(cudaStreamDestroy(s));
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  int rank = -1, world = 4, loop = 0, port = 29610;
+  int rank = -1, world = 4, loop = 0, port = 29610, large = 0;
   std::string links, hca, ip;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string k = argv[i], v = argv[i + 1];
@@ -313,9 +424,10 @@ int main(int argc, char** argv) {
     else if (k == "--loop") loop = std::atoi(v.c_str());
     else if (k == "--hca") hca = v;
     else if (k == "--ip") ip = v;
+    else if (k == "--large") large = std::atoi(v.c_str());
     else qlog::fail("test", "unknown option %s", k.c_str());
   }
-  const size_t max_elems = size_t(1) << 19;  // 1 MiB of bf16 a call (Pico's cap)
+  const size_t max_elems = size_t(1) << 20;  // 2 MiB of bf16 a call: Ergo's verify rows in one (the 3 MiB case splits)
   if (loop) {  // N threads on this GPU, rails looped back
     setenv(PLUS_ENV("RING_CPU"), "-1", 1);  // N proxies: none pinned to one CPU
     const auto hs = split(hca, ','), is = split(ip, ',');
@@ -349,7 +461,8 @@ int main(int argc, char** argv) {
     for (int r = 0; r < loop; r++) same = same && res[r].hash == res[0].hash, bad += res[r].mism;
     if (!same || bad) qlog::fail("test", "loop %d ranks: %s, %lld bytes differ from the CPU reference", loop,
                                  same ? "results the same on every rank" : "results DIFFER between ranks", bad);
-    qlog::ok("test", "loop %d ranks · %d cases · every rank = CPU reference, bit for bit · hash %016llx", loop, kCases_n,
+    qlog::ok("test", "loop %d ranks · %d cases × %d passes · every rank = CPU reference, bit for bit · hash %016llx", loop,
+             kCases_n, kPasses,
              (unsigned long long)res[0].hash);
     return 0;
   }
@@ -357,6 +470,7 @@ int main(int argc, char** argv) {
   t.world = world, t.rank = rank, t.port = port;
   if (rank < 0 || rank >= world || !parse_links_local(links, t)) qlog::fail("test", "need --rank, --world, --links");
   CUDA_CHECK(cudaSetDevice(0));
+  if (large) return run_large(t, rank);
   char *d_in, *d_aux;
   CUDA_CHECK(cudaMalloc(&d_in, kBufBytes));
   CUDA_CHECK(cudaMalloc(&d_aux, kBufBytes));
@@ -378,13 +492,13 @@ int main(int argc, char** argv) {
     if (!same || bad)
       qlog::fail("test", "%d ranks: %s, %lld bytes differ from the CPU reference", world,
                  same ? "results the same on every rank" : "results DIFFER between ranks", bad);
-    qlog::ok("test", "bits · %d ranks · %d cases · every rank = CPU reference and = each other · hash %016llx", world,
-             kCases_n, (unsigned long long)all[0].hash);
-    std::printf("[test] µs a call (all-reduce bf16, %d-call graph replays, median):", kTimeK[0]);
-    for (int i = 0; i < 4; i++)
-      std::printf(" %s %.2f ·", kTimeBytes[i] >= 1048576 ? "1 MiB" : kTimeBytes[i] >= 49152 ? "48 KiB"
-                                : kTimeBytes[i] >= 10240 ? "10 KB" : "64 B", res.us[i]);
-    std::printf("\n");
+    qlog::ok("test", "bits · %d ranks · %d cases × %d passes (P709 off / on / bulk forced) · every rank = CPU reference "
+             "and = each other · hash %016llx", world, kCases_n, kPasses, (unsigned long long)all[0].hash);
+    std::printf("[test] µs a call (all-reduce bf16, 100 / 50-call graph replays, median): rows × width · %s / %s / %s\n",
+                kVariantName[0], kVariantName[1], kVariantName[2]);
+    for (int z = 0; z < kTimeN; z++)
+      std::printf("[time] [%2d, %5d] %7.1f KiB · %7.1f / %7.1f / %7.1f µs\n", kTimeRows[z / 2], z % 2 ? 16384 : 8192,
+                  kTimeRows[z / 2] * (z % 2 ? 32.0 : 16.0), res.us[z], res.us[kTimeN + z], res.us[2 * kTimeN + z]);
   }
   return (!same || bad) ? 1 : 0;
 }

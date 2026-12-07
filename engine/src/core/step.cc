@@ -68,15 +68,30 @@ void L2Prefetch::join() {
 
 // ---- step-graph cache -----------------------------------------------------------------------------------------------
 void GraphCache::clear() {
-  for (auto& g : g_)
+  for (auto& g : g_) {
     for (cudaGraphExec_t x : g.exec)
       if (x) cudaGraphExecDestroy(x);
-  g_.clear();
+    g.exec.clear(), g.made = false, g.calls = 0, g.nodes = 0;
+  }
+  if (!frozen_) g_.clear();
+}
+size_t GraphCache::held() const {
+  return size_t(std::count_if(g_.begin(), g_.end(), [](const Ent& g) { return g.made; }));
+}
+size_t GraphCache::nodes() const {
+  size_t n = 0;
+  for (const Ent& g : g_) n += g.nodes;
+  return n;
 }
 
 size_t GraphCache::run(const std::vector<long>& key, int nparts, size_t cap, cudaStream_t s,
                        const std::function<void()>& eager, const std::function<void(int)>& part) {
   auto it = std::find_if(g_.begin(), g_.end(), [&](const Ent& g) { return g.key == key; });
+  if (it == g_.end() && frozen_) {  // outside the frozen set: eagerly, not kept
+    out_++;
+    eager();
+    return 0;
+  }
   if (it == g_.end()) {  // first time: eagerly
     if (g_.size() >= cap) {
       auto lru = std::min_element(g_.begin(), g_.end(), [](const Ent& a, const Ent& b) { return a.used < b.used; });
@@ -107,7 +122,7 @@ size_t GraphCache::run(const std::vector<long>& key, int nparts, size_t cap, cud
       nodes += n;
       it->exec.push_back(x);
     }
-    it->made = true;
+    it->made = true, it->nodes = nodes;
     it->calls = gc.issued ? gc.issued() - c0 : 0;
     ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     all_ms_ += ms_, made_++;

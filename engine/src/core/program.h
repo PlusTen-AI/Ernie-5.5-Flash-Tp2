@@ -137,6 +137,8 @@ struct POp {
   bool seg_end = false;    // its segment ends after it (every lane runs it before the next op's first lane)
   int whole_rows = 0;      // kWhole: one call only up to this many rows (0: any); a larger step runs it lane by lane
   bool hoist = false;      // before the run of kWhole ops before it (lanes only)
+  bool coll_lanes = false; // kWhole with a kGather / kCustom collective: issued lane by lane like P673's all-reduces
+                           // (its pieces called with each lane's rows; off: one call over the step)
 };
 
 struct PMode {

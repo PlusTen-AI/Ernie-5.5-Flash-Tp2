@@ -20,8 +20,10 @@
 //   C        the largest ≤ 8 whose R clusters are co-resident (cands_cluster; measured: larger clusters cost more in the
 //            merge than they save in the pass, and a size that leaves R clusters for a second wave doubles the time).
 // The result is a property of the half (Z is a total order): neither C, the cap, the path nor the gather order changes it.
-// sample_rows_sparse: one CTA (128 threads) per row: thread j holds candidate j of the two records, its merged rank
-//   = its index + the other list's entries above it; the top kk in rank order → weights (row maximum = the top one),
+// World W (template; 2 = TP2, 4 = TP4): W records a row, the same merge over W lists (an entry's rank = its index + the
+//   entries above it in the other W − 1 lists); W = 2 is the TP2 arithmetic as it was.
+// sample_rows_sparse: one CTA (W·64 threads) per row: thread j holds candidate j of the W records, its merged rank
+//   = its index + the other lists' entries above it; the top kk in rank order → weights (row maximum = the top one),
 //   W_K, the top-p cut (the first rank whose inclusive prefix reaches ⌈p·W_K⌉), W', the draw in index order
 //   (list_draw's rule) — sample_rows' truncated list path step by step.
 // spec_accept_sparse: one CTA (16 warps) per sequence: the warps cut every row of the sequence (2k + 1) into its kept
@@ -89,7 +91,8 @@ __device__ __forceinline__ void cpush(u64 z, CSm& sm) {
 }
 
 // grid (C, R), cluster (C): row r of x [R, Vh] (ids off + v) → out[r] (kRec entries).
-__global__ void __launch_bounds__(kCT) k_cands(const float* x, int Vh, int off, SparseCand* out) {
+// ninf_ok (P807 strict rows): a −inf logit does not set the flag — NaN, +inf and a part whose every logit is −inf do.
+__global__ void __launch_bounds__(kCT) k_cands(const float* x, int Vh, int off, SparseCand* out, bool ninf_ok) {
   __shared__ CSm sm;
   const cg::cluster_group cl = cg::this_cluster();
   const int C = int(cl.num_blocks()), c = int(cl.block_rank()), r = blockIdx.y;
@@ -115,7 +118,7 @@ __global__ void __launch_bounds__(kCT) k_cands(const float* x, int Vh, int off, 
       const float e[4] = {v[u].x, v[u].y, v[u].z, v[u].w};
 #pragma unroll
       for (int j = 0; j < 4; j++) {
-        bad |= ok & !(fabsf(e[j]) < INFINITY);
+        bad |= ok & (ninf_ok ? !(e[j] < INFINITY) : !(fabsf(e[j]) < INFINITY));
         const bool tk = ok & ((mi < 0) | ((mv == mv) & !(e[j] <= mv)));
         s2 = ok ? fmaxf(s2, tk ? mv : e[j]) : s2;
         mv = tk ? e[j] : mv;
@@ -210,7 +213,7 @@ __global__ void __launch_bounds__(kCT) k_cands(const float* x, int Vh, int off, 
   SparseCand* o = out + size_t(r) * kRec;
   if (C == 1) {
     for (int j = t; j < nloc; j += kCT) o[j] = cand(sm.loc[j]);
-    if (t == 0) o[kK] = {bad ? 1 : 0, 0.f};
+    if (t == 0) o[kK] = {bad || (ninf_ok && nloc > 0 && zval(sm.loc[0]) == -INFINITY) ? 1 : 0, 0.f};
     return;
   }
   for (int j = t; j < kK; j += kCT) *cl.map_shared_rank(&sm.all[c][j], 0) = j < nloc ? sm.loc[j] : 0ull;  // 0: none
@@ -232,29 +235,39 @@ __global__ void __launch_bounds__(kCT) k_cands(const float* x, int Vh, int off, 
   }
   if (t == 0) {
     uint32_t f = 0;
-    for (int c2 = 0; c2 < C; c2++) f |= sm.fall[c2];
-    o[kK] = {f ? 1 : 0, 0.f};
+    u64 top = 0;
+    for (int c2 = 0; c2 < C; c2++) f |= sm.fall[c2], top = max(top, sm.all[c2][0]);
+    o[kK] = {f || (ninf_ok && top && zval(top) == -INFINITY) ? 1 : 0, 0.f};
   }
 }
 
-// ---- the truncated row from its two records --------------------------------------------------------------------------
-// st[0, 2kK): the two lists' keys; after rank_top: st[0, kk) the merged top kk in rank order (warp-level).
-__device__ __forceinline__ void rank_top(const SparseCand* r0, const SparseCand* r1, int kk, u64* st) {
+// ---- the truncated row from its W records ----------------------------------------------------------------------------
+// st[0, W·kK): the W lists' keys (rank q's record at rec + q·rs); after rank_top: st[0, kk) the merged top kk in rank
+// order (warp-level).
+template <int W>
+__device__ __forceinline__ void rank_top(const SparseCand* rec, size_t rs, int kk, u64* st) {
   const int lane = threadIdx.x & 31;
-  u64 z[4];
+  u64 z[2 * W];
 #pragma unroll
-  for (int j = 0; j < 4; j++) {
-    const int idx = lane + 32 * j;  // j < 2: rank 0's list, else rank 1's
-    z[j] = ckey((j < 2 ? r0 : r1)[idx & (kK - 1)]);
+  for (int j = 0; j < 2 * W; j++) {
+    const int idx = lane + 32 * j;  // list idx / kK (rank), entry idx % kK
+    z[j] = ckey(rec[size_t(idx / kK) * rs + (idx & (kK - 1))]);
     st[idx] = z[j];
   }
   __syncwarp();
-  int rk[4];
+  int rk[2 * W];
 #pragma unroll
-  for (int j = 0; j < 4; j++) rk[j] = ((lane + 32 * j) & (kK - 1)) + count_gt64(st + (j < 2 ? kK : 0), z[j]);
+  for (int j = 0; j < 2 * W; j++) {
+    const int idx = lane + 32 * j, q = idx / kK;
+    int r = idx & (kK - 1);
+#pragma unroll
+    for (int q2 = 0; q2 < W; q2++)
+      if (q2 != q) r += count_gt64(st + q2 * kK, z[j]);
+    rk[j] = r;
+  }
   __syncwarp();
 #pragma unroll
-  for (int j = 0; j < 4; j++)
+  for (int j = 0; j < 2 * W; j++)
     if (rk[j] < kk) st[rk[j]] = z[j];
   __syncwarp();
 }
@@ -263,7 +276,7 @@ __device__ __forceinline__ void rank_top(const SparseCand* r0, const SparseCand*
 // cut: jc = the last kept rank, Wc = W'. mt: min_p's weight threshold (0: off) — K ∩ M = the ranks j < kk with
 // w_j ≥ mt, a prefix (weights are non-increasing in rank order; sample.h), ≥ 1 (the top token's weight is 2^44 ≥ mt
 // for a finite c): the dense kernels' max(z_K, zm) cut exactly. Why min_p keeps the sparse conditions as they are: it
-// only removes tokens — the kept set lies inside the top kk ≤ kSparseK, which the two records hold (sample.h, P019) —
+// only removes tokens — the kept set lies inside the top kk ≤ kSparseK, which the W records hold (sample.h, P019) —
 // and M is decided by each token's own weight against the row maximum, the top candidate.
 struct Cut2 {
   u64 w0, w1;
@@ -294,16 +307,18 @@ __device__ __forceinline__ Cut2 cut_top(const u64* st, float c, int kk, float pp
 }
 
 // ---- sample_rows_sparse ------------------------------------------------------------------------------------------
+template <int W>
 struct SSm {
-  u64 key[2][kK];
+  u64 key[W][kK];
   u64 w[kK];
 };
 
-// grid R, 128 threads: row r.
-__global__ void __launch_bounds__(2 * kK) k_sample_sparse(const SparseCand* cands, int ld, int V, const float* temp,
+// grid R, W·64 threads: row r.
+template <int W>
+__global__ void __launch_bounds__(W * kK) k_sample_sparse(const SparseCand* cands, int ld, int V, const float* temp,
                                                           const int* top_k, const float* top_p, const float* min_p,
                                                           const u64* seed, const u64* ctr, int* token, float* prob) {
-  __shared__ SSm sm;
+  __shared__ SSm<W> sm;
   const int r = blockIdx.x, t = threadIdx.x, q = t / kK, i = t - q * kK;
   const SparseCand* rec = cands + (size_t(q) * ld + r) * kRec;
   const u64 z = ckey(rec[i]);
@@ -322,7 +337,10 @@ __global__ void __launch_bounds__(2 * kK) k_sample_sparse(const SparseCand* cand
   }
   if (!(T > 0.f)) {  // greedy: the row's argmax = its top candidate
     if (t == 0) {
-      token[r] = cand(max(sm.key[0][0], sm.key[1][0])).id;
+      u64 m = sm.key[0][0];
+#pragma unroll
+      for (int q2 = 1; q2 < W; q2++) m = max(m, sm.key[q2][0]);
+      token[r] = cand(m).id;
       if (prob) prob[r] = 1.f;
     }
     return;
@@ -338,7 +356,10 @@ __global__ void __launch_bounds__(2 * kK) k_sample_sparse(const SparseCand* cand
     }
     return;
   }
-  const int rk = i + count_gt64(sm.key[1 - q], z);
+  int rk = i;
+#pragma unroll
+  for (int q2 = 0; q2 < W; q2++)
+    if (q2 != q) rk += count_gt64(sm.key[q2], z);
   __syncthreads();
   if (rk < kk) sm.key[0][rk] = z;  // reuses rank 0's slots: every rank is known
   __syncthreads();
@@ -375,16 +396,17 @@ struct SRow {
   u64 W;  // W'
   int n, top;
 };
+template <int W>
 struct ASm {
   p016::Bv bv;
   SRow row[kQ0 + kSparseMaxK];
-  u64 st[kAW][2 * kK];
+  u64 st[kAW][W * kK];
 };
 
-// Warp: the row's records → its kept set (mt: min_p's weight threshold).
-__device__ void cut_rec(const SparseCand* r0, const SparseCand* r1, float c, int kk, float pp, u64 mt, SRow& o,
-                        u64* st) {
-  rank_top(r0, r1, kk, st);
+// Warp: the row's W records (rank q's at rec + q·rs) → its kept set (mt: min_p's weight threshold).
+template <int W>
+__device__ void cut_rec(const SparseCand* rec, size_t rs, float c, int kk, float pp, u64 mt, SRow& o, u64* st) {
+  rank_top<W>(rec, rs, kk, st);
   const Cut2 ct2 = cut_top(st, c, kk, pp, mt);
   const int lane = threadIdx.x & 31;
 #pragma unroll
@@ -502,8 +524,8 @@ __device__ int bv_pick(const SRow& P, const SRow& Q, const p016::Bv& bv) {
   return P.id[2 * L + ((b0 >> L & 1) ? 0 : 1)];
 }
 
-// grid B, kAT threads: sequence b (spec_accept's arguments on records). BV: P016 for T > 0 and 1 ≤ k ≤ kBvMax.
-template <bool BV>
+// grid B, kAT threads: sequence b (spec_accept's arguments on W ranks' records). BV: P016 for T > 0 and 1 ≤ k ≤ kBvMax.
+template <bool BV, int W>
 __global__ void __launch_bounds__(kAT) k_accept_sparse(const SparseCand* pc, int pld, const int* p_start,
                                                        const SparseCand* qc, int qld, const int* q_start,
                                                        const int* drafts, int V, const float* temp, const int* top_k,
@@ -511,7 +533,7 @@ __global__ void __launch_bounds__(kAT) k_accept_sparse(const SparseCand* pc, int
                                                        const u64* seed, const u64* ctr, int* n_acc, int* next,
                                                        int bvx) {
   extern __shared__ __align__(16) unsigned char raw[];
-  ASm& sm = *reinterpret_cast<ASm*>(raw);
+  ASm<W>& sm = *reinterpret_cast<ASm<W>*>(raw);
   const int b = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
   const int p0 = p_start[b], q0 = q_start[b], nd = q_start[b + 1] - q0;
   if (nd < 0 || p_start[b + 1] - p0 != nd + 1) {  // as spec_accept
@@ -533,8 +555,8 @@ __global__ void __launch_bounds__(kAT) k_accept_sparse(const SparseCand* pc, int
   int f = 0;
   if (elig) {  // flags of every row the rule may read (greedy: the target rows)
     const int nr = greedy ? nd + 1 : 2 * nd + 1;
-    for (int j = t; j < 2 * nr; j += kAT) {
-      const int row = j >> 1, q = j & 1;
+    for (int j = t; j < W * nr; j += kAT) {
+      const int row = j / W, q = j % W;
       f |= (row <= nd ? prec(row, q) : qrec(row - nd - 1, q))[kK].id;
     }
   }
@@ -546,8 +568,9 @@ __global__ void __launch_bounds__(kAT) k_accept_sparse(const SparseCand* pc, int
     if (t == 0) {
       int i = 0, a;
       for (;; i++) {
-        const SparseCand *r0 = prec(i, 0), *r1 = prec(i, 1);
-        a = cand(max(ckey(r0[0]), ckey(r1[0]))).id;
+        u64 m = ckey(prec(i, 0)[0]);
+        for (int q2 = 1; q2 < W; q2++) m = max(m, ckey(prec(i, q2)[0]));
+        a = cand(m).id;
         if (i == nd || drafts[q0 + i] != a) break;
       }
       n_acc[b] = i, next[b] = a;
@@ -556,8 +579,8 @@ __global__ void __launch_bounds__(kAT) k_accept_sparse(const SparseCand* pc, int
   }
   const u64 pm = mp_thr(min_p[b]), qm = mp_thr(q_min_p[b]);
   for (int j = warp; j < 2 * nd + 1; j += kAW) {  // every row's kept set
-    if (j <= nd) cut_rec(prec(j, 0), prec(j, 1), c, kk, pp, pm, sm.row[j], sm.st[warp]);
-    else cut_rec(qrec(j - nd - 1, 0), qrec(j - nd - 1, 1), c, kk, pp, qm, sm.row[kQ0 + j - nd - 1], sm.st[warp]);
+    if (j <= nd) cut_rec<W>(prec(j, 0), size_t(pld) * kRec, c, kk, pp, pm, sm.row[j], sm.st[warp]);
+    else cut_rec<W>(qrec(j - nd - 1, 0), size_t(qld) * kRec, c, kk, pp, qm, sm.row[kQ0 + j - nd - 1], sm.st[warp]);
   }
   __syncthreads();
   if (warp) return;
@@ -689,10 +712,11 @@ int cands_cluster(int Vh, int R) {
   return 1;
 }
 // k_accept_sparse's dynamic shared memory, once per instantiation.
-template <bool BV>
+template <bool BV, int W>
 void accept_attr() {
   static const bool done = [] {
-    CUDA_CHECK(cudaFuncSetAttribute(k_accept_sparse<BV>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(ASm))));
+    CUDA_CHECK(cudaFuncSetAttribute(k_accept_sparse<BV, W>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    int(sizeof(ASm<W>))));
     return true;
   }();
   (void)done;

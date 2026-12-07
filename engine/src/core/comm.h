@@ -34,10 +34,17 @@
 // timeline of the asynchronous collectives from timing events, no synchronization added — per call when s reaches it,
 // when the comm stream takes it and when it ends, per join the time s waits; mark() adds a point of s. Written at close
 // to XX_COMM_TRACE_FILE.rank<r> (TSV; events pre-created at start when that is set).
+//
+// XX_COMM_CALLS=<path> (diagnostics, read at start): every collective call as one line of <path>.rank<r>, written as
+// it is issued (line-buffered: complete up to a hang) — call number, kind (A F R G X H Z; lowercase asynchronous),
+// bytes, "c" while the stream is being captured (a graph's replays are not lines), the caller (symbol + offset, else
+// module + offset). Every rank must write the same lines but for the callers' addresses: diff the ranks' files to find
+// a call one rank issues and another does not (a collective sized or skipped by a rank-local value).
 #pragma once
 #include <cuda_runtime.h>
 #include <nccl.h>
 
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <string>
@@ -138,6 +145,10 @@ class Comm {
   std::vector<Trace> tr_;
   std::vector<std::string> tr_labels_;
   int tr_next_ = 0, tr_rec_[kTickets] = {};
+  // XX_COMM_CALLS (above)
+  std::FILE* ct_ = nullptr;
+  unsigned long long ct_n_ = 0;
+  void ct(char kind, size_t bytes, const void* site, cudaStream_t s);
 };
 
 }  // namespace PLUS_NS

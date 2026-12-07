@@ -19,12 +19,20 @@ output_reserve tokens' worth as it goes and ends with finish "length" only when 
 throws "KV pool full" only if this accounting was wrong (before anything changed, on every rank): that slot's request
 ends, the server goes on.
 
-Watch: every MEM_POLL_S seconds (idle too: the loop wakes for it) both nodes' MemAvailable through one tiny collective
-(engine mem_free, mirrored to every rank). Below server.memory_floor_gib on any node no new request is placed (one [mem]
-warn line; /health "low memory"); placing resumes when both are above it again. /metrics: pool chunks total / used /
-promised, MemAvailable per node (snapshot taken by the scheduler thread: the HTTP thread never calls the engine).
+Watch: every MEM_POLL_S seconds (idle too: the loop wakes for it) every node's MemAvailable through one tiny
+collective (engine mem_free, mirrored to every rank). A read below server.memory_floor_gib on any node first asks the
+engine to give back what it can rebuild (MODEL: the optional engine call mem_reclaim, mirrored — every rank runs it at
+the same point; e.g. its cached step graphs, captured again on their next use) and reads the memory again at once (one
+[mem] line: GiB freed per rank, the memory after) — when the watch turns low and again while requests wait, at most
+once every RECLAIM_S; an engine without the call skips this. Still below: no new request is placed (one [mem] warn
+line; /health "low memory"); placing resumes when every node is above it again. A request that waits while memory
+stays below the floor ends after server.memory_wait_seconds with an error (overdue: HTTP 503 + Retry-After, a stream
+an error event; one [mem] line); requests already running are never cut. /metrics: pool chunks total / used /
+promised, MemAvailable per node, reclaims, refused requests (snapshot taken by the scheduler thread: the HTTP thread
+never calls the engine).
 MODEL (server/model.py MEM_FIELD, optional): the /proc/meminfo field the engine's mem_free reads, when it is not
 MemAvailable — the [mem] lines, /health's key and the metric name say it."""
+import math
 import time
 
 import names
@@ -33,6 +41,7 @@ import qlog
 SLACK = 64        # rows a request may write past its tokens in one call (verify + draft rows, forced tokens)
 MEM_POLL_S = 5.0  # seconds between the memory reads
 SNAP_S = 0.5      # seconds between two /metrics · /health snapshots of the pool (O(running requests) engine reads)
+RECLAIM_S = 10.0  # the engine's mem_reclaim at most once in this many seconds (it drops what the next steps rebuild)
 
 
 
@@ -40,11 +49,13 @@ def _ranks(f):
     return " · ".join(f"rank{i} {g:.1f}" for i, g in enumerate(f))
 
 class KvGuard:
-    def __init__(self, eng, ctx, output_reserve, floor_gib, world=2, mem="MemAvailable"):
+    def __init__(self, eng, ctx, output_reserve, floor_gib, world=2, mem="MemAvailable", wait_s=30.0):
         """eng: rank 0's engine module itself (pool queries: not mirrored); the scheduler's mirror makes the calls that
-        change state or run collectives (reset, mem_free). world: the ranks (mem_free's values). mem: the meminfo field
-        mem_free reads (MODEL: server/model.py MEM_FIELD) — its name in the lines, /health and /metrics."""
+        change state or run collectives (reset, mem_free, mem_reclaim). world: the ranks (mem_free's values). mem: the
+        meminfo field mem_free reads (MODEL: server/model.py MEM_FIELD) — its name in the lines, /health and /metrics.
+        wait_s: server.memory_wait_seconds (a request waiting while memory stays below the floor, at most)."""
         self.eng, self.ctx, self.reserve, self.floor = eng, ctx, output_reserve, floor_gib
+        self.wait_s = float(wait_s)
         self.mem = mem
         self.mem_key = {"MemFree": "free", "MemAvailable": "available"}.get(mem, mem.lower())
         self.pool = bool(eng.kv_on()) and eng.kv_total() > 0
@@ -58,8 +69,11 @@ class KvGuard:
         self.low, self.free_gib, self.t_poll, self.t_snap = False, [float("nan")] * world, 0.0, 0.0
         self.full_ends = 0  # replies ended with "length" because the pool was full (/metrics)
         self.throws = 0     # the engine's "KV pool full" (the accounting was wrong; should stay 0)
+        self.reclaims = 0   # mem_reclaim calls (/metrics)
+        self.refused = 0    # requests ended after waiting memory_wait_seconds below the floor (/metrics)
+        self.t_reclaim = -math.inf
         self.snap = {}
-        self.poll_s = MEM_POLL_S
+        self.poll_s, self.reclaim_s = MEM_POLL_S, RECLAIM_S
 
     def max_tokens(self):
         """prompt + output of one request at most: the context setting, or less if the pool holds fewer"""
@@ -197,16 +211,20 @@ class KvGuard:
 
     # ---- memory watch -------------------------------------------------------------------------------------------
     def poll(self, sched):
-        """every node's memory (MEM_FIELD) every MEM_POLL_S s (a collective through the mirror); the floor decides admission"""
+        """every node's memory (MEM_FIELD) every MEM_POLL_S s (a collective through the mirror); below the floor the
+        engine gives back what it can first (reclaim); the floor decides admission"""
         now = time.time()
         if now - self.t_poll >= self.poll_s:
             self.t_poll = now
             f = list(sched.eng.mem_free())
-            self.free_gib = f
             low = min(f) < self.floor
+            if low and now - self.t_reclaim >= self.reclaim_s and (not self.low or sched.waiting):
+                f, low = self.reclaim(sched, f, now)
+            self.free_gib = f
             if low and not self.low:
-                qlog.warn("mem", f"{self.mem} {_ranks(f)} GiB — below the floor "
-                                 f"{self.floor:g} GiB (server.memory_floor_gib): new requests wait", key=("mem low", now))
+                qlog.warn("mem", f"{self.mem} {_ranks(f)} GiB — below the floor {self.floor:g} GiB "
+                                 f"(server.memory_floor_gib): new requests wait, at most {self.wait_s:g} s "
+                                 "(server.memory_wait_seconds), then 503", key=("mem low", now))
             elif self.low and not low:
                 qlog.ok("mem", f"{self.mem} {_ranks(f)} GiB — above the floor again: requests "
                                "are placed")
@@ -216,7 +234,57 @@ class KvGuard:
         self.t_snap = now
         self.snap = {"total": self.total, "free": self.eng.kv_free() if self.pool else 0,
                      "promised": self.promised(sched) if self.pool else 0, "mem": list(self.free_gib), "low": self.low,
-                     "full_ends": self.full_ends, "throws": self.throws}
+                     "full_ends": self.full_ends, "throws": self.throws, "reclaims": self.reclaims,
+                     "refused": self.refused}
+
+    def reclaim(self, sched, f, now):
+        """memory f below the floor: the engine gives back what it can rebuild (MODEL: the optional call mem_reclaim,
+        through the mirror — every rank, at this point of the call order), then every node's memory is read again at
+        once → (memory, still below the floor). An engine without the call: (f, True)."""
+        fn = getattr(sched.eng, "mem_reclaim", None)  # (link.Mirror / a model's wrap: AttributeError → None)
+        if fn is None:
+            return f, True
+        self.t_reclaim = now
+        self.reclaims += 1
+        t0 = time.time()
+        fn()
+        g = list(sched.eng.mem_free())
+        low = min(g) < self.floor
+        freed = " · ".join(f"rank{i} {b - a:+.2f}" for i, (a, b) in enumerate(zip(f, g)))
+        line = (f"reclaim · freed {freed} GiB in {time.time() - t0:.2f} s → {self.mem} {_ranks(g)} GiB · "
+                + (f"still below the floor {self.floor:g} GiB" if low else "above the floor"))
+        if low:
+            qlog.warn("mem", line, key=("mem reclaim", now))
+        else:
+            qlog.ok("mem", line)
+        return g, low
+
+    def overdue(self, sched):
+        """the waiting requests while memory is below the floor: each waits at most server.memory_wait_seconds (from the
+        first loop pass it waited at low memory), then ends with an error — the HTTP front's 503 with Retry-After (the
+        next memory read), a stream's error event; the message names the nodes below the floor and the floor. A placed
+        request is never cut. Above the floor the clocks stop: a wait for a slot or for pool room is not this one."""
+        if not self.low:
+            for r in sched.waiting:
+                r.t_low = None
+            return
+        now = time.time()
+        for r in list(sched.waiting):
+            if r.t_low is None:
+                r.t_low = now
+            elif now - r.t_low >= self.wait_s:
+                w, below = now - r.t_low, " · ".join(f"rank{i} {g:.1f}" for i, g in enumerate(self.free_gib)
+                                                     if g < self.floor)
+                sched.waiting.remove(r)
+                self.refused += 1
+                r.error = (f"The server is low on memory: {self.mem} {below} GiB, below its floor of "
+                           f"{self.floor:g} GiB (server.memory_floor_gib). The request waited {w:.0f} s "
+                           "(server.memory_wait_seconds) without being started; retry later.")
+                r.retry_after = max(1, math.ceil(self.poll_s))
+                r.state = "done"
+                qlog.warn("mem", f"#{r.id}: not placed after {w:.1f} s below the floor ({self.mem} {below} GiB < "
+                                 f"{self.floor:g} GiB) — ends with 503", key=("mem refused", r.id))
+                sched._push(r, [], "error")
 
     # ---- HTTP thread (reads the snapshot only) -----------------------------------------------------------------
     def health(self):
@@ -243,4 +311,6 @@ class KvGuard:
         for i, g in enumerate(s.get("mem", self.free_gib)):
             txt += f'{names.METRIC}mem_{self.mem_key}_gib{{rank="{i}"}} {g:.3f}\n'
         txt += f"{names.METRIC}mem_low {int(s.get('low', False))}\n"
+        txt += "".join(f"# TYPE {names.METRIC}mem_{k} counter\n{names.METRIC}mem_{k}_total {s.get(k, 0)}\n"
+                       for k in ("reclaims", "refused"))
         return txt

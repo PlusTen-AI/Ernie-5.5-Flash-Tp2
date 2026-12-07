@@ -434,9 +434,20 @@ int split_dim(const std::string& tp) {  // d<k> / col / row → k, else −1
   if (tp.size() >= 2 && tp[0] == 'd' && std::isdigit(static_cast<unsigned char>(tp[1]))) return std::stoi(tp.substr(1));
   return -1;
 }
-std::vector<int64_t> parse_seg(const std::string& name, const std::string& tp, int world) {  // seg:n0,n1,… (each % W)
+// seg:… → 0 (dim 0), seg<k>:… → k (k ≥ 1), else −1
+int seg_dim(const std::string& tp) {
+  if (tp.rfind("seg", 0) != 0) return -1;
+  const size_t c = tp.find(':');
+  if (c == 3) return 0;
+  if (c == std::string::npos || c > 5) return -1;
+  for (size_t i = 3; i < c; i++)
+    if (!std::isdigit(static_cast<unsigned char>(tp[i]))) return -1;
+  return std::stoi(tp.substr(3, c - 3));
+}
+// seg:n0,n1,… / seg<k>:n0,n1,… (each % W)
+std::vector<int64_t> parse_seg(const std::string& name, const std::string& tp, int world) {
   std::vector<int64_t> n;
-  for (auto& s : split(tp.substr(4), ',')) n.push_back(std::stoll(s));
+  for (auto& s : split(tp.substr(tp.find(':') + 1), ',')) n.push_back(std::stoll(s));
   bool ok = !n.empty();
   for (auto x : n) ok = ok && x > 0 && x % world == 0;
   if (!ok) qlog::fail("weights", "%s: bad rule %s (world %d)", name.c_str(), tp.c_str(), world);
@@ -495,6 +506,26 @@ std::vector<Weights::Extent> rule_extents(const std::string& name, const std::st
       dst += uint64_t(h) * rb;
       base += x;
     }
+  } else if (int k = seg_dim(tp); k > 0) {  // seg<k>: the same along dim k, for every index of the dims before it
+    const auto n = parse_seg(name, tp, W);
+    int64_t sum = 0;
+    for (auto x : n) sum += x;
+    if (k >= int(shape.size()) || sum != shape[k])
+      qlog::fail("weights", "%s: %s ≠ dim%d (sum %lld)", name.c_str(), tp.c_str(), k, (long long)sum);
+    uint64_t outer = 1, inner = isz;
+    for (int i = 0; i < k; i++) outer *= shape[i];
+    for (size_t i = k + 1; i < shape.size(); i++) inner *= shape[i];
+    const uint64_t dk = shape[k];
+    uint64_t dst = 0;
+    for (uint64_t o = 0; o < outer; o++) {
+      int64_t base = 0;
+      for (auto x : n) {
+        const uint64_t h = uint64_t(x / W);
+        e.push_back({(o * dk + base + r * h) * inner, h * inner, dst});
+        dst += h * inner;
+        base += x;
+      }
+    }
   } else {
     qlog::fail("weights", "%s: unknown tp rule %s", name.c_str(), tp.c_str());
   }
@@ -519,6 +550,10 @@ std::vector<int64_t> rule_shape(const std::string& name, const std::string& tp, 
     int64_t rows = 0;
     for (auto x : parse_seg(name, tp, W)) rows += x / W;
     s[0] = rows;
+  } else if (int k = seg_dim(tp); k > 0 && k < int(s.size())) {
+    int64_t n = 0;
+    for (auto x : parse_seg(name, tp, W)) n += x / W;
+    s[k] = n;
   }
   return s;
 }

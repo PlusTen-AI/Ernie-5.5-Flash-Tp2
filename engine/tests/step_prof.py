@@ -108,10 +108,11 @@ ap.add_argument("--nsys", action="store_true", help="group profile: one nsys win
 ap.add_argument("--full", action="store_true", help="group profile: every stage line (name:line ms calls)")
 a = ap.parse_args()
 R0 = a.rank == 0
+ALL = os.environ.get(names.env("PROF_ALL")) == "1"  # XX_PROF_ALL=1: every rank prints its own lines (per-rank stage ms)
 
 
 def say(*x):
-    if R0:
+    if R0 or ALL:
         print(*x, flush=True)
 
 

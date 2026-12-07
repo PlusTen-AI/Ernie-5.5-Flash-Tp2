@@ -1025,13 +1025,15 @@ __global__ void __launch_bounds__(kSampleT) k_sample(const float* logits, int V,
   }
 }
 
-// spec_accept of one truncated sequence (T > 0): target row i, then draft row i through trunc_row (no pipelining —
+// spec_accept of one truncated sequence (T > 0; kk / pp the target rows' truncation, qkk / qpp the draft rows' — what
+// their draws used): target row i, then draft row i through trunc_row (no pipelining —
 // each needs its own histogram), the test on the kept weights, and on a rejection the residual over the kept weights
 // of both (Σr = 0: p_i' == q_i' → p_i drawn, its cut found again). nd drafts dr[i]; target rows P + i·V (i ≤ nd), draft
 // rows Q + i·V; out: *n_acc, *nxt. pm / qm: min_p's weight thresholds of the target / draft rows. Not inlined (as
 // sample_trunc).
 __device__ __noinline__ void accept_trunc(const float* P, const float* Q, const int* dr, int nd, int V, float c, int kk,
-                                          float pp, u64 pm, u64 qm, int cap, u64 sd, u64 ct, int* n_acc, int* nxt, Cl k) {
+                                          float pp, int qkk, float qpp, u64 pm, u64 qm, int cap, u64 sd, u64 ct,
+                                          int* n_acc, int* nxt, Cl k) {
   const bool lead = k.c == 0 && threadIdx.x == 0;
   for (int i = 0; i < nd; i++) {
     const float* p = P + size_t(i) * V;
@@ -1040,7 +1042,7 @@ __device__ __noinline__ void accept_trunc(const float* P, const float* Q, const 
     const bool in = d >= 0 && d < V;
     Arg ap, aq;
     const Cut cp = trunc_row(p, ap, c, kk, pp, pm, cap, k);
-    const Cut cq = trunc_row(q, aq, c, kk, pp, qm, cap, k);
+    const Cut cq = trunc_row(q, aq, c, qkk, qpp, qm, cap, k);
     const u64 wpd = in ? weight(kept(__ldg(p + d), d, cp.zc), ap.v, c) : 0ull;
     const u64 wqd = in ? weight(kept(__ldg(q + d), d, cq.zc), aq.v, c) : 0ull;
     if (scale(philox(sd, ct, 1 + i, 1), u128(wqd) * cp.W) < u128(wpd) * cq.W) continue;  // min(1, p'(d) / q'(d))
@@ -1094,7 +1096,8 @@ template <bool BV>
 __global__ void __launch_bounds__(kAcceptT) k_accept(const float* pl, const int* p_start, const float* ql, const int* q_start,
                                                const int* drafts, int V, const float* temp, const int* top_k,
                                                const float* top_p, const float* min_p, const float* q_min_p,
-                                               const u64* seed, const u64* ctr, int* n_acc, int* next, int cap, int bvx) {
+                                               const int* q_top_k, const float* q_top_p, const u64* seed,
+                                               const u64* ctr, int* n_acc, int* next, int cap, int bvx) {
   __shared__ Smem sm;
   const int b = blockIdx.y, p0 = p_start[b], q0 = q_start[b], nd = q_start[b + 1] - q0;
   const bool lead = cg::this_cluster().block_rank() == 0 && threadIdx.x == 0;
@@ -1121,21 +1124,25 @@ __global__ void __launch_bounds__(kAcceptT) k_accept(const float* pl, const int*
     return;
   }
   const float c = temp_scale(t);
-  int kk;
-  float pp;
+  int kk, qkk;
+  float pp, qpp;
   const u64 pm = mp_thr(min_p[b]), qm = mp_thr(q_min_p[b]);
-  const bool tr = trunc_params(tk, tp, V, kk, pp) || pm || qm;
+  // the draft rows' truncation: what their draws used (q_top_k / q_top_p; null: the sequence's)
+  const bool ptr = trunc_params(tk, tp, V, kk, pp);
+  const bool qtr = trunc_params(q_top_k ? q_top_k[b] : tk, q_top_p ? q_top_p[b] : tp, V, qkk, qpp);
+  const bool tr = ptr || qtr || pm || qm;
   if constexpr (BV) {
     if (nd >= 1 && nd <= p016::kBvMax) {
       __shared__ p016::Bv bv;
       if (tr)
-        return p016::accept_cut(prow(0), qrow(0), drafts + q0, nd, V, c, kk, pp, pm, qm, cap, sd, ct, bvx != 0,
-                                n_acc + b, next + b, bv, k);
+        return p016::accept_cut(prow(0), qrow(0), drafts + q0, nd, V, c, kk, pp, qkk, qpp, pm, qm, cap, sd, ct,
+                                bvx != 0, n_acc + b, next + b, bv, k);
       return p016::accept_full(prow(0), qrow(0), drafts + q0, nd, V, c, sd, ct, bvx != 0, n_acc + b, next + b, bv, k);
     }
   }
   if (tr)
-    return accept_trunc(prow(0), qrow(0), drafts + q0, nd, V, c, kk, pp, pm, qm, cap, sd, ct, n_acc + b, next + b, k);
+    return accept_trunc(prow(0), qrow(0), drafts + q0, nd, V, c, kk, pp, qkk, qpp, pm, qm, cap, sd, ct, n_acc + b,
+                        next + b, k);
   Arg a[2];  // maxima of the current pair (target, draft)
   if (nd > 0) {
     const float* x[2] = {prow(0), qrow(0)};
@@ -1329,14 +1336,14 @@ void sample_rows(const float* logits, int R, int V, const float* temp, const int
 void spec_accept(const float* p_logits, const int* p_start, const float* q_logits, const int* q_start,
                  const int* drafts, int B, int V, const float* temp, const int* top_k, const float* top_p,
                  const float* min_p, const float* q_min_p, const uint64_t* seed, const uint64_t* ctr, int* n_acc,
-                 int* next, cudaStream_t s) {
+                 int* next, cudaStream_t s, const int* q_top_k, const float* q_top_p) {
   if (B <= 0) return;
   check(p_logits, B, V, "spec_accept p");
   check(q_logits, B, V, "spec_accept q");
   launch(patch::on(patch::block_verify) ? k_accept<true> : k_accept<false>, kAcceptT, cluster_size(V, B), B, s, p_logits,
          p_start, q_logits, q_start, drafts, V, temp, top_k, top_p, mp_or_zero(min_p, B), mp_or_zero(q_min_p, B),
-         reinterpret_cast<const u64*>(seed), reinterpret_cast<const u64*>(ctr), n_acc, next, std::min(g_cap, kAcceptT),
-         g_exact);
+         q_top_k, q_top_p, reinterpret_cast<const u64*>(seed), reinterpret_cast<const u64*>(ctr), n_acc, next,
+         std::min(g_cap, kAcceptT), g_exact);
 }
 
 void spec_accept(const float* p_logits, const int* p_start, const float* q_logits, const int* q_start,
@@ -1399,23 +1406,37 @@ void sample_weights(const float* logits, int R, int V, const float* temp, uint64
 }
 
 // ---- P019 sparse_logits (p019_sparse.cuh) ----------------------------------------------------------------------------
-void sample_cands(const float* x, int R, int Vh, int off, SparseCand* out, cudaStream_t s) {
+void sample_cands(const float* x, int R, int Vh, int off, SparseCand* out, cudaStream_t s, bool ninf_ok) {
   if (R <= 0) return;
   if (Vh < kSparseK || Vh % 4 || off < 0 || off + Vh >= (1 << 20) || reinterpret_cast<uintptr_t>(x) % 16 || R > 65535)
     qlog::fail("sample", "sample_cands: Vh %d (multiple of 4, ≥ %d), off %d (off + Vh < 2^20), 16-B aligned, row count %d ≤ 65535", Vh,
                kSparseK, off, R);
-  launch(p019::k_cands, p019::kCT, p019::cands_cluster(Vh, R), R, s, x, Vh, off, out);
+  launch(p019::k_cands, p019::kCT, p019::cands_cluster(Vh, R), R, s, x, Vh, off, out, ninf_ok);
+}
+
+void sample_cands(const float* x, int R, int Vh, int off, SparseCand* out, cudaStream_t s) {
+  sample_cands(x, R, Vh, off, out, s, false);
+}
+
+void sample_rows_sparse(const SparseCand* cands, int world, int ld, int R, int V, const float* temp, const int* top_k,
+                        const float* top_p, const float* min_p, const uint64_t* seed, const uint64_t* ctr, int* token,
+                        float* prob, cudaStream_t s) {
+  if (R <= 0) return;
+  if (ld < R || V <= 0 || V >= (1 << 20) || (world != 2 && world != 4))
+    qlog::fail("sample", "sample_rows_sparse: ld %d ≥ R %d, V %d < 2^20, world %d (2 or 4)", ld, R, V, world);
+  const float* mp = mp_or_zero(min_p, R);
+  const u64 *sd = reinterpret_cast<const u64*>(seed), *ct = reinterpret_cast<const u64*>(ctr);
+  if (world == 2)
+    p019::k_sample_sparse<2><<<R, 2 * kSparseK, 0, s>>>(cands, ld, V, temp, top_k, top_p, mp, sd, ct, token, prob);
+  else
+    p019::k_sample_sparse<4><<<R, 4 * kSparseK, 0, s>>>(cands, ld, V, temp, top_k, top_p, mp, sd, ct, token, prob);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void sample_rows_sparse(const SparseCand* cands, int ld, int R, int V, const float* temp, const int* top_k,
                         const float* top_p, const float* min_p, const uint64_t* seed, const uint64_t* ctr, int* token,
                         float* prob, cudaStream_t s) {
-  if (R <= 0) return;
-  if (ld < R || V <= 0 || V >= (1 << 20)) qlog::fail("sample", "sample_rows_sparse: ld %d ≥ R %d, V %d < 2^20", ld, R, V);
-  p019::k_sample_sparse<<<R, 2 * kSparseK, 0, s>>>(cands, ld, V, temp, top_k, top_p, mp_or_zero(min_p, R),
-                                                   reinterpret_cast<const u64*>(seed), reinterpret_cast<const u64*>(ctr),
-                                                   token, prob);
-  CUDA_CHECK(cudaGetLastError());
+  sample_rows_sparse(cands, 2, ld, R, V, temp, top_k, top_p, min_p, seed, ctr, token, prob, s);
 }
 
 void sample_rows_sparse(const SparseCand* cands, int ld, int R, int V, const float* temp, const int* top_k,
@@ -1424,20 +1445,35 @@ void sample_rows_sparse(const SparseCand* cands, int ld, int R, int V, const flo
   sample_rows_sparse(cands, ld, R, V, temp, top_k, top_p, nullptr, seed, ctr, token, prob, s);
 }
 
+void spec_accept_sparse(const SparseCand* p_cands, int world, int p_ld, const int* p_start, const SparseCand* q_cands,
+                        int q_ld, const int* q_start, const int* drafts, int B, int V, const float* temp,
+                        const int* top_k, const float* top_p, const float* min_p, const float* q_min_p,
+                        const uint64_t* seed, const uint64_t* ctr, int* n_acc, int* next, cudaStream_t s) {
+  if (B <= 0) return;
+  if (V <= 0 || V >= (1 << 20) || (world != 2 && world != 4))
+    qlog::fail("sample", "spec_accept_sparse: V %d < 2^20, world %d (2 or 4)", V, world);
+  const bool bv = patch::on(patch::block_verify);
+  auto go = [&](auto k, size_t sm) {
+    k<<<B, p019::kAT, sm, s>>>(p_cands, p_ld, p_start, q_cands, q_ld, q_start, drafts, V, temp, top_k, top_p,
+                               mp_or_zero(min_p, B), mp_or_zero(q_min_p, B), reinterpret_cast<const u64*>(seed),
+                               reinterpret_cast<const u64*>(ctr), n_acc, next, g_exact);
+  };
+  if (world == 2) {
+    bv ? p019::accept_attr<true, 2>() : p019::accept_attr<false, 2>();
+    go(bv ? p019::k_accept_sparse<true, 2> : p019::k_accept_sparse<false, 2>, sizeof(p019::ASm<2>));
+  } else {
+    bv ? p019::accept_attr<true, 4>() : p019::accept_attr<false, 4>();
+    go(bv ? p019::k_accept_sparse<true, 4> : p019::k_accept_sparse<false, 4>, sizeof(p019::ASm<4>));
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void spec_accept_sparse(const SparseCand* p_cands, int p_ld, const int* p_start, const SparseCand* q_cands, int q_ld,
                         const int* q_start, const int* drafts, int B, int V, const float* temp, const int* top_k,
                         const float* top_p, const float* min_p, const float* q_min_p, const uint64_t* seed,
                         const uint64_t* ctr, int* n_acc, int* next, cudaStream_t s) {
-  if (B <= 0) return;
-  if (V <= 0 || V >= (1 << 20)) qlog::fail("sample", "spec_accept_sparse: V %d < 2^20", V);
-  const bool bv = patch::on(patch::block_verify);
-  auto k = bv ? p019::k_accept_sparse<true> : p019::k_accept_sparse<false>;
-  bv ? p019::accept_attr<true>() : p019::accept_attr<false>();
-  k<<<B, p019::kAT, sizeof(p019::ASm), s>>>(p_cands, p_ld, p_start, q_cands, q_ld, q_start, drafts, V, temp, top_k, top_p,
-                                            mp_or_zero(min_p, B), mp_or_zero(q_min_p, B),
-                                            reinterpret_cast<const u64*>(seed), reinterpret_cast<const u64*>(ctr), n_acc,
-                                            next, g_exact);
-  CUDA_CHECK(cudaGetLastError());
+  spec_accept_sparse(p_cands, 2, p_ld, p_start, q_cands, q_ld, q_start, drafts, B, V, temp, top_k, top_p, min_p, q_min_p,
+                     seed, ctr, n_acc, next, s);
 }
 
 void spec_accept_sparse(const SparseCand* p_cands, int p_ld, const int* p_start, const SparseCand* q_cands, int q_ld,

@@ -37,6 +37,34 @@
 //     slot holds s − 3 or s), the high 32 bits carry n
 // Calls larger than the staging (max_elems) are split into several calls here.
 //
+// P709 ring_bulk (N = 3 or 4; the base above stays as it is with the patch off). The same sums, the same bits:
+//   - reduce-scatter posts (a post's high word carries kOpRS): slice k = [k·q, (k + 1)·q) of an n-byte post (q = n / N)
+//     goes to rank k only — to a neighbour its slice (B) and its share of the opposite rank's slice (A, relayed on:
+//     [h, q) through next, [0, h) through prev, h = split_at(q)); 0.5 n a link and direction instead of 1.5 n.
+//     reduce_scatter_bf16 posts them; the owner sums its slice in rank order as before. A part longer than a piece
+//     (XX_RING_BULK_KB / N) goes in pieces, one post each, pipelined as the all-reduce below (k_rsbulk: the next piece
+//     copied while one travels, posted when every rank's previous piece has arrived, the sum under the next transfer)
+//   - all-reduces from XX_RING_BULK_FROM bytes (default 224 KiB: where it overtakes the all-exchange; a multiple of 16·N,
+//     16-byte aligned): one kernel,
+//     chunks of XX_RING_BULK_KB (8192, ≤ the staging), each a reduce-scatter post and an all-exchange post of the
+//     summed slices (0.875 n a link and direction); the owner writes its summed slice to out and to the next post's
+//     send buffer; the next chunk's slices are copied while the all-gather travels and posted as soon as it arrived,
+//     the copy-out runs under that reduce-scatter. A rank posts s + 2 after consuming s and seeing every rank's s + 1
+//     arrive — the three buffer sets and the relay rule above hold for it (Pico's bulk all-reduce argument). Large
+//     calls use XX_RING_BULK_BLOCKS (16) blocks, the copies under a transfer only XX_RING_BULK_COPY_BLOCKS (4) of them:
+//     fewer DRAM requests beside the NIC's DMA (64 MiB: all 16 5.93 ms, 8 5.57, 4 5.32)
+//   - rails by direction (kBal, after gr8's non-striped per-peer rails): every byte toward next — parts A and B and
+//     the relays — on rail 0, toward prev on the last rail; each PCIe x4 function (rail) then carries one direction,
+//     1.5 n of an all-exchange and 0.5 n of a reduce-scatter (base: rail 1 carried 2 n of every 3 n a node sends),
+//     and a direction's relays stay on one QP (in order: the relay rule above counts their completions)
+//
+// Measured on the four-node ring A–D (test_comm --bench, graph replays; test_ring --large, eager): all-reduce bf16
+// [1 / 8 / 32, 8192] 15.3 / 39.8 / 113 → 14.9 / 32.4 / 69.2 µs, [1 / 8 / 32, 16384] 20.8 / 66.2 / 203 → 19.6 / 48.3 /
+// 110.4 µs, [4096, 8192] 64 MiB 12.71 → 5.32 ms (12.6 GB/s; the transfer alone 4.65 ms), [4096, 16384] 128 MiB 25.35
+// → 11.71 ms (copies on all 16 blocks); reduce-scatter 32 MiB (8 MiB a part) 5.75 → 1.60 ms (one post a call 1.81),
+// 16 MiB 2.81 → 0.78 ms. A node sends 1.75 n through two PCIe x4 functions (~13.6 GB/s each, gr8's
+// ib_write_bw on the same cards: one 109 Gb/s, both 196): ~15.5 GB/s is the bound.
+//
 // Settings (environment, XX_ = the engine's prefix): XX_RDMA_TIMEOUT_S=s — a GPU wait longer than s seconds traps
 // (default 0: wait forever, as NCCL); XX_RING_BOOT_S (300) — the bootstrap's limit (a neighbour that never connects
 // stops the rank, never an endless wait); XX_RING_CPU=n — the proxy's CPU (default: the highest-capacity CPU; −1 =
@@ -77,6 +105,11 @@ class RingRdma final : public Transport {
   void barrier();
   void stats(unsigned long long out[5]) const;
   int proxy_cpu() const;
+  // tests (P709, every rank alike; ≥ 0 / > 0 to change): the bulk all-reduce's threshold (bytes), chunk KiB, blocks;
+  // skip (≥ 0): 7 = the bulk kernel's copies and sums left out — the transfer and the protocol alone (results garbage)
+  // copy_blocks (≥ 0): the blocks that do the copies under a transfer (0: all); rs_pipe (≥ 0): 0 = reduce-scatters as
+  // one post a call (k_reduce), 1 = in pieces (k_rsbulk, the default)
+  void tune(long long bulk_from, int bulk_kb, int bulk_blocks, int skip = -1, int copy_blocks = -1, int rs_pipe = -1);
 
   struct Impl;
 

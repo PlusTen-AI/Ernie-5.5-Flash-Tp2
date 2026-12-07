@@ -16,6 +16,10 @@ Scenes:
            below the floor requests wait and are placed when it comes back
   forced   thinking budget, loop guard and tool_choice forcing: </think> at the budget (plain and draft rounds; the
            engine's spec_last), the call's tokens after it
+  grammar  P808 tool_grammar (a stand-in matcher): tool_choice forcing with the call's grammar — thinking off (the
+           forced opening ends the prompt) and on (after </think>), plain and draft rounds: the reply is exactly the
+           grammar's call, each constrained draw had its mask (spec_mask right before it), a constrained round verified
+           no drafts and ran no copy round, a request beside it keeps the tokens it has alone; no mask left pending
   drain    drain(): a running and a waiting request are cut at the deadline, run() returns
   world3   world 3 through link.hello / Mirror / replay over socketpairs: every worker's engine calls = rank 0's
            mirrored ones, the reads rank 0 makes alone are peeks only; mem_free has 3 values
@@ -30,6 +34,12 @@ Scenes:
   sse      the HTTP side (server/app.py through stand-ins for fastapi and the chat module, draft rounds): a reply that
            opens with two tokens the parser hides — with max_tokens 1 the stream still shows its first token (the role
            chunk comes with it, not before the prefill; vLLM's), usage counts every generated token (vLLM's)
+  reclaim  memory below the floor: the engine's mem_reclaim is called (once when the watch turns low, again while a
+           request waits) and the waiting request is placed when it brings the memory back (no 503); a [mem] line
+  mem503   memory below the floor that does not come back: a waiting request ends after server.memory_wait_seconds
+           with HTTP 503 + Retry-After (a stream: an error event), naming the node's MemAvailable and the floor; the
+           request already running goes on
+  norecl   an engine without mem_reclaim: the same wait, then 503; placed again once the memory is back
 Every scene also checks the fake engine's contract (positions, kinds, caps, pool books) and kvguard's throws == 0."""
 import contextlib
 import os
@@ -76,6 +86,7 @@ from scheduler import Req, Scheduler  # noqa: E402
 
 EOS, THINK_END, MSG = 2, 3, 7  # ids < fake_engine.SPECIAL: never drawn by the model's hash
 CALL = [5, 6]                  # a tool call's opening tokens (tool_choice forcing)
+CALL_END = 9                   # a tool call's end token (P808 scene)
 WAIT_S = 20.0
 
 
@@ -120,7 +131,7 @@ class Run:
     """one engine (or rank 0 of a mirrored world) + KvGuard + Scheduler running on its own thread"""
 
     def __init__(self, slots=2, ctx=8192, chunk=256, block=0, copy=False, pool_gib=1.0, checkpoints=16, every=1024,
-                 reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05):
+                 reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0):
         self.eng = eng or FakeEngine("rank0")
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -130,7 +141,7 @@ class Run:
         if block:
             m.draft_init("fake", {})
         m.kv_pool_init(1.0, float(pool_gib), True)
-        self.kv = KvGuard(self.eng, ctx, reserve, floor, world)
+        self.kv = KvGuard(self.eng, ctx, reserve, floor, world, wait_s=wait_s)
         self.kv.poll_s = poll_s
         self.s = Scheduler(m, [EOS], slots, ctx, chunk, think_end=THINK_END, loop_guard=True, block=block, kv=self.kv,
                            checkpoints=checkpoints, checkpoint_every=every, copy=copy, copy_rows=64, copy_match=8,
@@ -310,6 +321,79 @@ def scene_forced():
             check(R.calls("step") and any(a[0] == iface.INJECT for a in R.calls("step")), "no step(INJECT)")
         else:
             check(any(a[0] == iface.INJECT for a in R.calls("fill")), "plain: no fill(INJECT)")
+        R.stop()
+
+
+class FakeGM:
+    """a stand-in for grammar.Matcher (P808): the call must be exactly seq (its forced opening first — taken at once, as
+    the app does), then `end`; the mask allows the next one only"""
+
+    def __init__(self, seq, end, force):
+        self.seq, self.end, self.i, self.done = list(seq), end, 0, False
+        self.masks = 0
+        check(self.accept(force), "FakeGM: the forced opening does not fit")
+
+    def mask(self):
+        t = self.seq[self.i] if self.i < len(self.seq) else self.end
+        w = bytearray(4 * (-(-fake_engine.VOCAB // 32)))
+        w[t >> 3] |= 1 << (t & 7)  # (little-endian words: bit t & 31 of word t >> 5 = bit t & 7 of byte t >> 3)
+        self.masks += 1
+        return bytes(w)
+
+    def accept(self, toks):
+        for t in toks:
+            if self.done:
+                return False
+            if self.i < len(self.seq) and t == self.seq[self.i]:
+                self.i += 1
+            elif self.i == len(self.seq) and t == self.end:
+                self.done = True
+            else:
+                return False
+        return True
+
+
+def scene_grammar():
+    """P808: tool_choice forcing under a call grammar"""
+    body = text(10, 40) + [CALL_END]
+    P, Q = chat(300, 41), chat(400, 42)
+    for block, copy in ((0, False), (4, True)):
+        alone = Run(block=block, copy=copy)
+        free = alone.ask(Q, 40, temp=0.7, seed=5).wait().out
+        alone.stop()
+        R = Run(block=block, copy=copy)
+        # thinking off, one call (named): the prompt ends with the forced opening, the reply stops at the call's end
+        g1 = FakeGM(CALL + body, EOS, CALL)
+        a = R.ask(P + CALL, 60, prefix_out=list(CALL), n_prompt=len(P), stop_tok=CALL_END, gm=g1)
+        b = R.ask(Q, 40, temp=0.7, seed=5)  # beside it: its own tokens and drafts
+        a.wait(), b.wait()
+        check(a.out == CALL + body and a.fin == "stop", f"block {block}: thinking off → {a.out[:16]} · {a.fin}")
+        check(b.out == free, f"block {block}: the request beside it differs at {diff(b.out, free)}")
+        check(g1.masks == len(body), f"block {block}: {g1.masks} masks for {len(body)} constrained draws")
+        # thinking on, calls then the end (required): </think> at the budget, the opening injected, the call, then EOS;
+        # alone, its call repeating its prompt's text (P168 would copy it: no copy round while constrained)
+        C = chat(300, 43)
+        body2 = C[100:116] + [CALL_END]
+        g2 = FakeGM(CALL + body2, EOS, CALL)
+        c = R.ask(C, 80, thinking=True, budget=5, force=list(CALL), gm=g2).wait()
+        check(c.out[4] == THINK_END and c.out[5:] == CALL + body2 and c.fin == "stop",
+              f"block {block}: thinking on → {c.out[:20]} · {c.fin}")
+        check(g2.masks == len(body2) + 1, f"block {block}: {g2.masks} masks for {len(body2) + 1} constrained draws")
+        draws = ("spec_begin", "spec_round", "run") if block else ("run",)
+        pend = {}  # slot → the spec_mask call's index; each must be used by the next draw of that slot
+        for k, (n, args) in enumerate(R.eng.log):
+            if n == "spec_mask":
+                check(args[1] == 0 or args[0] not in pend, f"block {block}: a second mask before a draw ({k})")
+                if args[1]:
+                    pend[args[0]] = k
+                else:
+                    pend.pop(args[0], None)
+            elif n in draws:
+                sl = args[0] if n == "spec_round" else [args[0]] if n == "spec_begin" else args[3]
+                for j, i in enumerate(sl):
+                    if pend.pop(i, None) is not None and n == "spec_round":
+                        check(args[2][j] == 1, f"block {block}: a constrained round with cap {args[2][j]}")
+        check(not pend and not R.eng.gmask, f"block {block}: masks left pending {pend} {R.eng.gmask}")
         R.stop()
 
 
@@ -565,8 +649,8 @@ def _app(parser):
         get = post
 
     class Resp:
-        def __init__(self, body=None, status_code=200, media_type=None):
-            self.body, self.status_code = body, status_code
+        def __init__(self, body=None, status_code=200, media_type=None, headers=None):
+            self.body, self.status_code, self.headers = body, status_code, dict(headers or {})
 
     fa, far, cm = (types.ModuleType(n) for n in ("fastapi", "fastapi.responses", "chat"))
     fa.FastAPI, fa.Request = FastAPI, object
@@ -674,10 +758,144 @@ def scene_sse():
           len(body) + 1, f"not streamed: content {msg['content']!r} · usage {whole['usage']}")
 
 
+# ---- memory below the floor: reclaim, a bounded wait, then 503 -------------------------------------------------------
+class _TextParser:
+    """the stand-in parser: every token as content"""
+
+    def __init__(self, *a, **kw):
+        pass
+
+    def feed(self, toks, final=False):
+        return [("content", f"{t} ") for t in toks]
+
+
+class _TextChat:
+    """the stand-in chat module's renderer: every request is the same prompt"""
+    defaults = {"temperature": 0.0, "top_k": -1, "top_p": 1.0}
+
+    def __init__(self, prompt):
+        self.prompt = list(prompt)
+
+    def template_kwargs(self, b):
+        return {}
+
+    def render(self, msgs, tl, thinking, level, kw):
+        return types.SimpleNamespace(reasoning=False, media=())
+
+    def encode_chat(self, rd):
+        return list(self.prompt)
+
+
+def _http(app, stream=False, mt=8):
+    """one chat request through the stand-in HTTP front → (the response — streamed: (response, its data events) —,
+    seconds it took)"""
+    import asyncio
+    import json
+    b = {"messages": [{"role": "user", "content": "x"}], "max_tokens": mt, "temperature": 0, "stream": stream}
+
+    async def go():
+        resp = await app.routes["/v1/chat/completions"](_HttpReq(b))
+        if not stream:
+            return resp
+        return resp, [json.loads(x[6:]) async for x in resp.body if x.startswith("data: {")]
+    t0 = time.time()
+    out = asyncio.run(go())
+    return out, time.time() - t0
+
+
+def _refused(resp, dt, wait_s, mem, name):
+    """resp: the HTTP front's 503 for a request refused after wait_s below the floor (4 GiB), the memory mem"""
+    err = (resp.body or {}).get("error", {}) if isinstance(resp.body, dict) else {}
+    msg = err.get("message", "")
+    check(resp.status_code == 503 and err.get("code") == 503 and resp.headers.get("Retry-After") == "1",
+          f"{name}: HTTP {resp.status_code} {err} · headers {resp.headers} (want 503, Retry-After 1)")
+    check(f"MemAvailable rank0 {mem:.1f}" in msg and "floor of 4 GiB" in msg and "server.memory_floor_gib" in msg,
+          f"{name}: the message does not name the memory and the floor: {msg!r}")
+    check(wait_s <= dt < wait_s + 2.0, f"{name}: answered after {dt:.2f} s (memory_wait_seconds {wait_s})")
+
+
+def scene_reclaim():
+    """low memory → mem_reclaim → placed when it brings the memory back"""
+    R = Run(slots=1, wait_s=5.0)
+    R.kv.reclaim_s = 0.1
+    R.eng.mem = 3.0  # below the floor (4 GiB); nothing to give back yet
+    time.sleep(0.3)
+    n = len(R.calls("mem_reclaim"))
+    check(R.kv.low and n == 1, f"low {R.kv.low}, mem_reclaim ×{n} (want 1: the watch turned low, no request waits)")
+    c = R.ask(chat(300, 53), 20)
+    time.sleep(0.3)
+    check(c.r.state == "wait" and not c.out, f"low memory: state {c.r.state}")
+    R.eng.reclaim = 2.0  # what the engine can rebuild (its graphs): the next reclaim brings 5 GiB
+    c.wait()
+    check(c.fin == "length" and len(c.out) == 20 and c.r.t_place is not None, f"after the reclaim: {c.fin} {len(c.out)}")
+    check(not R.kv.low and R.kv.refused == 0 and R.eng.mem == 5.0 and len(R.calls("mem_reclaim")) >= 2,
+          f"low {R.kv.low} · refused {R.kv.refused} · mem {R.eng.mem} · mem_reclaim ×{len(R.calls('mem_reclaim'))}")
+    check(any("[mem] reclaim · freed rank0 +2.00 · rank1 +2.00 GiB" in x and "above the floor" in x for x in LINES),
+          "no [mem] reclaim line with the GiB freed per rank and the memory after")
+    R.stop()
+
+
+def scene_mem503():
+    """low memory that does not come back: 503 + Retry-After after memory_wait_seconds; the running request goes on"""
+    with _app(_TextParser) as A:
+        R = Run(slots=2, wait_s=0.5)
+        R.eng.delay = 0.002  # (a reply that runs for the whole scene)
+        a = R.ask(chat(300, 51), 100000)
+        t0 = time.time()
+        while not a.out and time.time() - t0 < WAIT_S:
+            time.sleep(0.005)
+        R.eng.mem = 1.0  # below the floor; mem_reclaim gives nothing back
+        time.sleep(0.3)
+        check(R.kv.low, "the watch did not turn low")
+        app = A.build(_TextChat(chat(200, 52)), R.s, "fake/model", 8192)
+        resp, dt = _http(app)
+        _refused(resp, dt, 0.5, 1.0, "not streamed")
+        (resp, evs), dt = _http(app, stream=True)
+        e = evs[-1].get("error", {}) if evs else {}
+        check(e.get("code") == 503 and "MemAvailable rank0 1.0" in e.get("message", "") and 0.5 <= dt,
+              f"streamed: events {evs[-2:]} after {dt:.2f} s (want an error event, code 503)")
+        check(a.fin is None and a.r.state == "decode" and a.out, f"the running request: {a.fin} {a.r.state}")
+        check(R.kv.refused == 2 and len(R.calls("mem_reclaim")) == 1,
+              f"refused {R.kv.refused} · mem_reclaim ×{len(R.calls('mem_reclaim'))} (want 2 · 1)")
+        check(sum(1 for x in LINES if x.startswith("[mem] #") and "503" in x) == 2, "no [mem] line per refused request")
+        a.r.cancelled = True
+        a.wait()
+        R.eng.mem = 100.0
+        R.stop()
+
+
+class _NoReclaim(FakeEngine):
+    """a binding without the optional mem_reclaim"""
+
+    def __getattribute__(self, n):
+        if n == "mem_reclaim":
+            raise AttributeError(n)
+        return super().__getattribute__(n)
+
+
+def scene_noreclaim():
+    """an engine without mem_reclaim: the wait, then 503; placed once the memory is back"""
+    with _app(_TextParser) as A:
+        R = Run(slots=1, wait_s=0.3, eng=_NoReclaim("rank0"))
+        R.kv.reclaim_s = 0.0
+        R.eng.mem = 2.0
+        time.sleep(0.2)
+        app = A.build(_TextChat(chat(200, 54)), R.s, "fake/model", 8192)
+        resp, dt = _http(app)
+        _refused(resp, dt, 0.3, 2.0, "no mem_reclaim")
+        check(R.kv.reclaims == 0 and not R.calls("mem_reclaim"), f"reclaims {R.kv.reclaims}")
+        R.eng.mem = 100.0
+        time.sleep(0.2)
+        resp, dt = _http(app)
+        check(isinstance(resp, dict) and resp["choices"][0]["finish_reason"] == "length",
+              f"memory back: {getattr(resp, 'status_code', '')} {getattr(resp, 'body', resp)}")
+        R.stop()
+
+
 SCENES = {"same": scene_same, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
-          "forced": scene_forced, "drain": scene_drain, "world3": lambda: scene_world(3),
+          "forced": scene_forced, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
-          "sse": scene_sse}
+          "sse": scene_sse, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

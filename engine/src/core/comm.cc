@@ -1,6 +1,7 @@
 #include "core/comm.h"
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -237,6 +238,11 @@ Comm::Comm(const Topo& t, size_t staging) : rank_(t.rank), world_(t.world) {
     for (auto& e : done_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   }
   std::fill(tr_rec_, tr_rec_ + kTickets, -1);
+  if (const char* f = std::getenv(PLUS_ENV("COMM_CALLS"))) {  // XX_COMM_CALLS (comm.h)
+    const std::string path = std::string(f) + ".rank" + std::to_string(rank_);
+    if ((ct_ = std::fopen(path.c_str(), "w"))) setvbuf(ct_, nullptr, _IOLBF, 0);
+    else qlog::warn("comm", "%s: cannot write — no call trace", path.c_str());
+  }
   if (std::getenv(PLUS_ENV("COMM_TRACE_FILE"))) {  // XX_COMM_TRACE: the timing events up front (none created while traced)
     const char* n = std::getenv(PLUS_ENV("COMM_TRACE_EVENTS"));
     tr_pool_.resize(size_t(std::max(1024, n ? std::atoi(n) : 32768)));
@@ -274,6 +280,7 @@ Comm::Comm(const Topo& t, size_t staging) : rank_(t.rank), world_(t.world) {
 
 Comm::~Comm() {
   if (cs_) cudaStreamSynchronize(cs_);
+  if (ct_) std::fclose(ct_);
   trace_write();
   for (auto& e : tr_pool_) cudaEventDestroy(e);
   if (world_ == 2 && rd_) graph_calls() = GraphCalls{};  // (P708)
@@ -481,35 +488,65 @@ void Comm::trace_write() {
   qlog::ok("comm", "trace · %zu records → %s", tr_.size(), path.c_str());
 }
 
+// XX_COMM_CALLS (comm.h): one line a call, the caller named by dladdr (an exported symbol, else the module's offset)
+void Comm::ct(char kind, size_t bytes, const void* site, cudaStream_t s) {
+  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(s, &cs) != cudaSuccess) cs = cudaStreamCaptureStatusNone;
+  char where[512] = "?";
+  Dl_info di{};
+  if (dladdr(site, &di) && di.dli_fname) {
+    const char* m = std::strrchr(di.dli_fname, '/');
+    if (di.dli_sname && di.dli_saddr)
+      std::snprintf(where, sizeof where, "%s+0x%lx", di.dli_sname,
+                    long(static_cast<const char*>(site) - static_cast<const char*>(di.dli_saddr)));
+    else
+      std::snprintf(where, sizeof where, "%s+0x%lx", m ? m + 1 : di.dli_fname,
+                    long(static_cast<const char*>(site) - static_cast<const char*>(di.dli_fbase)));
+  }
+  std::fprintf(ct_, "%llu %c %zu%s %s\n", ++ct_n_, kind, bytes, cs != cudaStreamCaptureStatusNone ? " c" : "", where);
+}
+#define CT(k, b) \
+  if (ct_) ct(k, b, __builtin_return_address(0), s)
+
 void Comm::all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s) {
+  CT('A', 2 * n);
   issue(s, [=](cudaStream_t x) { ar_bf16(buf, n, x); }, 'A', 2 * n);
 }
 void Comm::all_reduce_f32(float* buf, size_t n, cudaStream_t s) {
+  CT('F', 4 * n);
   issue(s, [=](cudaStream_t x) { ar_f32(buf, n, x); }, 'F', 4 * n);
 }
 void Comm::reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) {
+  CT('R', 2 * n);
   issue(s, [=](cudaStream_t x) { rs_bf16(buf, n, x); }, 'R', 2 * n);
 }
 void Comm::all_gather_bf16(const bf16* send, bf16* recv, size_t n, cudaStream_t s) {
+  CT('H', 2 * n);
   issue(s, [=](cudaStream_t x) { ag_flat(send, recv, n * 2, ncclBfloat16, n, x); });
 }
 void Comm::all_gather_f32(const float* send, float* recv, size_t n, cudaStream_t s) {
+  CT('X', 4 * n);
   issue(s, [=](cudaStream_t x) { ag_flat(send, recv, n * 4, ncclFloat32, n, x); });
 }
 void Comm::all_gather_rows(const AgPiece* p, int np, int M, cudaStream_t s) {
+  CT('G', ag_bytes(p, np, M));
   std::vector<AgPiece> v(p, p + np);
   issue(s, [=](cudaStream_t x) { ag_rows(v.data(), np, M, x); }, 'G', ag_bytes(p, np, M));
 }
 int Comm::all_reduce_bf16_async(bf16* buf, size_t n, cudaStream_t s) {
+  CT('a', 2 * n);
   return issue_async(s, [=](cudaStream_t x) { ar_bf16(buf, n, x); }, 'A', 2 * n);
 }
 int Comm::all_reduce_f32_async(float* buf, size_t n, cudaStream_t s) {
+  CT('f', 4 * n);
   return issue_async(s, [=](cudaStream_t x) { ar_f32(buf, n, x); }, 'F', 4 * n);
 }
 int Comm::reduce_scatter_bf16_async(bf16* buf, size_t n, cudaStream_t s) {
+  CT('r', 2 * n);
   return issue_async(s, [=](cudaStream_t x) { rs_bf16(buf, n, x); }, 'R', 2 * n);
 }
 int Comm::all_gather_rows_async(const AgPiece* p, int np, int M, cudaStream_t s) {
+  CT('g', ag_bytes(p, np, M));
   std::vector<AgPiece> v(p, p + np);
   return issue_async(s, [=](cudaStream_t x) { ag_rows(v.data(), np, M, x, true); }, 'G', ag_bytes(p, np, M));
 }
@@ -523,10 +560,12 @@ static size_t put_bytes(const ZcPut* p, int np) {
   return b;
 }
 void Comm::put(const ZcPut* p, int np, cudaStream_t s) {
+  CT('Z', put_bytes(p, np));
   std::vector<ZcPut> v(p, p + np);
   issue(s, [=](cudaStream_t x) { rd_->put(v.data(), np, x); }, 'Z', put_bytes(p, np));
 }
 int Comm::put_async(const ZcPut* p, int np, cudaStream_t s) {
+  CT('z', put_bytes(p, np));
   std::vector<ZcPut> v(p, p + np);
   return issue_async(s, [=](cudaStream_t x) { rd_->put(v.data(), np, x); }, 'Z', put_bytes(p, np));
 }

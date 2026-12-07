@@ -19,7 +19,7 @@
 # clean   this label's containers and RING_WORK on every node
 # GPU runs (loop, run) go through the site's pair lock by the caller (e.g. tools/pair.sh ABCD common/tools/ring_test.sh run).
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." && . tools/names.sh  # (an engine export: the build's names and its patches.def)
 : "${RING_JUMP:?}" "${RING_NODES:?}" "${RING_WORK:?}" "${RING_IMAGE:?}"
 LABEL=${RING_LABEL:-plus-ring}; PORT=${RING_PORT:-29610}
 case $RING_WORK in /*) ;; *) echo "[ring] RING_WORK must be absolute"; exit 2 ;; esac
@@ -136,7 +136,7 @@ guard() {  # guard [i] — nothing else on the GPUs (node i, or every node): no 
   fi
 }
 DOCK="--label project=$LABEL --user 1000:1000 -e HOME=/tmp --gpus all --ipc=host --network host --device /dev/infiniband"
-DOCK="$DOCK --cap-add IPC_LOCK --ulimit memlock=-1:-1 -v $RING_WORK:/work -w /work -e PLUS_RDMA_TIMEOUT_S=30 -e PLUS_RING_BOOT_S=120"
+DOCK="$DOCK --cap-add IPC_LOCK --ulimit memlock=-1:-1 -v $RING_WORK:/work -w /work -e ${N_ENV}_RDMA_TIMEOUT_S=30 -e ${N_ENV}_RING_BOOT_S=120"
 down() { local i; for ((i = 0; i < N; i++)); do on $i "docker rm -f $(printf "$LABEL-r%d " $(seq 0 $((N - 1)))) $LABEL-loop >/dev/null 2>&1"; done; }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ring.XXXXXX"); trap 'rm -rf "$T"' EXIT
@@ -149,8 +149,8 @@ case $cmd in
       && rsync -a engine/tests/test_ring.cu "$RING_JUMP:$RING_WORK/src/engine/tests/" || die "copy to node 0 failed"
     on 0 "docker run --rm --name $LABEL-build --label project=$LABEL --user 1000:1000 -e HOME=/tmp -v $RING_WORK:/work \
       -w /work/src $RING_IMAGE nvcc -O3 -std=c++17 -gencode=arch=compute_121a,code=sm_121a --expt-relaxed-constexpr \
-      -lineinfo -DPLUS_NS=plus -DPLUS_ENVP=PLUS -I engine/src engine/src/kernels/comm/ring.cu engine/tests/test_ring.cu \
-      -libverbs -o /work/bin/test_ring" || die "build failed"
+      -lineinfo -DPLUS_NS=$N_SHORT -DPLUS_ENVP=$N_ENV -D${N_ENV}_PATCH=PLUS_PATCH -I engine/src engine/src/kernels/comm/ring.cu \
+      engine/src/model/patches.cc engine/tests/test_ring.cu -libverbs -o /work/bin/test_ring" || die "build failed"
     for ((i = 1; i < N; i++)); do
       n=${NODES[$i]}
       on 0 "ssh -n -o BatchMode=yes $n 'mkdir -p $RING_WORK/bin' && rsync -a -e 'ssh -o BatchMode=yes' $RING_WORK/bin/test_ring $n:$RING_WORK/bin/" \
@@ -163,7 +163,7 @@ case $cmd in
     guard $i; probe_all
     read -r h a < "$T/loop.$i"
     say "loop on node $i · $R ranks · rails $h ($a)"
-    on $i "docker rm -f $LABEL-loop >/dev/null 2>&1; timeout 300 docker run --rm --name $LABEL-loop $DOCK -e PLUS_RING_BLOCKS=8 $RING_IMAGE \
+    on $i "docker rm -f $LABEL-loop >/dev/null 2>&1; timeout 300 docker run --rm --name $LABEL-loop $DOCK -e ${N_ENV}_RING_BLOCKS=8 -e ${N_ENV}_RING_BULK_BLOCKS=8 $RING_IMAGE \
       /work/bin/test_ring --loop $R --hca $h --ip $a --port $PORT"
     rc=$?; on $i "docker rm -f $LABEL-loop >/dev/null 2>&1"; exit $rc
     ;;

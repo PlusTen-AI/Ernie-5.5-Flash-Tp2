@@ -25,6 +25,11 @@ Cases (each in both patch states):
   exl3    kernels/expert fmt_exl3.cuh, mul1 codebook (tests/bind/exl3lib.cpp): K 3 / 3.5 / 4 tile pairs plain and
           P2712-interleaved — decode fragments, rot128, the MMA chain, finish_store fp32 / bf16; state / dq4 / dq2x2
           at K 3 / 4
+  exl3d   kernels/exl3 (exl3_dense.h, tests/bind/exl3d.cpp + exl3d_k.cu): the dense EXL3 linear (mul1) at K 5 / 6 / 8 —
+          dec kind M 1 / 8 / 32 / 128, prefill M 1 / 200 / 4096, fp32 / bf16 / acc, no workspace, xh and W', the pair
+          / epilogue entries (K 8 M 8, K 5 M 32), an output row stride (ldy 2·out); "off" = every Exl3Model switch off
+          (the base paths). A tree without the library (bases before it) builds and runs nothing for it: its cases
+          are "new, no base"
 Exit 1 when a case differs (or is missing in this tree, or a build fails); paths new since the base are listed."""
 import argparse
 import hashlib
@@ -42,13 +47,15 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENG = os.path.dirname(HERE)          # engine/
 TREE = os.path.dirname(ENG)          # the export (repo root)
-FAMS = ("linear", "gemm", "idxsel", "exl3")
+FAMS = ("linear", "gemm", "idxsel", "exl3", "exl3d")
 BUILD = {  # family → (binding, engine-relative sources): the same lists as the family's own test / tools/tune.py
     "linear": ("tune", ["src/kernels/linear/linear.cu", "src/core/weights.cc", "src/model/patches.cc"]),
     "gemm": ("gemmlib", ["tests/bind/gemmlib_inst.cu", "src/core/weights.cc"]),
     "idxsel": ("idxsel", ["tests/bind/idxsel_k.cu"]),
     "exl3": ("exl3lib", ["tests/bind/exl3lib_k.cu"]),
+    "exl3d": ("exl3d", ["tests/bind/exl3d_k.cu"]),
 }
+LIB = {"exl3d": "kernels/exl3/exl3_dense.h"}  # a family whose library a base may not have yet (then: skipped there)
 # library paths this tool does not run, and where they are checked (printed with every run)
 ELSEWHERE = [
     ("kernels/expert fmt_nvfp4_a4 (W4A4) + pair_chain, kernels/moe_common (route / top-k / plan / chain / sync)",
@@ -145,8 +152,12 @@ def side():
         b, srcs = BUILD[fam]
         return ext.load(b, srcs, log=blog(b))
 
+    absent = [f for f in ONLY if f in LIB and not has(LIB[f])]
     if a.build:
         for fam in ONLY:
+            if fam in absent:
+                print(f"[lib_check] {a.side}: {fam} not in this tree (new, no base) — not built")
+                continue
             t = time.time()
             try:
                 load(fam)
@@ -400,9 +411,48 @@ def side():
             for form, lab in ((0, "state+mul1"), (1, "dq4"), (2, "dq2x2")):
                 put(f"exl3 mul1 K {k} {lab}", X.ref(k, t, form))
 
+    # ---- exl3d (the dense EXL3 linear) ----
+    def exl3d():
+        X = load("exl3d")
+        X.set_model([not a.off] * 13)  # Exl3Model: all on (the defaults) / all off (the base paths)
+        X.init()
+        DEC, PF = 0, 1
+
+        def mat(tag, k, n, bits):
+            g = seed(f"exl3d {tag}")
+            tr = torch.randint(-32768, 32768, (k // 16, n // 16, 16 * bits), dtype=torch.int32, generator=g)
+            return (tr.to(torch.int16).to(dev), (torch.randn(k, generator=g) * 0.5).half().to(dev),
+                    (torch.randn(n, generator=g) * 0.05).half().to(dev))
+
+        for name, k, n, bits in (("wqkv", 8192, 2560, 5), ("wo", 2048, 8192, 6), ("k8", 8192, 2048, 8)):
+            W = mat(name, k, n, bits)
+            g = seed(f"exl3d {name} x")
+            x = torch.randn(4096, k, generator=g).bfloat16().to(dev)
+            y0 = torch.randn(32, n, generator=g).to(dev)
+            lab = f"exl3d {name} K {bits} {k}→{n}"
+            for kind, ms in ((DEC, (1, 8, 32, 128)), (PF, (1, 200, 4096))):
+                for M in ms:
+                    for mode in (0, 1):
+                        put(f"{lab} {('dec', 'prefill')[kind]} M {M} {('fp32', 'bf16')[mode]}",
+                            X.linear(*W, x[:M], kind, mode))
+            put(f"{lab} dec M 32 acc", X.linear(*W, x[:32], DEC, 2, y0=y0))
+            put(f"{lab} dec M 8 no workspace", X.linear(*W, x[:8], DEC, 0, False))
+            put(f"{lab} xh, W'", [X.rotate(*W, x[:16]), X.reconstruct(*W, 0)])
+            for kind, M in ((DEC, 8), (DEC, 32), (PF, 200)):  # output row stride 2n, the window at n
+                put(f"{lab} {('dec', 'prefill')[kind]} M {M} ldy", X.linear(*W, x[:M], kind, 1, ldy=2 * n, off=n))
+        for bits, M, k, n in ((8, 8, 8192, 2048), (5, 32, 8192, 2560)):
+            A, B = mat(f"pair a {bits}", k, n, bits), mat(f"pair b {bits}", k, n, bits)
+            g = seed(f"exl3d pair {bits} x")
+            x = torch.randn(M, k, generator=g).bfloat16().to(dev)
+            y0 = torch.randn(M, n, generator=g).to(dev)
+            for op, nm in ((0, "linear2"), (1, "silu"), (2, "round"), (3, "acc_bf16")):
+                put(f"exl3d pair K {bits} M {M} {nm}", X.pair(op, list(A), list(B), x, DEC, y0=y0))
+
     t = time.time()
     for fam in ONLY:
-        {"linear": linear, "gemm": gemm, "idxsel": idxsel, "exl3": exl3}[fam]()
+        if fam in absent:
+            continue
+        {"linear": linear, "gemm": gemm, "idxsel": idxsel, "exl3": exl3, "exl3d": exl3d}[fam]()
     torch.cuda.synchronize()
     res["_s"] = round(time.time() - t, 1)
     with open(a.out, "w") as f:
@@ -425,7 +475,7 @@ def main():
     print(f"[lib_check] base: common {info['rev']} ({info['commit']}) + models/{info['model']} · new: this tree · "
           f"families {', '.join(ONLY)}")
     print(f"[lib_check] patches off: {len(off)} common ({', '.join(f'P{n:03d} {nm}' for n, nm in off)}) + the format "
-          f"GEMM's pf_mx2 / pf_fb / pf_fb2 / gluq_dec")
+          f"GEMM's pf_mx2 / pf_fb / pf_fb2 / gluq_dec + the dense EXL3 switches (P1300–P1312)")
     T = time.time()
 
     def env(sd, is_off):

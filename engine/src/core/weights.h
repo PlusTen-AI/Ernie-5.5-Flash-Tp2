@@ -11,6 +11,8 @@
 //   rng:b0,…,bW     dim0 rows [b_r, b_r+1) on rank r (W + 1 bounds; e.g. a table whose rows split by heads)
 //   seg:n0,n1,…     dim0 = segments of n0, n1, … rows in this order (Σ = dim0), each split as d0 (rank r keeps rows
 //                   [r·n/W, (r+1)·n/W) of each); output segment by segment (e.g. a fused [q | k | v] projection)
+//   seg<k>:n0,n1,…  the same along dim k ≥ 1, for every index of the dims before it (all dims after it whole); e.g.
+//                   seg1:512,64,64 = an EXL3 trellis [in/16, out/16, w] whose output tiles are [q | k | v]
 //   csf:<rule>      an NVFP4 block-scale plane in the "csf" encoding (weight_scale_encoding "csf": <x>.nvfp4_csf_fixed
 //                   u8 [N/16, 16 + 8C] — per 16 rows 16 base bytes, then a 4-bit delta per scale — and
 //                   <x>.nvfp4_csf_exceptions u32 [E] — (byte << 24) | flat index, overriding), decoded at load to the

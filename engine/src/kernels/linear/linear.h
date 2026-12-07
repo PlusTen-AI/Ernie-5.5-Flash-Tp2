@@ -81,6 +81,9 @@ Lin lin_make(int fmt, int n, int k, const uint8_t* w, const uint8_t* s, int spli
 void lin_pack12_unpack(const Lin& L, bf16* out, cudaStream_t s);
 // NVFP4 copy of a bf16 [n, k] matrix (quantized here; k % 256 == 0), for draft-only weights: decode kernel only (M ≤ 64).
 Lin lin_make_nvfp4(int n, int k, const bf16* w);
+// The same Lin from NVFP4 already quantized (modelopt's stored form: codes [n][k / 2], element 2j the low nibble of
+// byte j; e4m3 scales [n][k / 16]; global scale g — w = e2m1 · e4m3 · g); host pointers. Decode kernel only (M ≤ 64).
+Lin lin_load_nvfp4(int n, int k, const uint8_t* codes, const uint8_t* scales, float g);
 void lin_free(Lin& L);
 
 // x [M, k] bf16 row-major, 16-byte aligned; M ≤ kMaxRows. No workspace or global state (split-K partials are reduced

@@ -9,7 +9,15 @@
 // its count and prompt bit — never on the list order, G or the other sequences.
 // The state: ids grows by one entry the first time a token's cnt becomes nonzero (the atomic that sees the old value 0
 // appends it), so ids holds exactly the tokens with cnt ≠ 0, each once.
+//
+// P807 strict_think (strict_rows, strict_chain; contract: sample.h, "strict thinking"): one CTA a row, its threads over
+// the model's id list — a row's masked logits are written to −inf, nothing else is read or written (rows of mode 0:
+// not touched at all).
+//
+// P808 tool_grammar (allow_rows; contract: sample.h, "grammar masks"): one CTA a listed row, its threads over the ids —
+// a logit whose bit is clear is written to −inf, nothing else is written (rows not listed: not touched at all).
 #include <algorithm>
+#include <cmath>
 
 #include "core/log.h"
 #include "kernels/sample/sample.h"
@@ -108,6 +116,48 @@ __global__ void k_pen_add(const PenSeq* seqs, const int* tok, const int* t_start
   if (last && threadIdx.x == 0) seen_put(s, last[b], V, 1);
 }
 
+// P807: grid R — row r of x (ids off … off + Vb − 1 at x + r·ld): mode[r] 0 nothing, ≥ 1 ids → −inf, 2 also close
+__global__ void __launch_bounds__(128) k_strict_rows(float* x, int ld, int off, int Vb, const int* mode, const int* ids,
+                                                     int n, int close) {
+  const int r = blockIdx.x, m = mode[r];
+  if (m <= 0) return;
+  float* row = x + size_t(r) * ld - off;
+  for (int j = threadIdx.x; j < n; j += blockDim.x) {
+    const int v = ids[j];
+    if (v >= off && v < off + Vb) row[v] = -INFINITY;
+  }
+  if (m == 2 && threadIdx.x == 0 && close >= off && close < off + Vb) row[close] = -INFINITY;
+}
+
+// P807: grid B — sequence b: flag[b] &= prev[b] != close, then (flag set) ids → −inf in row b·stride + row of x
+__global__ void __launch_bounds__(128) k_strict_chain(float* x, int stride, int row, int Vb, int off, const int* prev,
+                                                      int* flag, const int* ids, int n, int close) {
+  __shared__ int on;
+  const int b = blockIdx.x;
+  if (threadIdx.x == 0) {
+    on = flag[b] != 0 && prev[b] != close;
+    flag[b] = on;
+  }
+  __syncthreads();
+  if (!on) return;
+  float* z = x + (size_t(b) * stride + row) * Vb - off;
+  for (int j = threadIdx.x; j < n; j += blockDim.x) {
+    const int v = ids[j];
+    if (v >= off && v < off + Vb) z[v] = -INFINITY;
+  }
+}
+
+// P808: grid n — row rows[i] of x (ids 0 … V − 1 at x + rows[i]·ld): id v → −inf unless bit v & 31 of word v >> 5 of
+// masks + i·W is set
+__global__ void __launch_bounds__(256) k_allow_rows(float* x, int ld, int V, const int* rows, const uint32_t* masks,
+                                                    int W) {
+  const int i = blockIdx.x;
+  float* row = x + size_t(rows[i]) * ld;
+  const uint32_t* m = masks + size_t(i) * W;
+  for (int v = threadIdx.x; v < V; v += blockDim.x)
+    if (!((m[v >> 5] >> (v & 31)) & 1u)) row[v] = -INFINITY;
+}
+
 // CTAs per sequence: ~6 resident threads' worth per SM over the batch (a list entry per thread or a few: the gather is
 // latency-bound), at most 64.
 int pen_ctas(int B) {
@@ -128,6 +178,32 @@ void penalize_rows(float* x, int ld, int off, int Vb, int V, int R, const int* p
     qlog::fail("penalty", "penalize_rows: off %d + Vb %d ≤ V %d, ld %d ≥ Vb, B %d ≤ 65535, drafts with q_start", off, Vb,
                V, ld, B);
   k_penalize<<<dim3(pen_ctas(B), B), kPT, 0, s>>>(x, ld, off, Vb, V, R, p_start, q_start, drafts, seqs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void strict_rows(float* x, int ld, int off, int Vb, int R, const int* mode, const int* ids, int n, int close,
+                 cudaStream_t s) {
+  if (R <= 0) return;
+  if (Vb <= 0 || off < 0 || ld < Vb || R > 65535 || n < 0 || (n && !ids))
+    qlog::fail("strict", "strict_rows: off %d, Vb %d ≤ ld %d, R %d ≤ 65535, %d ids", off, Vb, ld, R, n);
+  k_strict_rows<<<R, 128, 0, s>>>(x, ld, off, Vb, mode, ids, n, close);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void strict_chain(float* x, int stride, int row, int Vb, int off, int B, const int* prev, int* flag, const int* ids,
+                  int n, int close, cudaStream_t s) {
+  if (B <= 0) return;
+  if (Vb <= 0 || off < 0 || row < 0 || row >= stride || B > 65535 || n < 0 || (n && !ids))
+    qlog::fail("strict", "strict_chain: off %d, Vb %d, row %d of %d, B %d, %d ids", off, Vb, row, stride, B, n);
+  k_strict_chain<<<B, 128, 0, s>>>(x, stride, row, Vb, off, prev, flag, ids, n, close);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void allow_rows(float* x, int ld, int V, int n, const int* rows, const uint32_t* masks, int W, cudaStream_t s) {
+  if (n <= 0) return;
+  if (V <= 0 || ld < V || n > 65535 || W < (V + 31) / 32 || !rows || !masks)
+    qlog::fail("grammar", "allow_rows: V %d ≤ ld %d, n %d ≤ 65535, W %d ≥ ⌈V / 32⌉", V, ld, n, W);
+  k_allow_rows<<<n, 256, 0, s>>>(x, ld, V, rows, masks, W);
   CUDA_CHECK(cudaGetLastError());
 }
 

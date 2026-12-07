@@ -633,35 +633,12 @@ Lin lin_upload(const Weights& W, const std::vector<std::string>& names, int pack
 // to 0 is stored as zeros). Layout per (16-row tile T, k32 block kb): 256 B, lane (g,t) at lane·8: row 16T+g then
 // row 16T+g+8, each a word of the codes of k 32kb+8t … +7 in nibble order [k6,k4,k2,k0,k7,k5,k3,k1]; scales 32 B,
 // group j (k 32kb+16j …) at 16j: byte 2g = row 16T+g, 2g+1 = row 16T+g+8.
-Lin lin_make_nvfp4(int n, int k, const bf16* w) {
-  if (n <= 0 || k <= 0 || k % (32 * Fmt<WMat::NVFP4>::CK)) qlog::fail("linear", "NVFP4 shape %d×%d not supported", n, k);
-  init_kernels();
-  Lin L;
-  L.fmt = WMat::NVFP4, L.n = n, L.k = k, L.npad = cdiv(n, kRows) * kRows, L.split = 1;
-  const int KB = k / 32, tiles = L.npad / 16, G = k / 16;
-  float amax = 0.f;
-  for (size_t i = 0; i < size_t(n) * k; i++) amax = std::max(amax, std::fabs(__bfloat162float(w[i])));
-  const float g = amax > 0.f ? amax / (448.f * 6.f) : 1.f;
-  L.gs = g * 256.f;
-  std::vector<uint8_t> code(size_t(L.npad) * k, 0), sc(size_t(L.npad) * G, 0x38);  // padding rows: zeros, scale 1
-  auto e2m1 = [](float v) -> uint8_t {
-    const float x = std::fabs(v);
-    const uint8_t m = x <= 0.25f ? 0 : x < 0.75f ? 1 : x <= 1.25f ? 2 : x < 1.75f ? 3 : x <= 2.5f ? 4 : x < 3.5f ? 5 : x <= 5.f ? 6 : 7;
-    return uint8_t((v < 0.f ? 8 : 0) | m);
-  };
-  parallel_for(n, [&](int r) {
-    for (int j = 0; j < G; j++) {
-      const bf16* x = w + size_t(r) * k + 16 * j;
-      float a = 0.f;
-      for (int e = 0; e < 16; e++) a = std::max(a, std::fabs(__bfloat162float(x[e])));
-      const uint8_t sb = __nv_cvt_float_to_fp8(a / (6.f * g), __NV_SATFINITE, __NV_E4M3);
-      const float sf = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
-      if (sf == 0.f) continue;  // zeros, scale 1
-      sc[size_t(r) * G + j] = sb;
-      for (int e = 0; e < 16; e++) code[size_t(r) * k + 16 * j + e] = e2m1(__bfloat162float(x[e]) / (sf * g));
-    }
-  });
-  std::vector<uint8_t> pw(size_t(L.npad) * k / 2), ps(size_t(L.npad) * KB * 32);
+namespace {
+// the NVFP4 kernel layout of codes (one e2m1 nibble a byte, [npad][k]) and e4m3 scales ([npad][k / 16]), uploaded into L
+void nvfp4_upload(Lin& L, const std::vector<uint8_t>& code, const std::vector<uint8_t>& sc) {
+  const int k = L.k, KB = k / 32, tiles = L.npad / 16, G = k / 16;
+  // scales: 32 B a (16-row tile, k32 block) — npad · k / 16 bytes, all the kernel reads (it was npad · KB · 32: 16×)
+  std::vector<uint8_t> pw(size_t(L.npad) * k / 2), ps(size_t(tiles) * KB * 32);
   static constexpr int ord[8] = {6, 4, 2, 0, 7, 5, 3, 1};
   parallel_for(tiles, [&](int T) {
     for (int kb = 0; kb < KB; kb++) {
@@ -687,6 +664,59 @@ Lin lin_make_nvfp4(int n, int k, const bf16* w) {
   CUDA_CHECK(cudaMemcpy(L.w, pw.data(), pw.size(), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMalloc(&L.s, ps.size()));
   CUDA_CHECK(cudaMemcpy(L.s, ps.data(), ps.size(), cudaMemcpyHostToDevice));
+}
+Lin nvfp4_shell(int n, int k) {
+  if (n <= 0 || k <= 0 || k % (32 * Fmt<WMat::NVFP4>::CK)) qlog::fail("linear", "NVFP4 shape %d×%d not supported", n, k);
+  init_kernels();
+  Lin L;
+  L.fmt = WMat::NVFP4, L.n = n, L.k = k, L.npad = cdiv(n, kRows) * kRows, L.split = 1;
+  return L;
+}
+}  // namespace
+
+Lin lin_make_nvfp4(int n, int k, const bf16* w) {
+  Lin L = nvfp4_shell(n, k);
+  const int G = k / 16;
+  float amax = 0.f;
+  for (size_t i = 0; i < size_t(n) * k; i++) amax = std::max(amax, std::fabs(__bfloat162float(w[i])));
+  const float g = amax > 0.f ? amax / (448.f * 6.f) : 1.f;
+  L.gs = g * 256.f;
+  std::vector<uint8_t> code(size_t(L.npad) * k, 0), sc(size_t(L.npad) * G, 0x38);  // padding rows: zeros, scale 1
+  auto e2m1 = [](float v) -> uint8_t {
+    const float x = std::fabs(v);
+    const uint8_t m = x <= 0.25f ? 0 : x < 0.75f ? 1 : x <= 1.25f ? 2 : x < 1.75f ? 3 : x <= 2.5f ? 4 : x < 3.5f ? 5 : x <= 5.f ? 6 : 7;
+    return uint8_t((v < 0.f ? 8 : 0) | m);
+  };
+  parallel_for(n, [&](int r) {
+    for (int j = 0; j < G; j++) {
+      const bf16* x = w + size_t(r) * k + 16 * j;
+      float a = 0.f;
+      for (int e = 0; e < 16; e++) a = std::max(a, std::fabs(__bfloat162float(x[e])));
+      const uint8_t sb = __nv_cvt_float_to_fp8(a / (6.f * g), __NV_SATFINITE, __NV_E4M3);
+      const float sf = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+      if (sf == 0.f) continue;  // zeros, scale 1
+      sc[size_t(r) * G + j] = sb;
+      for (int e = 0; e < 16; e++) code[size_t(r) * k + 16 * j + e] = e2m1(__bfloat162float(x[e]) / (sf * g));
+    }
+  });
+  nvfp4_upload(L, code, sc);
+  return L;
+}
+
+// NVFP4 from its stored form (modelopt: codes [n][k / 2], element 2j the low nibble of byte j; e4m3 scales [n][k / 16];
+// global scale g): the same layout as lin_make_nvfp4's
+Lin lin_load_nvfp4(int n, int k, const uint8_t* codes, const uint8_t* scales, float g) {
+  Lin L = nvfp4_shell(n, k);
+  L.gs = g * 256.f;
+  const int G = k / 16;
+  std::vector<uint8_t> code(size_t(L.npad) * k, 0), sc(size_t(L.npad) * G, 0x38);  // padding rows: zeros, scale 1
+  parallel_for(n, [&](int r) {
+    const uint8_t* c = codes + size_t(r) * (k / 2);
+    uint8_t* d = code.data() + size_t(r) * k;
+    for (int j = 0; j < k / 2; j++) d[2 * j] = c[j] & 15, d[2 * j + 1] = c[j] >> 4;
+    std::memcpy(sc.data() + size_t(r) * G, scales + size_t(r) * G, G);
+  });
+  nvfp4_upload(L, code, sc);
   return L;
 }
 

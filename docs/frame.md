@@ -18,7 +18,8 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
   kWhole one call over all rows — up to `whole_rows` rows, lane by lane above: a kernel's call limit), `causal`, `coll` (kAllReduce in place on a buffer · kGather row pieces · kCustom a
   call returning a ticket; `window` = its prefetch budget; `on` = issued only while true at plan time), `weights(layer)`,
   and the placement hints: `side`, `side_rows`, `early`, `stream`, `gate` (a patch id), `pdl(M)`; `sp`, `own_first`,
-  `defer`, `hoist`.
+  `defer`, `hoist`, `coll_lanes` (a kWhole op's gather / custom collective lane by lane, as P673 issues its all-reduces;
+  off by default).
 - `kind(name, ops)`, `pre(ops)` (layer −1), `post(ops)` (layer nlayers), `layers({kind…})`; `init(PComm*, main, l2pf
   defaults)`; `plan(M, PMode)` (cached; sync mode → no sides / l2pf / parts, lanes kept), `exec(plan[, part])`, `run(plan, GraphCache*, key, cap)`,
   `count` / `describe` / `table()` (TSV per op instance for `tools/floor.py`), `auto_cuts(first, grow)`
@@ -62,7 +63,10 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
   record area. `pos_kind(…, page_rows, split)`: a page table of `page_rows` rows a page (fixed at ready — the VMM ranges
   never move); `split` 2: page g on rank g % 2 only (a position split), ⌈pages / 2⌉ mapped on both ranks so the pools
   count alike. E.g. latent rows of 1 KiB with `page_rows` 2048 (a page = one 2 MiB pool chunk); compressed keys ratio
-  4, `page_rows` 64, split 2.
+  4, `page_rows` 64, split 2. `ring_kind(name, row_bytes, layers, ring_rows)`: a window's keys at row position mod
+  ring_rows (`RingView`; the kernels take the modulo), pool chunks for rows [0, min(positions + slack, ring_rows)) as
+  the slot grows (a layer's ring under a chunk: the slot's layers packed in one array, mapped whole), back at reset; a
+  checkpoint copies its rows below min(q, ring_rows) (never shared: after a wrap the low rows hold later positions).
 - `workspace(name, bytes_per_row, rows, streams)`: fixed buffers reserved at load whatever the patch state, one per
   stream that runs the kernel (a long-context prefill workspace, a mixer's rows) — `ws(id, sid)`, `ws_bytes()`.
 - Views kernels receive: `PosView::at(slot, pos)` (each slot's rows contiguous: base + slot·stride), `PageView`
@@ -105,7 +109,12 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
 - `L2Prefetch` — `init(&sides, stream, {window MiB…, delay µs, GB/s})`, `on` (this step), `configure(env string)`,
   `issue(ranges, n, window)` right before a collective (the model names the weights read next), `join()`.
 - `GraphCache` — first call of a key eager, second captured in parts, then replayed; LRU with the caller's cap;
-  `made()`, `last_ms()`, `all_ms()` for the log line.
+  `made()`, `last_ms()`, `all_ms()` for the log line. Bounded set (off unless a model calls it): `freeze(true)` after
+  the model ran its serving shapes twice (kv_pool_init's warm-up, before the pool takes the room left) — a key outside
+  the held set then runs eagerly and is never kept (`outside()`), so no graph memory comes after start; `clear()`
+  keeps a frozen set's keys (captured again at their next use); `keys()`, `held()`, `nodes()` for the log line. Its
+  key must hold everything a captured launch bakes in (the step kind too: a prefill-kind and a decode-kind step of one
+  shape run different kernels).
 - `StepInputs` — `init({bytes…})`, `at(i)`; `send(ups)` eager, `send_pinned(ups, end)` for graph steps (two pinned
   buffers alternating; a replayed graph never reads host memory).
 - `decode_path(M, dec_kind, small_rows, conc, conc_rows)` — decode-path scheduling for ≤ small_rows rows, or for a
@@ -129,9 +138,20 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
   (`qs_alloc()`); the round verifies them with that q (standard speculative sampling) or one-hot q for greedy drafts.
   A round's arrays go as one pinned copy (StepInputs). `xr_first` / `xr_acc`: seeds of the first / copy-round draws and
   of the accept (q.seed ^ …; a model's earlier streams). P019 sparse_logits (optional SpecTarget `cands`, `full`,
-  `halves`): while `Spec::sparse` a verify may leave each rank's vocab-half candidate records (penalties then the
-  target's, `pen_rows` while `pen_on`); accept / copy draws from records, a row they cannot decide from the full rows;
-  a sparse drafter keeps its drafts' records in `qc` and this rank's half in `qs` (`qd.sparse`).
+  `halves`): while `Spec::sparse` a verify may leave each rank's vocab-part candidate records (`Spec(…, world)`: 2 or 4
+  records a row; penalties then the target's, `pen_rows` while `pen_on`); accept / copy draws from records, a row they
+  cannot decide from the full rows; a sparse drafter keeps its drafts' records in `qc` and this rank's part in `qs`
+  (`qd.sparse`).
+- P807 strict_think (core/strict.h; the model turns it on: `Spec::strict_set(open, close, special ids)` after it made
+  Spec, then `strict_step(kind, ids, slot, ss)` on every fill / step / run): while a reply's reasoning block is open
+  the special ids but close are −inf before every draw / accept — the first draw's row (close too right after the
+  prompt's open), verify and copy rows by their own prefix, the drafter's chain (core/drafter); a target with `cands`
+  masks its own rows (`strict_part` while `strict_live`, then sample_cands with ninf_ok). Off: nothing runs.
+- P808 tool_grammar (the binding's iface *opt* `spec_mask` → `Spec::gm_set(slot, mask, bytes)`; the server's call
+  grammar for tool_choice required / named): a slot's pending mask (⌈V / 32⌉ words) limits its next draw — first()'s
+  row, or a round's / copy's row 0 (its drafts dropped unverified, P019 records off for that round: full rows) — to the
+  allowed ids (kernels/sample `allow_rows`: the rest −inf after penalties and P807); taken at the call's start, used
+  once. Never called: nothing allocated, every row as before.
   The gate stops at the first draft whose running Π σ(conf) falls below `gate` (a stopping time: exact).
 - `SpecRule` (P684, `Spec::rule`, XX_SPEC_TH): the drafter's own stop while it drafts — draft j + 1 only while
   Π_{i≤j} qp_i ≥ th[j + 1] (`SpecSeq::qp`: each draft's q probability), in calls of ≤ `solo` sequences; else `fixed`.

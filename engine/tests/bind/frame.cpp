@@ -527,7 +527,10 @@ struct Toy {
         st.push_back(host(sv.page(slot[b], cache->live(ks, slot[b])), H * 2));
       }
     }
-    o["cache"] = torch::cat(rows), o["pooled"] = torch::cat(pooled), o["state"] = torch::cat(st);
+    // (world 2: the pooled kind's pages alternate between the ranks — a step whose pooled rows all sit on the other
+    // rank's pages, e.g. the decode case's one row at 37 (page 0) on rank 1, gives this rank none: an empty tensor)
+    auto cat = [](const std::vector<torch::Tensor>& v) { return v.empty() ? torch::empty({0}, torch::kUInt8) : torch::cat(v); };
+    o["cache"] = cat(rows), o["pooled"] = cat(pooled), o["state"] = cat(st);
     if (verify) {  // the live pages back where they were (the next run's graph reads the same pages)
       std::vector<int> back;
       for (int x : k.keep) back.push_back((kSpec + 1 - x) % (kSpec + 1));

@@ -45,7 +45,7 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
 - Mark what does not run on sm_121 (we write it) and what is approximate (left out, one line why).
 
 ## 2. Classify `base` parts
-- Per the §2 table: as is / rename / adapt / new. Show the boss once, then go; a part that does not fit gets the
+- Per the §2 table: as is / rename / adapt / new. Show the maintainer once, then go; a part that does not fit gets the
   recommended replacement in the plan, not a question each.
 - New per model: tensor table (TP2 placement), loader, model forward + drafter, format kernels (GEMM, experts),
   model-block kernels (attention kinds, indexer, mixers), reference forward + gate.
@@ -60,7 +60,7 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
 | base kernels per family (all regime entries, base bodies) + model forward | correctness gate vs reference, layer by layer |
 | server up (template, parser, effort, scheduler, KV pool, drafting) | server_check smoke / tools / thinking once |
 | speed rounds per family and regime | `patch_check` bitwise per patch; `step_prof` ms |
-| done | one server session: server_check, 1M needle, bench baseline (the boss runs the bench) |
+| done | one server session: server_check, 1M needle, bench baseline (the maintainer runs the bench) |
 
 ### Where `docs/ladder.md` comes in
 - At stage 2 (base kernels): each kernel family's brief pastes the ladder's day-1 checklist. The first version
@@ -109,7 +109,8 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   over it) and runs through `tools/agent.sh --gpu`: both builds, the same synthetic cases in each (fixed seeds) with the
   common patches at their defaults and all off, a sha256 per case — linear (bf16, MXFP8 W8A16, P013 / P098 12-bit,
   NVFP4, K splits, P114 pairs, P671 / P670 parts), the format GEMM (FP8 block, MXFP8 W8A8, e8b), idxsel, the EXL3 mul1
-  policy (K 3 / 3.5 / 4). `tools/common_check.sh` runs it after a common kernel change (base: the newest `common-*`
+  policy (K 3 / 3.5 / 4), the dense EXL3 linear (`kernels/exl3`, K 5 / 6 / 8, both kinds; a base without it: "new,
+  no base"). `tools/common_check.sh` runs it after a common kernel change (base: the newest `common-*`
   tag, only the changed libraries); what it
   does not run (the engines' MoE / latent / mHC / delta paths, sampling, TP2 comm, the frame) it prints with the test
   that covers it, and paths new since the base as "new, no base".
@@ -145,7 +146,7 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
 - Server exactness test: sampled alone = alone again; greedy alone = all at once = alone again. Sampled at once may
   differ by design when the draft count adapts per round (lone rounds vs rounds of several).
 - The needle at ~1M needs a larger answer cap (~1K tokens): at that length the model may reason in its reply first.
-- README numbers: `server/bench_lite.py` on the final tree (the boss's choice; it mirrors the bench's settings). Rows
+- README numbers: `server/bench_lite.py` on the final tree (the maintainer's choice; it mirrors the bench's settings). Rows
   that were not measured are left out, not written as TBD.
 - Versions: an engine for new weights is 1.0.0 at its first GitHub push (`_template` CHANGELOG starts there).
 - Floors and knockouts before building, and no profiler counters in the dev containers: see `docs/ladder.md`

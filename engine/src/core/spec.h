@@ -5,13 +5,21 @@
 // decoding draws it. The model supplies the target (SpecTarget: cache room, the verify step, commit, the drafter); the
 // drafter writes its drafts / confidences into SpecSeq and, for prob drafts, how each slot's drafts were drawn (qd)
 // and their q rows (qs). Every collective-free host decision here is the same on all ranks (same inputs).
+// P807 strict_think (core/strict.h; off until the model's strict_set): the strict-thinking mask on every row a draw or
+// an accept reads — the first draw's row, a round's verify rows (each row's mode from its own prefix: a draft close
+// closes the block for the rows after it), a copy round's rows — and the drafter's chain (core/drafter.cc), from the
+// per-slot state the binding moves with strict_step on its fill / step / run rows and the rounds move by their kept rows.
+// P808 tool_grammar (off until a binding calls gm_set — the server's call grammar for tool_choice required / named):
+// a slot's pending mask limits its next draw to the ids it allows — first()'s row, or a round's (or copy round's) row 0,
+// whose drafts are then not verified (one row a step while the sequence is constrained); used once by that draw.
 #pragma once
 #include <cuda_runtime.h>
 
 #include <functional>
 #include <vector>
 
-#include "core/step.h"  // StepInputs
+#include "core/step.h"    // StepInputs
+#include "core/strict.h"  // P807
 #include "kernels/sample/sample.h"
 
 namespace PLUS_NS {
@@ -96,11 +104,12 @@ struct SpecTarget {
   // own rule in place of it, a stopping time of the drafts (from the drafts' confidences, the caps, its cost tables)
   std::function<std::vector<int>(const std::vector<SpecSeq*>&)> lengths;
   // P019 sparse_logits (optional; null: every verify gives full rows). A verify run while Spec::sparse is true may
-  // leave each rank's vocab-half top candidates instead of all-gathering the full rows: cands() after it → the records
-  // [2][M][kSparseRec] (kernels/sample), or null when it gathered the full rows after all. full(): that verify's full
-  // rows now ([M][V]: a row the records cannot decide). halves(rows, n): n rows [n][V] holding this rank's vocab half in
-  // their first V/2 floats (a sparse drafter's q rows) made full in place. A target with these hooks applies the
-  // round's penalties itself, inside its verify before the candidates (Spec::pen_rows while pen_on).
+  // leave each rank's vocab-part top candidates instead of all-gathering the full rows: cands() after it → the records
+  // [world][M][kSparseRec] (kernels/sample), or null when it gathered the full rows after all. full(): that verify's
+  // full rows now ([M][V]: a row the records cannot decide). halves(rows, n): n rows [n][V] holding this rank's vocab
+  // part in their first V/world floats (a sparse drafter's q rows) made full in place. A target with these hooks applies
+  // the round's penalties and (P807) strict masks itself, inside its verify before the candidates (Spec::pen_rows while
+  // pen_on, Spec::strict_part while strict_live; then sample_cands with ninf_ok).
   std::function<const SparseCand*()> cands;
   std::function<const float*()> full;
   std::function<void(float* rows, int n)> halves;
@@ -108,8 +117,9 @@ struct SpecTarget {
 
 class Spec {
  public:
-  // slots, rows (≥ every verify's rows), drafts per round at most, vocabulary, the stream
-  Spec(int slots, int rows, int ndraft, int vocab, cudaStream_t s);
+  // slots, rows (≥ every verify's rows), drafts per round at most, vocabulary, the stream; world: P019's records a row
+  // (the vocabulary parts: 2 or 4)
+  Spec(int slots, int rows, int ndraft, int vocab, cudaStream_t s, int world = 2);
   ~Spec();
   // the first token from a logits row (penalties, then sampled with q's parameters, counter q.pos): sets q.last
   int first(SpecSeq& q, float* row);
@@ -133,7 +143,7 @@ class Spec {
   };
   std::vector<QDraw> qd;
   float* qs = nullptr;       // [slots][ndraft][V] fp32 (allocated on first use: qs_alloc)
-  SparseCand* qc = nullptr;  // [slots][ndraft][2][kSparseRec] (qs_alloc)
+  SparseCand* qc = nullptr;  // [slots][ndraft][world][kSparseRec] (qs_alloc)
   void qs_alloc();
   SpecRule rule;        // P684's thresholds (the drafter reads them when the patch is on)
   // MODEL: the seeds of a sequence's first draw and copy-round draws (q.seed ^ xr_first) and of the accept draws
@@ -143,17 +153,56 @@ class Spec {
   // itself — pen_rows on its logit rows (x [R][ld], this rank's vocabulary part [off, off + Vb))
   bool sparse = false, pen_on = false;
   void pen_rows(float* x, int ld, int off, int Vb, int R, cudaStream_t s) const;
+  int world() const { return W_; }
+
+  // P807 strict_think: the model's rule — open / close ids and its special set (close among them or not); off until
+  // set (an engine that never calls it: nothing here runs). Every rank calls it alike (the binding, after it made Spec).
+  Strict strict;
+  void strict_set(int open, int close, const std::vector<int>& special);
+  // the binding, on every fill / step / run (every rank alike, before the draw): the step's kind, input ids, slots,
+  // seq_start (core/strict.h's table; nothing when off)
+  void strict_step(int kind, const std::vector<int>& ids, const std::vector<int>& slot, const std::vector<int>& ss) {
+    strict.step(kind, ids.data(), slot.data(), ss.data(), int(slot.size()));
+  }
+  // while a verify runs with some masked row and a target with candidate records (cands): strict_live — it masks its
+  // own logit rows (x [R][ld], this rank's vocabulary part [off, off + Vb)) with strict_part before its candidates
+  bool strict_live = false;
+  void strict_part(float* x, int ld, int off, int Vb, int R, cudaStream_t s) const;
+  const int* strict_ids() const { return s_ids_; }  // device: strict.ids (the drafter's chain)
+  int strict_n() const { return int(strict.ids.size()); }
+
+  // P808 tool_grammar: the next draw of `slot` only among the ids whose bit is set in `mask` (nbytes: ⌈vocab / 32⌉
+  // little-endian uint32 words — bit id & 31 of word id >> 5; the server's grammar matcher), every other logit −inf
+  // after penalties and P807 (kernels/sample allow_rows). Used once, by the slot's next draw: first() (run, spec_begin),
+  // round() — its row 0, its drafts dropped unverified — or copy() (a round then); taken at the call's start (a call
+  // that throws drops it). nbytes 0 clears. Every rank alike (the binding's mirrored call). Off until called: nothing
+  // allocated, no other row touched.
+  void gm_set(int slot, const void* mask, size_t nbytes);
+  bool gm_on(int slot) const { return slot >= 0 && size_t(slot) < gm_.size() && !gm_[size_t(slot)].empty(); }
 
  private:
-  int S_, LR_, ND_, V_;
+  int S_, LR_, ND_, V_, W_;
   cudaStream_t s_;
-  float *q_, *a_temp_, *a_topp_, *a_minp_, *a_qminp_, *s_prob_;
-  int *a_topk_, *a_next_, *a_nacc_, *a_pst_, *a_qst_, *a_dr_, *a_ntok_;
+  float *q_, *a_temp_, *a_topp_, *a_minp_, *a_qminp_, *a_qtopp_, *s_prob_;
+  int *a_qtopk_, *a_topk_, *a_next_, *a_nacc_, *a_pst_, *a_qst_, *a_dr_, *a_ntok_;
   uint64_t *a_seed_, *a_ctr_;
   PenSeq* a_pen_;
   SparseCand* qcb_;  // P019: a round's draft records in q_start order [2][rows]
   int pen_B_ = 0;
   StepInputs in_;    // the per-call arrays above (a_temp_ … a_ntok_) in one block, sent as one pinned copy
+  // P807 (strict_set): the special set without close, the rows' modes [rows] (one pinned copy a call)
+  int* s_ids_ = nullptr;
+  int* a_smode_ = nullptr;
+  StepInputs smode_;
+  void strict_send(const std::vector<int>& md);
+  // P808: per slot its pending mask (empty: none); the device block [slots] row indices + [slots][W] masks, one pinned
+  // copy a draw (made at the first gm_set)
+  std::vector<std::vector<uint32_t>> gm_;
+  int gm_w_ = 0;
+  StepInputs gin_;
+  bool gin_on_ = false;
+  std::vector<std::vector<uint32_t>> gm_take(const std::vector<int>& slots);  // the slots' masks, now cleared
+  void gm_apply(float* x, int ld, const std::vector<int>& rows, const std::vector<std::vector<uint32_t>>& masks);
   cudaEvent_t ev_[5];
   void time_round(int B, int M);
 };

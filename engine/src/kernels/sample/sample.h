@@ -144,10 +144,13 @@ void sample_rows(const float* logits, int R, int V, const float* temp, const int
 // the position of draft i; row k_b: the one after the last draft). p_start, q_start: [B+1]; temp, top_k, top_p, min_p
 // (target rows), q_min_p (draft rows: the min_p the drafts were drawn with), seed, ctr: [B]. Out: n_acc[b] ∈ [0, k_b]
 // accepted drafts and next[b], the token that follows them (both −1 if p_start[b+1] − p_start[b] ≠ k_b + 1).
+// q_top_k / q_top_p [B] (null: the sequence's top_k / top_p): the truncation the drafts were drawn with, when it is not
+// the sequence's (e.g. a drafter drawing at the temperature only, vLLM's DSpark: q_top_k 0, q_top_p 1) — the draft rows
+// are truncated with it, the target rows with the sequence's; exact for that q as below.
 void spec_accept(const float* p_logits, const int* p_start, const float* q_logits, const int* q_start,
                  const int* drafts, int B, int V, const float* temp, const int* top_k, const float* top_p,
                  const float* min_p, const float* q_min_p, const uint64_t* seed, const uint64_t* ctr, int* n_acc,
-                 int* next, cudaStream_t s);
+                 int* next, cudaStream_t s, const int* q_top_k = nullptr, const float* q_top_p = nullptr);
 void spec_accept(const float* p_logits, const int* p_start, const float* q_logits, const int* q_start,
                  const int* drafts, int B, int V, const float* temp, const int* top_k, const float* top_p,
                  const uint64_t* seed, const uint64_t* ctr, int* n_acc, int* next, cudaStream_t s);
@@ -182,6 +185,31 @@ void penalty_prompt(const PenSeen& st, const int* tok, int L, int V, cudaStream_
 // penalty_add(seqs, B, drafts, q_start, n_acc, next, V) — the accepted drafts and the next token.
 void penalty_add(const PenSeq* seqs, int B, const int* tok, const int* t_start, const int* n_tok, const int* last, int V,
                  cudaStream_t s);
+
+// ---- P807 strict_think: the strict-thinking mask (kernels/sample/penalty.cu; the rule and its state: core/strict.h) ---
+// A model's sampling rule (Ergo's official servers): while a reply's reasoning block is open, every id of the model's
+// special set but the close id is −inf before a draw (penalties, temperature, truncation and the accept test then see
+// it as any −inf logit: weight 0, never drawn unless every token is masked), and the close id too on the first reply
+// token. In place on rows [R][ld] of fp32 logits x, row r holding tokens off … off + Vb − 1 (full rows: off 0, Vb = V;
+// a rank's vocabulary part: only the ids inside it are touched); mode [R] (device): 0 the row is not touched, 1 every
+// ids[0 … n) → −inf, 2 the same and also `close`. ids (device): the special set without close. Graph-capturable; a
+// masked logit is −inf whatever it held, so the order against penalties does not matter. P019 records of masked rows:
+// sample_cands with ninf_ok (below).
+void strict_rows(float* x, int ld, int off, int Vb, int R, const int* mode, const int* ids, int n, int close,
+                 cudaStream_t s);
+// The drafter's chain step i (core/drafter.cc): sequence b's flag[b] (device, set = the block open before this step's
+// input) &= prev[b] != close (prev: this step's input token — the anchor, then the previous draft); flag set → ids
+// inside [off, off + Vb) → −inf in row b·stride + row of x [·][Vb] (the base logits the draw reads).
+void strict_chain(float* x, int stride, int row, int Vb, int off, int B, const int* prev, int* flag, const int* ids,
+                  int n, int close, cudaStream_t s);
+
+// ---- P808 tool_grammar: grammar masks (kernels/sample/penalty.cu; the masks come from the server's grammar matcher,
+// core/spec gm_set) ----------------------------------------------------------------------------------------------------
+// In place on full rows of fp32 logits x [·][ld] (ids 0 … V − 1): listed row rows[i] (device, i < n) keeps id v only when
+// bit v & 31 of word v >> 5 of masks + i·W (device, W ≥ ⌈V / 32⌉ words) is set; every other logit → −inf (weight 0 in
+// the draw and the accept test, as P807's). Rows not listed are not touched. A masked logit is −inf whatever it held,
+// so the order against penalties and P807 does not matter. Graph-capturable.
+void allow_rows(float* x, int ld, int V, int n, const int* rows, const uint32_t* masks, int W, cudaStream_t s);
 
 // ---- P019 sparse_logits: sampling and spec_accept from each vocab half's top candidates (kernels/sample/p019_sparse.cuh)
 // lm_head is vocab-split (rank q owns ids [q·Vh, (q+1)·Vh)). Instead of gathering full rows, each rank sends its half's
@@ -218,9 +246,22 @@ struct SparseCand {
 // {flag, 0}: flag 1 = the half holds a NaN or ±inf (dense needed). The sparse kernels read both ranks' records of a row
 // from a [2][ld][kSparseRec] buffer: rank q's record of row r at cands + (q·ld + r)·kSparseRec (ld = R for an all-gather
 // of the ranks' [R][kSparseRec] blocks).
+// World W > 2 (the vocabulary in W parts, rank q's ids [q·V/W, (q+1)·V/W)): the same, W records a row ([W][ld]
+// [kSparseRec], rank q's at (q·ld + r)·kSparseRec) — the calls with a `world` argument; W ∈ {2, 4}. Exact for the same
+// reason: a token among the row's top kk ≤ 64 has fewer than kk tokens above it, so it is among its own part's top 64,
+// and merging the W lists by Z (each entry's rank = its index + the entries above it in the other W − 1 lists) gives
+// the exact ranks. Every condition above holds as it is (greedy; T > 0 with 1 ≤ kk ≤ 64, finite c; no flagged record;
+// k_b ≤ kSparseMaxK); world 2 through these calls = the calls without `world`.
+// P807 strict_think rows (−inf at the masked ids, sample.h above): sample_cands with ninf_ok leaves a −inf logit out of
+// the dense flag (NaN, +inf and a part whose every logit is −inf still set it). Exact: with a finite row maximum m a −inf
+// logit has weight round(ex2(−inf)·2^44) = 0 in every kernel (the same weight()), ranks below every finite logit (its
+// key is the lowest), so the records' top kk, W_K, the cuts and the draws are the full rows' — as for any token outside
+// the top kk; a row whose parts are all −inf has a flagged record (dense: the full kernels' degenerate-row rule).
 
 // One rank's half x [R, Vh] (Vh % 4 == 0, kSparseK ≤ Vh, ids off … off + Vh − 1, off + Vh < 2^20) → out [R][kSparseRec].
 void sample_cands(const float* x, int R, int Vh, int off, SparseCand* out, cudaStream_t s);
+// The same with ninf_ok (P807 strict rows): −inf logits do not set the flag (above); false = the call above.
+void sample_cands(const float* x, int R, int Vh, int off, SparseCand* out, cudaStream_t s, bool ninf_ok);
 // sample_rows on the rows' records (cands [2][ld][kSparseRec], ld ≥ R); V = the full vocabulary (top_k's range).
 void sample_rows_sparse(const SparseCand* cands, int ld, int R, int V, const float* temp, const int* top_k,
                         const float* top_p, const float* min_p, const uint64_t* seed, const uint64_t* ctr, int* token,
@@ -238,6 +279,14 @@ void spec_accept_sparse(const SparseCand* p_cands, int p_ld, const int* p_start,
                         const int* q_start, const int* drafts, int B, int V, const float* temp, const int* top_k,
                         const float* top_p, const uint64_t* seed, const uint64_t* ctr, int* n_acc, int* next,
                         cudaStream_t s);
+// World W (2 or 4) records [W][ld][kSparseRec] (above): sample_rows_sparse / spec_accept_sparse on W ranks' records.
+void sample_rows_sparse(const SparseCand* cands, int world, int ld, int R, int V, const float* temp, const int* top_k,
+                        const float* top_p, const float* min_p, const uint64_t* seed, const uint64_t* ctr, int* token,
+                        float* prob, cudaStream_t s);
+void spec_accept_sparse(const SparseCand* p_cands, int world, int p_ld, const int* p_start, const SparseCand* q_cands,
+                        int q_ld, const int* q_start, const int* drafts, int B, int V, const float* temp,
+                        const int* top_k, const float* top_p, const float* min_p, const float* q_min_p,
+                        const uint64_t* seed, const uint64_t* ctr, int* n_acc, int* next, cudaStream_t s);
 // The parameter part of the sparse conditions (host): greedy, or T > 0 with a finite c and 1 ≤ kk ≤ kSparseK.
 inline bool sparse_ok(float temp, int top_k, float top_p, int V) {
   if (!(temp > 0.f)) return true;

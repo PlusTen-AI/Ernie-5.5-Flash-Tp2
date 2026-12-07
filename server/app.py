@@ -9,7 +9,10 @@ the engine does not implement (logprobs, n > 1, guided decoding) are refused wit
 Image / video parts (MODEL: when the model takes them — chat.encode_chat fetches, decodes and preprocesses a render's
 media) are encoded in worker threads, off the event loop: the other requests' streams go on meanwhile; a large body
 (media as data: URLs) is parsed in a thread too, and a prompt's template render and tokenization run in one prep
-thread."""
+thread.
+tool_choice required / named (P808 tool_grammar, when the model and its image have it — grammar.py): the call after its
+forced opening is decoded under its grammar (the tool's parameters JSON schema), as vLLM decodes it with xgrammar; a
+grammar that does not compile is a 400 (vLLM's)."""
 import asyncio
 import functools
 import hmac
@@ -28,7 +31,13 @@ from chat import Detok, Parser, TemplateError, normalize_messages, normalize_too
 from scheduler import Req
 
 class EngineGone(Exception):
-    """The engine stopped under a request (the other rank is gone)."""
+    """The request ended with an error from the server's side (503): the engine stopped under it (the other rank is
+    gone), or it was refused (kvguard: memory below the floor longer than server.memory_wait_seconds — retry: seconds
+    for the Retry-After header)."""
+
+    def __init__(self, msg, retry=None):
+        super().__init__(msg)
+        self.retry = retry
 
 
 class Front:
@@ -102,7 +111,8 @@ ERR_TYPE = {400: "BadRequestError", 401: "AuthenticationError", 404: "NotFoundEr
             500: "InternalServerError", 503: "ServiceUnavailableError"}
 
 
-def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
+def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
+    """guide: P808's grammar.Guide (None: tool_choice forcing places the call's opening only)"""
     think_cfg = think_cfg or {}
     app = FastAPI()
     media_pool = ThreadPoolExecutor(MEDIA_THREADS, thread_name_prefix="media")
@@ -131,10 +141,11 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
                              f"request (server.max_media_tokens)")
         return p
 
-    def err(code, msg, param=None):
-        """vLLM's error body: {"error": {message, type, param, code}}."""
+    def err(code, msg, param=None, retry=None):
+        """vLLM's error body: {"error": {message, type, param, code}}; retry: a Retry-After header (seconds)."""
         return JSONResponse({"error": {"message": msg, "type": ERR_TYPE.get(code, "BadRequestError"), "param": param,
-                                       "code": code}}, status_code=code)
+                                       "code": code}}, status_code=code,
+                            **({"headers": {"Retry-After": str(int(retry))}} if retry else {}))
 
     def sampling(b):
         for k, (v, msg) in UNSUPPORTED.items():
@@ -236,7 +247,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
                 if t is None:
                     continue
                 if f == "error":
-                    raise EngineGone(r.error or sched.error or "the engine stopped")
+                    raise EngineGone(r.error or sched.error or "the engine stopped", r.retry_after)
                 yield t, f
                 if f:
                     done = True
@@ -407,6 +418,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
             extra = {"th": th, "n_prompt": n_prompt}
             if force:
                 extra["force"], extra["prefix_out"] = (None, force) if not thinking else (force, None)
+                if guide is not None:  # P808: the rest of the call under its grammar (the matcher took the opening)
+                    extra["gm"] = await off(guide.matcher, tl, named, one_call, force)
             if tl and tc != "none" and (tc == "named" or b.get("parallel_tool_calls") is False):
                 extra["stop_tok"] = chat.call_end  # one tool block, then the reply ends
             r, q = submit(prompt, b, "chat", thinking, budget, **extra)
@@ -513,7 +526,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
                 elif kind == "finish":
                     fin, n = v
         except EngineGone as e:
-            return err(503, str(e))
+            return err(503, str(e), retry=e.retry)
         if r.cancelled and fin != "stop":
             return err(499, "client closed request")
         rs = (reasoning or None) if show_reasoning else None
@@ -564,7 +577,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
                 if f:
                     fin = "stop" if f == "abort" else f
         except EngineGone as e:
-            return err(503, str(e))
+            return err(503, str(e), retry=e.retry)
         out = chunk(await off(chat.decode, ids), fin)
         out["usage"] = usage(r, len(ids))
         return out

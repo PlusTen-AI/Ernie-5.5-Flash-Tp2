@@ -7,13 +7,19 @@
 //     -DPLUS_NS=<short> -DPLUS_ENVP=<ENV> -D<ENV>_PATCH=PLUS_PATCH -I engine/src engine/src/core/comm.cc
 //     engine/src/kernels/comm/rdma_ar.cu engine/src/kernels/comm/ring.cu engine/src/model/patches.cc
 //     engine/tests/test_comm.cu -lnccl -libverbs -o test_comm
-//   test_comm --world N --rank R [--port P]   (XX_HEAD_IP: the head's address this rank reaches; world > 2: XX_LINKS,
-//                                              this rank's ring links — tools/tpn.sh / server/control.py pair set both)
+//   test_comm --world N --rank R [--port P] [--bench 1]
+//     (XX_HEAD_IP: the head's address this rank reaches; world > 2: XX_LINKS, this rank's ring links — tools/tpn.sh /
+//     server/control.py pair set both)
 // Cases: all-reduce bf16 (64 B, 48 KiB, 34 MiB: split by the staging), fp32 (4099), reduce-scatter bf16 (4096 a part;
 // 1001 a part — world > 2: the all-reduce path), all-gather rows (aligned pieces; unaligned pieces — world > 2: through
 // scratch), flat all-gathers (fp32 × 1 = the model's both_ranks, bf16 × 600000), barrier, the asynchronous path (P075:
 // an all-reduce and a background row gather outstanding, a plain all-reduce behind them on the comm stream), and three
 // all-reduces captured in a CUDA graph and replayed. Then core/split.h on the GPU (LSE merge, merged_rank) = the host.
+// --bench 1 (a model's sizes, timed; in place of the cases above): each size once against the CPU reference as above,
+// then decode sizes in µs a call (K calls captured in a CUDA graph, replayed), prefill sizes in ms a call (eager) and
+// GB/s (the buffer's bytes / time). Sizes (hidden H = 8192, vocab part Vr = 65536 a rank — Ergo TP4): all-reduce bf16
+// [rows, H] and [rows, 2H] at rows 1, 8, 32 and 4096; all-gather of [rows, H] bf16 a rank (embedding rows) at rows 1,
+// 32; flat all-gather of [R, Vr] fp32 a rank (the head's logit rows, the full rows on every rank) at R = 1, 8, 32.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -163,8 +169,9 @@ void ag_rows(T& t, int c, const char* name, const AgShape& g, char* d_src, char*
   CUDA_CHECK(cudaMemsetAsync(d_dst, 0, dst_bytes, t.s));
   const AgPiece p[2] = {{d_src, d_dst, g.ld0, g.dld, g.a0, g.w0, g.w0},
                         {d_src + g.o1, d_dst, g.ld1, g.dld, g.a1, g.w1, g.w1}};
-  if (async) t.C.join(t.C.all_gather_rows_async(p, 2, g.M, t.s), t.s);
-  else t.C.all_gather_rows(p, 2, g.M, t.s);
+  const int np = g.w1 ? 2 : 1;  // (w1 = 0: one piece)
+  if (async) t.C.join(t.C.all_gather_rows_async(p, np, g.M, t.s), t.s);
+  else t.C.all_gather_rows(p, np, g.M, t.s);
   CUDA_CHECK(cudaMemcpyAsync(got.data(), d_dst, dst_bytes, cudaMemcpyDeviceToHost, t.s));
   CUDA_CHECK(cudaStreamSynchronize(t.s));
   t.check(name, got.data(), want.data(), dst_bytes);
@@ -316,13 +323,89 @@ void split_dev(T& t) {
   cudaFree(dL), cudaFree(da), cudaFree(d2), cudaFree(d4), cudaFree(dk), cudaFree(dc), cudaFree(dr);
 }
 
+// --bench: µs a call — K calls of f captured in one graph, one warm replay, then R replays between events
+template <class F>
+double graph_us(cudaStream_t s, F f, int K = 16, int R = 64) {
+  cudaGraph_t g;
+  cudaGraphExec_t ge;
+  cudaEvent_t a, b;
+  CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+  for (int i = 0; i < K; i++) f();
+  CUDA_CHECK(cudaStreamEndCapture(s, &g));
+  CUDA_CHECK(cudaGraphInstantiate(&ge, g, 0));
+  CUDA_CHECK(cudaEventCreate(&a));
+  CUDA_CHECK(cudaEventCreate(&b));
+  CUDA_CHECK(cudaGraphLaunch(ge, s));
+  CUDA_CHECK(cudaEventRecord(a, s));
+  for (int i = 0; i < R; i++) CUDA_CHECK(cudaGraphLaunch(ge, s));
+  CUDA_CHECK(cudaEventRecord(b, s));
+  CUDA_CHECK(cudaEventSynchronize(b));
+  float ms = 0;
+  CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+  cudaEventDestroy(a), cudaEventDestroy(b), cudaGraphExecDestroy(ge), cudaGraphDestroy(g);
+  return 1e3 * ms / (K * R);
+}
+// ms a call, eager: R calls between events (after the checked call: warm)
+template <class F>
+double eager_ms(cudaStream_t s, F f, int R = 8) {
+  cudaEvent_t a, b;
+  CUDA_CHECK(cudaEventCreate(&a));
+  CUDA_CHECK(cudaEventCreate(&b));
+  CUDA_CHECK(cudaEventRecord(a, s));
+  for (int i = 0; i < R; i++) f();
+  CUDA_CHECK(cudaEventRecord(b, s));
+  CUDA_CHECK(cudaEventSynchronize(b));
+  float ms = 0;
+  CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+  cudaEventDestroy(a), cudaEventDestroy(b);
+  return ms / R;
+}
+void say(const T& t, const char* what, size_t bytes, double us, bool prefill) {
+  if (t.rank) return;
+  if (prefill)
+    std::printf("[bench] %-44s %8.1f MiB · %8.2f ms a call · %6.2f GB/s (bytes / time)\n", what, bytes / 1048576.0,
+                us / 1e3, bytes / us / 1e3);
+  else std::printf("[bench] %-44s %8.1f KiB · %8.1f µs a call (graph replay)\n", what, bytes / 1024.0, us);
+}
+
+void bench(T& t, char* d0, char* d1, char* d2) {
+  const int H = 8192, Vr = 65536, W = t.world;
+  char name[96];
+  int c = 100;
+  for (int w : {H, 2 * H})
+    for (int rows : {1, 8, 32, 4096}) {
+      const size_t n = size_t(rows) * w;
+      std::snprintf(name, sizeof name, "all-reduce bf16 [%d, %d]", rows, w);
+      ar_bf16(t, c++, name, n, d0);
+      CUDA_CHECK(cudaMemsetAsync(d0, 0, 2 * n, t.s));  // (sums of zeros: the values stay finite)
+      auto f = [&] { t.C.all_reduce_bf16(reinterpret_cast<bf16*>(d0), n, t.s); };
+      say(t, name, 2 * n, rows > 128 ? 1e3 * eager_ms(t.s, f) : graph_us(t.s, f), rows > 128);
+    }
+  for (int rows : {1, 32}) {  // embedding rows: each rank's [rows, H] → [rows][W × H]
+    const int wb = 2 * H;
+    std::snprintf(name, sizeof name, "all-gather rows bf16 [%d, %d] a rank", rows, H);
+    ag_rows(t, c++, name, {rows, wb, 0, wb, 0, rows * wb, 0, 0, W * wb}, d1, d2, false);
+    const AgPiece p{d1, d2, wb, (long long)W * wb, 0, wb, wb};
+    say(t, name, size_t(rows) * wb, graph_us(t.s, [&] { t.C.all_gather_rows(&p, 1, rows, t.s); }), false);
+  }
+  for (int R : {1, 8, 32}) {  // the head's logit rows: each rank's [R, Vr] fp32 → [W][R][Vr] (then [R][W·Vr])
+    const size_t n = size_t(R) * Vr;
+    std::snprintf(name, sizeof name, "all-gather fp32 [%d, %d] a rank (logits)", R, Vr);
+    ag_flat(t, c++, name, n, true, d1, d2);
+    say(t, name, 4 * n, graph_us(t.s, [&] {
+          t.C.all_gather_f32(reinterpret_cast<float*>(d1), reinterpret_cast<float*>(d2), n, t.s);
+        }), false);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  int rank = -1, world = 0, port = 29611;
+  int rank = -1, world = 0, port = 29611, bench_on = 0;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string k = argv[i], v = argv[i + 1];
     if (k == "--rank") rank = std::atoi(v.c_str());
+    else if (k == "--bench") bench_on = std::atoi(v.c_str());
     else if (k == "--world") world = std::atoi(v.c_str());
     else if (k == "--port") port = std::atoi(v.c_str());
     else if (k == "--head-ip") setenv(PLUS_ENV("HEAD_IP"), v.c_str(), 1);
@@ -336,9 +419,9 @@ int main(int argc, char** argv) {
   topo.world = world, topo.rank = rank, topo.head_ip = hip, topo.port = port;  // (links: Comm reads XX_LINKS)
   const size_t big = size_t(34) << 20;  // 34 MiB: above the staging (8 MiB, P079 32 MiB) — the call is split
   char *d0, *d1, *d2, *d3;
-  CUDA_CHECK(cudaMalloc(&d0, big + 4096));
+  CUDA_CHECK(cudaMalloc(&d0, (bench_on ? size_t(128) << 20 : big) + 4096));  // (--bench: [4096, 16384] bf16)
   CUDA_CHECK(cudaMalloc(&d1, size_t(8) << 20));
-  CUDA_CHECK(cudaMalloc(&d2, size_t(8) << 20));
+  CUDA_CHECK(cudaMalloc(&d2, size_t(bench_on ? 32 : 8) << 20));  // (--bench: 4 × [32, 65536] fp32)
   CUDA_CHECK(cudaMalloc(&d3, size_t(8) << 20));
   std::vector<uint64_t> all(2 * size_t(world));
   {
@@ -349,26 +432,29 @@ int main(int argc, char** argv) {
     if (rank == 0)
       std::printf("[test] world %d · transport %s · %d rail(s)\n", world, C.transport() ? C.transport()->name() : "NCCL",
                   C.transport() ? C.transport()->rails() : 0);
-    ar_bf16(t, 1, "all-reduce bf16 64 B", 32, d0);
-    ar_bf16(t, 2, "all-reduce bf16 48 KiB (verify 6 rows × 4096)", 24576, d0);
-    ar_bf16(t, 3, "all-reduce bf16 34 MiB (split by the staging)", big / 2, d0);
-    ar_f32(t, 4, 4099, d0);
-    rs_bf16(t, 5, "reduce-scatter bf16 4096 a part", 4096, d0);
-    rs_bf16(t, 6, "reduce-scatter bf16 1001 a part (unaligned)", 1001, d0);
-    ag_rows(t, 7, "all-gather rows 6 × (1024 + 256 B)", {6, 1024, 256, 1024, 512, 6 * 1024, 0, 1024 * world,
-                                                          1280 * world}, d1, d2, false);
-    ag_rows(t, 8, "all-gather rows 5 × (100 + 36 B, unaligned)", {5, 100, 36, 104, 52, 1000, 4, 4 + 100 * world,
-                                                                  136 * world + 12}, d1 + 4, d2, false);
-    ag_rows(t, 9, "all-gather rows async (bg) 16 × (32768 + 128 B)", {16, 32768, 128, 32768, 128, 16 * 32768, 0,
-                                                                     32768 * world, (32768 + 128) * world}, d1, d2, true);
-    ag_flat(t, 10, "all-gather fp32 × 1 (both_ranks, 4 B)", 1, true, d1, d2);
-    ag_flat(t, 11, "all-gather bf16 × 600000 (1.2 MB a rank)", 600000, false, d1, d2);
-    for (int i = 0; i < 3; i++) C.barrier(s);
-    t.cases++;
-    if (rank == 0) std::printf("[test] rank 0 · %-52s returned\n", "barrier × 3");
-    async_mix(t, 12, d0, d1, d2, d3);
-    graph(t, 20, d0);
-    split_dev(t);
+    if (bench_on) bench(t, d0, d1, d2);
+    else {
+      ar_bf16(t, 1, "all-reduce bf16 64 B", 32, d0);
+      ar_bf16(t, 2, "all-reduce bf16 48 KiB (verify 6 rows × 4096)", 24576, d0);
+      ar_bf16(t, 3, "all-reduce bf16 34 MiB (split by the staging)", big / 2, d0);
+      ar_f32(t, 4, 4099, d0);
+      rs_bf16(t, 5, "reduce-scatter bf16 4096 a part", 4096, d0);
+      rs_bf16(t, 6, "reduce-scatter bf16 1001 a part (unaligned)", 1001, d0);
+      ag_rows(t, 7, "all-gather rows 6 × (1024 + 256 B)", {6, 1024, 256, 1024, 512, 6 * 1024, 0, 1024 * world,
+                                                            1280 * world}, d1, d2, false);
+      ag_rows(t, 8, "all-gather rows 5 × (100 + 36 B, unaligned)", {5, 100, 36, 104, 52, 1000, 4, 4 + 100 * world,
+                                                                    136 * world + 12}, d1 + 4, d2, false);
+      ag_rows(t, 9, "all-gather rows async (bg) 16 × (32768 + 128 B)", {16, 32768, 128, 32768, 128, 16 * 32768, 0,
+                                                                       32768 * world, (32768 + 128) * world}, d1, d2, true);
+      ag_flat(t, 10, "all-gather fp32 × 1 (both_ranks, 4 B)", 1, true, d1, d2);
+      ag_flat(t, 11, "all-gather bf16 × 600000 (1.2 MB a rank)", 600000, false, d1, d2);
+      for (int i = 0; i < 3; i++) C.barrier(s);
+      t.cases++;
+      if (rank == 0) std::printf("[test] rank 0 · %-52s returned\n", "barrier × 3");
+      async_mix(t, 12, d0, d1, d2, d3);
+      graph(t, 20, d0);
+      split_dev(t);
+    }
     // every rank's {hash, mismatches} through Comm itself
     const uint64_t rec[2] = {t.hash, uint64_t(t.bad)};
     CUDA_CHECK(cudaMemcpyAsync(d1, rec, 16, cudaMemcpyHostToDevice, s));

@@ -9,6 +9,12 @@
 //                     base + r·row (or the kernel's own page layout); `split` W (= world): page g lives on rank g % W
 //                     only (a position split: each rank maps its pages, ⌈pages / W⌉ on every rank so the pool counts
 //                     the same)
+//   ring rows         `ring_rows` rows a layer a slot addressed by position mod ring_rows (a sliding window's keys; the
+//                     kernels take the modulo — RingView), from the pool as the slot grows: rows [0, min(positions +
+//                     slack, ring_rows)) mapped, back at reset. A layer's ring of a chunk or more: one VMM array per
+//                     (kind, layer, slot), as a positional kind's; smaller: the kind's layers of a slot packed in one
+//                     array (layer L at L · its ring bytes), mapped whole from the slot's first reservation. Without the
+//                     pool: allocated whole at ready(), zeroed
 //   workspaces        fixed buffers reserved at ready() (load), whatever the patch state: bytes a row × rows, one per
 //                     stream that runs the kernel (e.g. a 1M-key prefill score workspace, a residual mixer's rows) —
 //                     before the pool takes the room left
@@ -19,23 +25,26 @@
 //                     keep 0) — or a record area (rec_rows × rec_bytes a slot: the verify's per-row records, commit
 //                     stores how many to replay; the model's kernel replays them at the state's next use)
 // Prefix checkpoints (P146, server ckpt_*): a checkpoint at history position q holds what is not one row per position —
-// every state blob's live page and every pooled kind's open row (q % ratio ≠ 0: the row holding positions ⌊q/ratio⌋·ratio
+// every state blob's live page, every pooled kind's open row (q % ratio ≠ 0: the row holding positions ⌊q/ratio⌋·ratio
 // … q − 1, rewritten later by the continuation; a paged kind: that row's whole page, whatever its layout; a split kind
-// counts it on both ranks, its owner copies it) — in pool chunks. The checkpoints live in one set of buffers all slots
-// share (server.checkpoints; which slot holds which is the server's choice, least recently used first): a buffer holds
-// one checkpoint of one slot (its holder). restore puts one back into its holder and gives back the positional chunks
-// past q (+ slack) and the holder's checkpoints past q; share gives an emptied slot another slot's checkpoint — the
-// positional chunks below q are the holder's own memory mapped again (KvPool::share, a prefix cache's shared blocks:
-// nothing read or copied), only the chunks q's rows fall in are copied. Same rows, same bytes: the same bits as reading
-// the prompt from 0. Shared chunks are never written: every write at positions ≥ q lands at or past span(q)'s lo, a
+// counts it on both ranks, its owner copies it) and every ring kind's rows [0, min(q, ring_rows)) (a state: after a
+// wrap the low rows hold later positions, so a ring is copied, never shared) — in pool chunks. The checkpoints live in
+// one set of buffers all slots share (server.checkpoints; which slot holds which is the server's choice, least recently
+// used first): a buffer holds one checkpoint of one slot (its holder). restore puts one back into its holder and gives
+// back the positional and ring chunks past q (+ slack) and the holder's checkpoints past q; share gives an emptied slot
+// another slot's checkpoint — the positional chunks below q are the holder's own memory mapped again (KvPool::share, a
+// prefix cache's shared blocks: nothing read or copied), only the chunks q's rows fall in are copied; its rings get new
+// chunks (q's rows + slack) filled from the checkpoint. Same rows, same bytes: the same bits as reading the prompt
+// from 0. Shared chunks are never written: every write at positions ≥ q lands at or past span(q)'s lo, a
 // slot's shares end below it, and a restore to a point below a shared chunk first makes the chunks it rewrites its own
 // (copies of the ones that hold positions below q; the later ones given back).
-// Pool accounting (server kvguard): need(tokens) — chunks one sequence of that many positions maps; held(slot) — its
-// positional chunks (shared ones too); sole(slot) — the ones no other slot maps (what reset gives back); ckpt_need(q) /
-// ckpt_held(slot) — a checkpoint's; share_maps(q) / share_copies(q) — what a share at q maps without new memory / copies
-// (a restore below a shared point copies at most that). reserve() throws KvFull ("KV pool full: …") before anything
-// changed when the pool has too few. The same counts on both ranks (split kinds count pages as bytes() does). Without
-// a pool (P125 off) the positional arrays are allocated whole at ready() and checkpoints are off.
+// Pool accounting (server kvguard): need(tokens) — chunks one sequence of that many positions maps (its rings too);
+// held(slot) — its positional and ring chunks (shared ones too); sole(slot) — the ones no other slot maps (what reset
+// gives back); ckpt_need(q) / ckpt_held(slot) — a checkpoint's; share_maps(q) / share_copies(q) — what a share at q maps
+// without new memory / copies or maps new (its rings) — a restore below a shared point copies at most that. reserve()
+// throws KvFull ("KV pool full: …") before anything changed when the pool has too few. The same counts on both ranks
+// (split kinds count pages as bytes() does). Without a pool (P125 off) the positional and ring arrays are allocated
+// whole at ready() and checkpoints are off.
 // Unmapping synchronises the streams given to streams() first (no queued kernel still reads the chunks).
 #pragma once
 #include <cuda_runtime.h>
@@ -88,6 +97,12 @@ struct StateView {  // fixed state of one layer: slot s's page j at base + s·st
   __device__ uint8_t* after(int s, int j) const { return page(s, (live[s] + 1 + j) % pages); }
 #endif
 };
+struct RingView {  // ring rows of one layer: slot s, position p → row p mod rows at base + s·stride + row·row bytes
+  uint8_t* base = nullptr;
+  long long stride = 0;  // bytes between two slots' rings
+  int rows = 0, row = 0;
+  __host__ __device__ uint8_t* at(int s, long long p) const { return base + s * stride + (p % rows) * row; }
+};
 struct RecView {  // record mode: slot s's record j at base + s·stride + j·bytes; keep[s]: records to replay (device)
   uint8_t* base = nullptr;
   long long stride = 0, bytes = 0;
@@ -113,6 +128,9 @@ class Caches {
   int workspace(const std::string& name, size_t bytes_per_row, long rows, int streams = 1);
   int state_kind(const std::string& name, size_t bytes, int layers, int spec_rows = 0, size_t rec_bytes = 0,
                  int rec_rows = 0);
+  // ring rows: ring_rows rows of row_bytes a layer a slot, position p at row p mod ring_rows (a window's keys: a row is
+  // rewritten before a later position reads it — nothing rolls back)
+  int ring_kind(const std::string& name, size_t row_bytes, int layers, long ring_rows);
   void ready(cudaStream_t s);                        // address ranges / allocations, states zeroed
   void streams(std::vector<cudaStream_t> s) { st_ = std::move(s); }
   PosView pos(int kind, int layer) const;    // (a split kind: this rank's local rows — at(s, local entry))
@@ -121,6 +139,7 @@ class Caches {
   uint8_t* ws(int id, int sid = 0) const;
   size_t ws_bytes() const;  // all workspaces
   StateView state(int kind, int layer) const;
+  RingView ring(int kind, int layer) const;
   RecView rec(int kind, int layer) const;
   int slots() const { return S_; }
 
@@ -178,6 +197,9 @@ class Caches {
     size_t rec_bytes = 0;
     int page_rows = 0, split = 1, npages = 0;  // paged kinds: rows a page, split, pages a slot (the table's width)
     long stride_rows = 0;
+    long ring = 0;     // ring kinds: rows a layer a slot (0: not a ring)
+    bool pack = false;  // ring kinds: a slot's layers in one pool array (a layer's ring < a chunk)
+    size_t lb = 0;     // ring kinds: a layer's ring bytes (packed: layer L at L · lb)
     std::vector<const uint8_t**> table;       // paged kinds: device [slots][npages] per layer
     std::vector<int> arr;          // pos (pool): per layer the first array of its slot group
     std::vector<uint8_t*> mem;     // pos (no pool) / state: per layer
@@ -210,7 +232,9 @@ class Caches {
   size_t ck_max_ = 0;
   std::vector<cudaStream_t> st_;
   long covered(long tokens) const { return std::min(max_pos_ + slack_, tokens + slack_); }
-  size_t bytes(const Kind& k, long tokens) const;
+  size_t bytes(const Kind& k, long tokens) const;  // (one array's: a layer's, or a packed ring's slot)
+  static int arrays(const Kind& k) { return k.pack ? 1 : k.layers; }  // pool arrays a slot
+  static size_t ring_rows_bytes(const Kind& k, long q) { return size_t(std::min(q, k.ring)) * k.row; }  // [0, q) a layer
   size_t open_bytes(const Kind& k) const { return k.page_rows ? size_t(k.page_rows) * k.row : k.row; }
   uint8_t* base(const Kind& k, int layer) const;
   uint8_t* open_at(const Kind& k, int layer, int slot, long q) const;  // the open row's (page's) bytes; null: the peer's

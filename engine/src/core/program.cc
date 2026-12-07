@@ -589,7 +589,9 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     if (whole(a)) {
       const Range all{0, M};
       if (insts_[a].op->run) run(a, all, -1, true);
-      if (whole_lanes && insts_[a].op->coll.kind == PColl::kAllReduce) {  // P673: lane by lane (each its own ticket)
+      if (whole_lanes && (insts_[a].op->coll.kind == PColl::kAllReduce ||
+                          (insts_[a].op->coll_lanes && insts_[a].op->coll.kind != PColl::kNone))) {
+        // P673: lane by lane (each its own ticket); a gather / custom collective only with the op's coll_lanes
         for (int k = 0; k < nln; k++) coll(a, lane(k), k, false);
       } else if (insts_[a].op->coll.kind != PColl::kNone) {
         coll(a, all, -1, true);

@@ -38,7 +38,10 @@ link_port = 29650
 # the engine loads, then serves the same (the start takes about as long as reading the whole checkpoint from one disk).
 # The other node still keeps the small files at paths.weights (config, tokenizer, chat template: ./start.sh download
 # puts them there). Files an engine reads outside the checkpoint's tensor table (a drafter folder beside it,
-# server/model.py EXTRA_FILES) stay on every node. World > 2: "both" (every node) only.
+# server/model.py EXTRA_FILES) stay on every node. "rank" (any world) = each node has only its own rank's part of the
+# checkpoint at paths.weights, cut beforehand by the model's split tool (rank.json and SHA256SUMS beside the files):
+# ./start.sh check compares each node's folder with its rank.json (its rank, the same source and rules on all), each
+# node makes its tensor table from its own files, and nothing crosses the link while loading. World > 2: "both" or "rank".
 weights_on = "both"
 # The TCP port of those reads, on the node with the files (its CX7 address); only while weights_on is "head" / "worker".
 weights_port = 29651
@@ -94,9 +97,15 @@ decode_chunk = 0
 memory_free_gib = 12
 kv_pool_gib = 0
 output_reserve = 32768
-# Every node's MemAvailable is read every 5 s; while any is below this, new requests wait (one [mem] line; /health says
-# "low memory"); running ones go on.
+# Every node's MemAvailable is read every 5 s. Below this on any node the engine first gives back what it rebuilds on
+# its next use (an engine with the optional mem_reclaim call: e.g. its cached step graphs; the same output) and the
+# memory is read again at once; while a node stays below it new requests wait (one [mem] line; /health says "low
+# memory"); running ones go on.
 memory_floor_gib = 4
+# A request that cannot be placed because memory stays below memory_floor_gib waits at most this many seconds, then
+# ends with HTTP 503 and a Retry-After header (a stream: an error event); the message names the node's MemAvailable
+# and the floor. Requests already running are never cut.
+memory_wait_seconds = 30
 # Prefix checkpoints (patches.prefix_ckpt, needs the KV pool): a prompt that leaves a slot's history part-way (the
 # client did not send the last reply's reasoning back, an agent rewrote an earlier message or the last one, the same
 # document with another question) restores the longest checkpoint below the common prefix and reads only the

@@ -470,11 +470,12 @@ __device__ void accept_full(const float* P, const float* Q, const int* dr, int n
   if (lead) *n_acc = tau;
 }
 
-// Truncated sequence: pass 1 through trunc_row per row (as accept_trunc; pm / qm: min_p's weight thresholds of the
-// target / draft rows), then rounds; p_τ / the bonus row drawn as accept_trunc draws them.
+// Truncated sequence: pass 1 through trunc_row per row (as accept_trunc; kk / pp the target rows' top-k / top-p, qkk /
+// qpp the draft rows' — what their draws used; pm / qm: min_p's weight thresholds of the target / draft rows), then
+// rounds; p_τ / the bonus row drawn as accept_trunc draws them.
 __device__ __noinline__ void accept_cut(const float* P, const float* Q, const int* dr, int nd, int V, float c, int kk,
-                                        float pp, u64 pm, u64 qm, int cap, u64 sd, u64 ct, bool fx, int* n_acc,
-                                        int* nxt, Bv& bv, Cl k) {
+                                        float pp, int qkk, float qpp, u64 pm, u64 qm, int cap, u64 sd, u64 ct, bool fx,
+                                        int* n_acc, int* nxt, Bv& bv, Cl k) {
   const bool lead = k.c == 0 && threadIdx.x == 0;
   int kr = 0;
   bool dead = false;
@@ -486,7 +487,7 @@ __device__ __noinline__ void accept_cut(const float* P, const float* Q, const in
     const bool in = d >= 0 && d < V;
     Arg ap, aq;
     const Cut cp = trunc_row(p, ap, c, kk, pp, pm, cap, k);
-    const Cut cq = trunc_row(q, aq, c, kk, pp, qm, cap, k);
+    const Cut cq = trunc_row(q, aq, c, qkk, qpp, qm, cap, k);
     const u64 wpd = in ? weight(kept(__ldg(p + d), d, cp.zc), ap.v, c) : 0ull;
     const u64 wqd = in ? weight(kept(__ldg(q + d), d, cq.zc), aq.v, c) : 0ull;
     if (threadIdx.x == 0) {

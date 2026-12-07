@@ -2,7 +2,9 @@
 // After Pico (DeepSeekV4.1-Flash-Pico, MIT, Copyright (c) 2026 Andy Shu; ds41f-4xgx10-switchless/engine/comm ring.cpp,
 // ring_dev.cuh, collectives.cu): the all-exchange with neighbour relays, the three buffer sets and their flow control,
 // the device-side sequence numbers and the grid publish / wait. Written anew for general N, the iface 1 Transport and
-// this tree's conventions.
+// this tree's conventions. P709 ring_bulk (ring.h) after Pico's reduce-scatter posts and bulk all-reduce
+// (collectives.cu allreduce_bulk_kernel, ring.cpp direct_segs / relay_seg), with the next chunk's copy moved off the
+// critical path; the relay rails balanced per direction after gr8's fabric (non-striped dual-rail balance).
 #include "kernels/comm/ring.h"
 
 #include <arpa/inet.h>
@@ -31,6 +33,7 @@
 
 #include "core/log.h"
 #include "core/names.h"
+#include "model/patches.h"
 
 namespace PLUS_NS {
 namespace {
@@ -45,6 +48,11 @@ constexpr int kMaxBlocks = 32;      // default grid cap (XX_RING_BLOCKS): a wait
                                     // (GB10: one 1024-thread block per SM, 48 SMs)
 constexpr int kSqDepth = 1024, kCqDepth = 4096, kSignalEvery = 128;
 constexpr uint32_t kMagic = 0x474e4952;  // "RING"
+// a post's high word (doorbell and flags; a relay takes it from the flag it forwards): its bytes | these bits (P709)
+constexpr uint32_t kOpRS = 0x80000000u;  // reduce-scatter post: slice k of the n bytes (n / N each) for rank k only
+constexpr uint32_t kBal = 0x40000000u;   // rails by direction: everything toward next on rail 0, toward prev on the
+                                         // last (each PCIe function one direction's bytes, relays included)
+constexpr uint32_t kBytes = 0x3fffffffu;
 
 // ---- layout (byte offsets in the region; the same on every rank) ----------------------------------------------------
 struct Layout {
@@ -65,14 +73,36 @@ Layout make_layout(int world, size_t cap) {
 }
 
 // a flag / doorbell word: low 32 bits the call's seq (compared for equality: a slot holds s − 3 or s), high 32 its bytes
-__host__ __device__ __forceinline__ unsigned long long fword(unsigned long long s, uint32_t n) {
-  return (static_cast<unsigned long long>(n) << 32) | uint32_t(s);
+// (| kOpRS / kBal)
+__host__ __device__ __forceinline__ unsigned long long fword(unsigned long long s, uint32_t hi) {
+  return (static_cast<unsigned long long>(hi) << 32) | uint32_t(s);
 }
 // the split of an n-byte contribution: P0 = [0, h), P1 = [h, n)
 __host__ __device__ __forceinline__ uint32_t split_at(uint32_t n) { return (n / 2) & ~63u; }
 // receiver at clockwise distance d (counter-clockwise N − d) from the origin gets part p clockwise / counter-clockwise
 inline bool via_cw(int d, int N, int p) { return d < N - d || (d == N - d && p == 1); }
 inline bool via_ccw(int d, int N, int p) { return d < N - d || (d == N - d && p == 0); }
+
+// What `sender`'s post (high word hi) sends one neighbour: A, the part it relays on (sent first, flag index 1 toward
+// next, 0 toward prev), then B (the other index). All-exchange: next relays P1 = [h, n), prev P0 = [0, h). Reduce-scatter
+// (P709, N 3 or 4; slice k = [k·q, (k + 1)·q), q = n / N, for rank k): B = the neighbour's slice; A = its share of the
+// opposite rank's slice (N = 4: [h, q) of it through next, [0, h) through prev, h = split_at(q); N = 3: empty). Every
+// byte lands at its offset in the receiver's buffer of the origin.
+struct Seg {
+  uint32_t off, len;
+};
+inline void segs(int sender, int N, bool to_next, uint32_t hi, Seg& a, Seg& b) {
+  const uint32_t n = hi & kBytes;
+  if (hi & kOpRS) {
+    const uint32_t q = n / uint32_t(N), h = split_at(q), opp = uint32_t((sender + 2) % N) * q;
+    b = {uint32_t(to_next ? (sender + 1) % N : (sender + N - 1) % N) * q, q};
+    a = N != 4 ? Seg{0, 0} : to_next ? Seg{opp + h, q - h} : Seg{opp, h};
+  } else {
+    const uint32_t h = split_at(n);
+    a = to_next ? Seg{h, n - h} : Seg{0, h};
+    b = to_next ? Seg{0, h} : Seg{h, n - h};
+  }
+}
 
 // ---- device ----------------------------------------------------------------------------------------------------------
 struct Chan {  // by value to every kernel
@@ -119,7 +149,7 @@ __device__ __forceinline__ unsigned long long next_seq(const Chan& c) {
   return *reinterpret_cast<volatile unsigned long long*>(c.seq) + 1;
 }
 
-// every block, after writing its part of the send buffer: the last block to arrive rings the doorbell {s, n}
+// every block, after writing its part of the send buffer: the last block to arrive rings the doorbell {s, n | bits}
 __device__ __forceinline__ void post_grid(const Chan& c, unsigned long long s, uint32_t n) {
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -187,13 +217,17 @@ __device__ __forceinline__ void finish_grid(const Chan& c, unsigned long long s)
 }
 
 // 16 bytes = 8 bf16 or 4 fp32; the sum of the N contributions' unit at byte offset off, in rank order, fp32 adds,
-// rounded once (bf16) — the same expression on every rank
+// rounded once (bf16) — the same expression on every rank. own (P709's bulk): this rank's contribution read there
+// (device memory) instead of from its send buffer
 template <bool F32>
-__device__ __forceinline__ uint4 sum16(const Chan& c, int p, size_t off) {
+__device__ __forceinline__ uint4 sum16(const Chan& c, int p, size_t off, const char* own = nullptr) {
   float a[8];
   constexpr int E = F32 ? 4 : 8;
+  auto unit = [&](int k) {
+    return own && k == c.rank ? *reinterpret_cast<const uint4*>(own) : ld_cv16(dbuf(c, p, k) + off);
+  };
   {
-    const uint4 v = ld_cv16(dbuf(c, p, 0) + off);
+    const uint4 v = unit(0);
     const uint32_t w[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
     for (int j = 0; j < 4; j++) {
@@ -205,7 +239,7 @@ __device__ __forceinline__ uint4 sum16(const Chan& c, int p, size_t off) {
     }
   }
   for (int k = 1; k < c.world; k++) {
-    const uint4 v = ld_cv16(dbuf(c, p, k) + off);
+    const uint4 v = unit(k);
     const uint32_t w[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
     for (int j = 0; j < 4; j++) {
@@ -254,10 +288,10 @@ __device__ __forceinline__ void store_unit(char* p, size_t i, size_t n, bool vec
 
 // all-reduce (P = 1: in [0, pb)) and reduce-scatter (P = world: part k = in + k·ld, pb bytes each; this rank sums part
 // `rank`): copy the P parts into the send buffer (contiguous), post, wait, sum the summed range [so, so + sb) of the
-// contributions in rank order into out
+// contributions in rank order into out. bits: the post's kOpRS / kBal (P709)
 template <bool F32>
 __global__ void __launch_bounds__(kThreads) k_reduce(Chan c, const char* in, size_t ld, uint32_t pb, int P, char* out,
-                                                     uint32_t so, uint32_t sb) {
+                                                     uint32_t so, uint32_t sb, uint32_t bits) {
   const unsigned long long s = next_seq(c);
   const int p = int(s % kSlots);
   const size_t t0 = size_t(blockIdx.x) * kThreads + threadIdx.x, st = size_t(gridDim.x) * kThreads;
@@ -275,10 +309,123 @@ __global__ void __launch_bounds__(kThreads) k_reduce(Chan c, const char* in, siz
       *reinterpret_cast<uint4*>(snd + 16 * i) = load_unit(in + k * ld, j, pb, vin);
     }
   }
-  post_grid(c, s, nb);
+  post_grid(c, s, nb | bits);
   wait_all(c, s);
   for (size_t i = t0; i < (sb + 15) / 16; i += st) store_unit(out, i, sb, vout, sum16<F32>(c, p, so + 16 * i));
   finish_grid(c, s);
+}
+
+// P709 ring_bulk — all-reduce of nb bytes (a multiple of 16·N) in chunks of ≤ chunk bytes (a multiple of 16·N), each a
+// reduce-scatter post (slice k of the chunk for rank k) and an all-exchange post of the summed slices: rank r sums its
+// slice in rank order — fp32 adds, one rounding: k_reduce's bits — into out and into the next post's send buffer. The
+// next chunk's slices are copied into their send buffer while the all-gather travels and posted as soon as it has
+// arrived; the copy-out runs under that reduce-scatter. Posts s + 2 only after consuming s and seeing every rank's
+// s + 1 (Pico's bulk rule: the three buffer sets hold it — ring.h). This rank's own slice is read from in (never
+// copied); in == out allowed (each unit read before it is written, by the same thread or behind a wait_all).
+template <bool F32>
+__global__ void __launch_bounds__(kThreads) k_bulk(Chan c, const char* in, char* out, size_t nb, uint32_t chunk,
+                                                   uint32_t bal, uint32_t skip, uint32_t cb) {  // skip: tests (tune)
+  const unsigned long long s0 = next_seq(c);
+  const size_t t0 = size_t(blockIdx.x) * kThreads + threadIdx.x, st = size_t(gridDim.x) * kThreads;
+  // the copies run under a transfer: on the first cb blocks only (0: all) — fewer DRAM requests beside the NIC's
+  const bool cp = !cb || blockIdx.x < cb;
+  const size_t cst = (cb ? size_t(cb) : size_t(gridDim.x)) * kThreads;
+  const int N = c.world, r = c.rank;
+  const uint32_t C = uint32_t((nb + chunk - 1) / chunk);
+  auto len = [&](uint32_t i) { return uint32_t(nb - size_t(i) * chunk < chunk ? nb - size_t(i) * chunk : chunk); };
+  // the other ranks' slices of chunk i → the send buffer of s (all: every block — nothing in flight)
+  auto copy = [&](uint32_t i, unsigned long long s, bool all) {
+    if ((skip & 1) || !(all || cp)) return;
+    const size_t cs = all ? st : cst;
+    const size_t q = len(i) / uint32_t(N);
+    const char* src = in + size_t(i) * chunk;
+    char* snd = dbuf(c, int(s % kSlots), r);
+    for (int k = 0; k < N; k++)
+      if (k != r)
+        for (size_t u = t0; u < q / 16; u += cs)
+          *reinterpret_cast<uint4*>(snd + k * q + 16 * u) = *reinterpret_cast<const uint4*>(src + k * q + 16 * u);
+  };
+  auto reduce = [&](uint32_t i, unsigned long long s) {  // wait for s, sum this rank's slice, post it as s + 1
+    const uint32_t q = len(i) / uint32_t(N);
+    wait_all(c, s);
+    const size_t off = size_t(r) * q;
+    const char* own = in + size_t(i) * chunk + off;
+    char* dst = out + size_t(i) * chunk + off;
+    char* red = dbuf(c, int((s + 1) % kSlots), r);
+    const int p = int(s % kSlots);
+    for (size_t u = t0; u < ((skip & 2) ? 0 : q / 16); u += st) {
+      const uint4 v = sum16<F32>(c, p, off + 16 * u, own + 16 * u);
+      *reinterpret_cast<uint4*>(red + 16 * u) = v;
+      *reinterpret_cast<uint4*>(dst + 16 * u) = v;
+    }
+    post_grid(c, s + 1, q | bal);
+  };
+  // the other ranks' summed slices of chunk i (post s) → out (all: every block — the last, nothing in flight)
+  auto gather = [&](uint32_t i, unsigned long long s, bool all) {
+    if ((skip & 4) || !(all || cp)) return;
+    const size_t cs = all ? st : cst;
+    const size_t q = len(i) / uint32_t(N);
+    char* dst = out + size_t(i) * chunk;
+    const int p = int(s % kSlots);
+    for (int k = 0; k < N; k++)
+      if (k != r) {
+        const char* src = dbuf(c, p, k);
+        for (size_t u = t0; u < q / 16; u += cs)
+          *reinterpret_cast<uint4*>(dst + k * q + 16 * u) = ld_cv16(src + 16 * u);
+      }
+  };
+  copy(0, s0, true);
+  post_grid(c, s0, len(0) | kOpRS | bal);
+  for (uint32_t i = 0; i < C; i++) {
+    const unsigned long long s = s0 + 2ull * i;
+    reduce(i, s);
+    if (i + 1 < C) copy(i + 1, s + 2, false);  // (its buffer set held s − 1: every rank has it, wait_all(s) above)
+    wait_all(c, s + 1);
+    if (i + 1 < C) post_grid(c, s + 2, len(i + 1) | kOpRS | bal);
+    gather(i, s + 1, i + 1 == C);
+  }
+  finish_grid(c, s0 + 2ull * C - 1);
+}
+
+// P709 — reduce-scatter in pieces: part k = in + k·ld (pb bytes each, k = 0 … N − 1), piece j = bytes [j·pc, …) of every
+// part, one reduce-scatter post a piece (slice k = part k's piece, for rank k). Rank r sums its part's piece in rank order
+// (k_reduce's sums; its own from in) into out. The next piece is copied while one travels and posted as soon as every
+// rank's previous piece has arrived (s + 1 after seeing every rank's s and consuming s − 1: k_bulk's rule); the sum of
+// piece j runs under piece j + 1's transfer. in == out's part allowed (each unit read before it is written, by its thread).
+__global__ void __launch_bounds__(kThreads) k_rsbulk(Chan c, const char* in, size_t ld, size_t pb, char* out,
+                                                     uint32_t pc, uint32_t bal, uint32_t cb) {
+  const unsigned long long s0 = next_seq(c);
+  const size_t t0 = size_t(blockIdx.x) * kThreads + threadIdx.x, st = size_t(gridDim.x) * kThreads;
+  const bool cp = !cb || blockIdx.x < cb;  // (as k_bulk: copies under a transfer on the first cb blocks)
+  const size_t cst = (cb ? size_t(cb) : size_t(gridDim.x)) * kThreads;
+  const int N = c.world, r = c.rank;
+  const uint32_t J = uint32_t((pb + pc - 1) / pc);
+  auto len = [&](uint32_t j) { return uint32_t(pb - size_t(j) * pc < pc ? pb - size_t(j) * pc : pc); };
+  auto copy = [&](uint32_t j, unsigned long long s, bool all) {  // the other parts' piece j → the send buffer of s
+    if (!(all || cp)) return;
+    const size_t cs = all ? st : cst, q = len(j);
+    char* snd = dbuf(c, int(s % kSlots), r);
+    for (int k = 0; k < N; k++)
+      if (k != r)
+        for (size_t u = t0; u < q / 16; u += cs)
+          *reinterpret_cast<uint4*>(snd + k * q + 16 * u) =
+              *reinterpret_cast<const uint4*>(in + k * ld + size_t(j) * pc + 16 * u);
+  };
+  copy(0, s0, true);
+  post_grid(c, s0, uint32_t(N) * len(0) | kOpRS | bal);
+  if (J > 1) copy(1, s0 + 1, false);  // (its buffer set held s0 − 2: every rank has it — they all posted s0 − 1)
+  for (uint32_t j = 0; j < J; j++) {
+    const unsigned long long s = s0 + j;
+    wait_all(c, s);
+    if (j + 1 < J) post_grid(c, s + 1, uint32_t(N) * len(j + 1) | kOpRS | bal);
+    const size_t q = len(j), off = size_t(r) * q;
+    const char* own = in + r * ld + size_t(j) * pc;
+    char* dst = out + size_t(j) * pc;
+    for (size_t u = t0; u < q / 16; u += st)
+      *reinterpret_cast<uint4*>(dst + 16 * u) = sum16<false>(c, int(s % kSlots), off + 16 * u, own + 16 * u);
+    if (j + 2 < J) copy(j + 2, s + 2, false);  // (its buffer set held s − 1: every rank has it, wait_all(s) above)
+  }
+  finish_grid(c, s0 + J - 1);
 }
 
 // all-gather: the pieces of a row as one byte stream (rows in order, pieces in order within a row; widths multiples of
@@ -302,7 +449,7 @@ __device__ __forceinline__ void gmap(const GDesc& g, size_t b, const char*& src,
   dst0 = g.dst[j] + size_t(m) * g.dld[j] + o;
   stride = g.stride[j];
 }
-__global__ void __launch_bounds__(kThreads) k_gather(Chan c, GDesc g, uint32_t nb) {
+__global__ void __launch_bounds__(kThreads) k_gather(Chan c, GDesc g, uint32_t nb, uint32_t bits) {
   const unsigned long long s = next_seq(c);
   const int p = int(s % kSlots);
   const size_t t0 = size_t(blockIdx.x) * kThreads + threadIdx.x, st = size_t(gridDim.x) * kThreads;
@@ -317,7 +464,7 @@ __global__ void __launch_bounds__(kThreads) k_gather(Chan c, GDesc g, uint32_t n
     char* own = d0 + c.rank * sd;
     if (own != sp) *reinterpret_cast<uint4*>(own) = v;  // (in place: the own part is already there)
   }
-  post_grid(c, s, nb);
+  post_grid(c, s, nb | bits);
   wait_all(c, s);
   for (size_t i = t0; i < nb / 16; i += st) {
     const char* sp;
@@ -479,6 +626,12 @@ struct Chain {
 // ---- RingRdma --------------------------------------------------------------------------------------------------------
 struct RingRdma::Impl {
   int rank = 0, world = 0, nr = 0, next = 0, prev = 0, cpu = -1, boot_s = 300, max_blocks = kMaxBlocks;
+  // P709: the bulk all-reduce from bulk_from bytes (multiples of 16·N), chunks of bulk_chunk bytes, ≤ bulk_blocks
+  // blocks a large call; bulk_ok: a world the reduce-scatter post takes (3, 4)
+  size_t bulk_from = size_t(224) << 10, bulk_chunk = size_t(8) << 20;
+  int bulk_blocks = 16, bulk_copy_blocks = 4;  // (copy blocks: 0 = all — XX_RING_BULK_COPY_BLOCKS)
+  bool bulk_ok = false, rs_pipe = true;  // (rs_pipe: reduce-scatters of more than a piece in pieces — k_rsbulk)
+  uint32_t bulk_skip = 0;  // tests (tune): k_bulk without its copy-in (1), sums (2), copy-out (4) — the transfer alone
   Layout L;
   char* host = nullptr;  // the region (cuMemCreate on the host NUMA node: GPU and CPU at one address)
   size_t region_size = 0;
@@ -538,37 +691,61 @@ struct RingRdma::Impl {
     }
   }
 
-  // this rank's contribution to call s (n bytes) to both neighbours: per neighbour the part it relays further first
-  // (clockwise P1, counter-clockwise P0), each part followed by its flag; from kSplitFrom bytes one part per rail
-  void post_direct(unsigned long long s, uint32_t n) {
+  // this rank's post s (high word hi: n bytes | bits) to both neighbours (segs): per neighbour the part A it relays
+  // further first (flag index 1 toward next, 0 toward prev), then B, each followed by its flag; from kSplitFrom bytes A
+  // on rail 0 and B on rail 1 at once. kBal (P709): all of it toward next on rail 0, toward prev on the last rail
+  void post_direct(unsigned long long s, uint32_t hi) {
     const int p = int(s % kSlots);
-    const uint32_t h = split_at(n);
-    const uint32_t off[2] = {0, h}, len[2] = {h, n - h};
+    const uint32_t n = hi & kBytes;
     const char* mine = host + L.data(p, rank);
     for (int D = 0; D < 2; D++) {
-      const int first = D == 0 ? 1 : 0, second = 1 - first;
+      Seg sa, sb;
+      segs(rank, world, D == 0, hi, sa, sb);
+      const int fa = D == 0 ? 1 : 0, fb = 1 - fa;
+      if (hi & kBal) {
+        Qp& Q = q[D][D == 0 ? 0 : nr - 1];
+        Chain c;
+        c.write(Q, mine + sa.off, sa.len, L.data(p, rank) + sa.off);
+        c.flag(Q, fword(s, hi), L.flag(p, rank, fa));
+        c.write(Q, mine + sb.off, sb.len, L.data(p, rank) + sb.off);
+        c.flag(Q, fword(s, hi), L.flag(p, rank, fb));
+        post(Q, c, false, 0);
+        continue;
+      }
       Chain a, b;
       Chain& c2 = (n >= kSplitFrom && nr > 1) ? b : a;
-      a.write(q[D][0], mine + off[first], len[first], L.data(p, rank) + off[first]);
-      a.flag(q[D][0], fword(s, n), L.flag(p, rank, first));
+      a.write(q[D][0], mine + sa.off, sa.len, L.data(p, rank) + sa.off);
+      a.flag(q[D][0], fword(s, hi), L.flag(p, rank, fa));
       Qp& Q2 = (&c2 == &b) ? q[D][1] : q[D][0];
-      c2.write(Q2, mine + off[second], len[second], L.data(p, rank) + off[second]);
-      c2.flag(Q2, fword(s, n), L.flag(p, rank, second));
+      c2.write(Q2, mine + sb.off, sb.len, L.data(p, rank) + sb.off);
+      c2.flag(Q2, fword(s, hi), L.flag(p, rank, fb));
       post(q[D][0], a, false, 0);
       if (&c2 == &b) post(Q2, b, false, 0);
     }
     st_posted.fetch_add(1, std::memory_order_relaxed);
   }
 
-  // forward origin o's part `part` of call s (n bytes) from where it landed here to the same place on the neighbour
-  // (D 0: next, 1: prev), with its flag — on the relay rail (the last); the call's last relay this way is signalled
-  void post_relay(int D, unsigned long long s, int o, int part, uint32_t n, bool last) {
+  // forward origin o's part `part` of post s (high word hi) from where it landed here to the same place on the
+  // neighbour (D 0: next, 1: prev), with its flag — all-exchange: that part's bytes; reduce-scatter: what o sent this
+  // rank as A. Rail: the last (base); kBal: toward next rail 0, toward prev the last — every relay of one direction on
+  // one QP either way (completions in order: the relay rule's done[] counts). The call's last relay this way is
+  // signalled.
+  void post_relay(int D, unsigned long long s, int o, int part, uint32_t hi, bool last) {
     const int p = int(s % kSlots);
-    const uint32_t h = split_at(n), off = part ? h : 0, len = part ? n - h : h;
-    Qp& Q = q[D][nr - 1];
+    const uint32_t n = hi & kBytes;
+    uint32_t off, len;
+    if (hi & kOpRS) {
+      Seg a, b;
+      segs(o, world, D == 0, hi, a, b);
+      off = a.off, len = a.len;
+    } else {
+      const uint32_t h = split_at(n);
+      off = part ? h : 0, len = part ? n - h : h;
+    }
+    Qp& Q = q[D][(hi & kBal) && D == 0 ? 0 : nr - 1];
     Chain c;
     c.write(Q, host + L.data(p, o) + off, len, L.data(p, o) + off);
-    c.flag(Q, fword(s, n), L.flag(p, o, part));
+    c.flag(Q, fword(s, hi), L.flag(p, o, part));
     post(Q, c, last, wr_id(D == 0 ? kWrRelayNext : kWrRelayPrev, s));
     st_relayed[D].fetch_add(1, std::memory_order_relaxed);
   }
@@ -775,6 +952,17 @@ RingRdma::RingRdma(const Topo& T, size_t max_elems) : d_(std::make_unique<Impl>(
   I.boot_s = std::max(5, env_int(PLUS_ENV("RING_BOOT_S"), 300));
   I.max_blocks = std::min(48, std::max(1, env_int(PLUS_ENV("RING_BLOCKS"), kMaxBlocks)));
   I.L = make_layout(T.world, std::max<size_t>(64, max_elems) * 2);
+  if (I.L.cap > kBytes) qlog::fail("ring", "staging %zu B a call (the ring takes < 1 GiB)", I.L.cap);
+  // P709 (ring.h): the reduce-scatter post's relay plan is N = 4's (N = 3: none); chunks a multiple of 16·N, ≤ cap
+  I.bulk_ok = T.world == 3 || T.world == 4;
+  {
+    const size_t a = 16 * size_t(T.world);
+    if (const char* e = std::getenv(PLUS_ENV("RING_BULK_FROM"))) I.bulk_from = size_t(std::max(0LL, std::atoll(e)));
+    const size_t kb = size_t(std::max(1, env_int(PLUS_ENV("RING_BULK_KB"), 8192))) << 10;
+    I.bulk_chunk = std::max(a, std::min(kb, I.L.cap) / a * a);
+    I.bulk_blocks = std::min(48, std::max(1, env_int(PLUS_ENV("RING_BULK_BLOCKS"), 16)));
+    I.bulk_copy_blocks = std::max(0, env_int(PLUS_ENV("RING_BULK_COPY_BLOCKS"), 4));
+  }
   I.ch.timeout_ns = (long long)(std::atof(std::getenv(PLUS_ENV("RDMA_TIMEOUT_S")) ? std::getenv(PLUS_ENV("RDMA_TIMEOUT_S")) : "0") * 1e9);
 
   // the relay plan: origin o at clockwise distance d behind this rank (o = rank − d) reaches next through it when next
@@ -858,6 +1046,10 @@ RingRdma::RingRdma(const Topo& T, size_t max_elems) : d_(std::make_unique<Impl>(
   const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
   qlog::ok("ring", "rank %d/%d · ring · %d rails (next/prev) %s · relays %zu+%zu · staging %.1f MiB · proxy CPU %d · %.0f ms",
            I.rank, I.world, I.nr, rl.c_str(), I.relay[0].size(), I.relay[1].size(), I.region_size / 1048576.0, I.cpu, ms);
+  if (I.bulk_ok && patch::on(patch::ring_bulk))
+    qlog::ok("ring", "rank %d · P709 all-reduces from %zu KiB: reduce-scatter + all-gather in %zu KiB chunks, ≤ %d blocks "
+             "(copies under a transfer on %d)", I.rank, I.bulk_from >> 10, I.bulk_chunk >> 10, I.bulk_blocks,
+             I.bulk_copy_blocks);
 }
 
 RingRdma::~RingRdma() {
@@ -896,6 +1088,16 @@ int RingRdma::rails() const { return d_->nr; }
 size_t RingRdma::max_elems() const { return d_->L.cap / 2; }
 int RingRdma::proxy_cpu() const { return d_->cpu; }
 void RingRdma::barrier() { d_->barrier(); }
+void RingRdma::tune(long long bulk_from, int bulk_kb, int bulk_blocks, int skip, int copy_blocks, int rs_pipe) {
+  Impl& I = *d_;
+  const size_t a = 16 * size_t(I.world);
+  if (bulk_from >= 0) I.bulk_from = size_t(bulk_from);
+  if (bulk_kb > 0) I.bulk_chunk = std::max(a, std::min(size_t(bulk_kb) << 10, I.L.cap) / a * a);
+  if (bulk_blocks > 0) I.bulk_blocks = std::min(48, bulk_blocks);
+  if (skip >= 0) I.bulk_skip = uint32_t(skip) & 7;
+  if (copy_blocks >= 0) I.bulk_copy_blocks = copy_blocks;
+  if (rs_pipe >= 0) I.rs_pipe = rs_pipe != 0;
+}
 void RingRdma::stats(unsigned long long out[5]) const {
   out[0] = d_->st_posted.load(), out[1] = d_->st_relayed[0].load(), out[2] = d_->st_relayed[1].load();
   out[3] = d_->st_held.load(), out[4] = d_->st_retry.load();
@@ -906,12 +1108,26 @@ static int grid_for(const RingRdma::Impl& I, size_t bytes) {
   return int(std::min<size_t>(size_t(I.max_blocks), std::max<size_t>(1, (u + kThreads - 1) / kThreads)));
 }
 
+// P709 ring_bulk: kBal on every post; reduce-scatters as reduce-scatter posts; all-reduces from bulk_from bytes (a
+// multiple of 16·N, 16-byte aligned) by k_bulk — the same sums, the same bits
+static bool bulk_on(const RingRdma::Impl& I) { return I.bulk_ok && patch::on(patch::ring_bulk); }
+static uint32_t bal_bits() { return patch::on(patch::ring_bulk) ? kBal : 0; }
+
 template <bool F32>
 static void reduce_run(RingRdma::Impl& I, char* buf, size_t bytes, cudaStream_t s) {
+  if (bulk_on(I) && bytes >= I.bulk_from && bytes % (16 * size_t(I.world)) == 0 &&
+      reinterpret_cast<uintptr_t>(buf) % 16 == 0) {
+    const int G = bytes > I.bulk_chunk ? std::min(I.bulk_blocks, I.max_blocks) : grid_for(I, bytes);
+    const uint32_t cb = I.bulk_copy_blocks < G ? uint32_t(I.bulk_copy_blocks) : 0;
+    k_bulk<F32><<<G, kThreads, 0, s>>>(I.ch, buf, buf, bytes, uint32_t(I.bulk_chunk), kBal, I.bulk_skip, cb);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+  const uint32_t bits = bal_bits();
   const size_t cap = I.L.cap;  // a multiple of 4 KiB: chunk boundaries stay 16-byte aligned (and never split an fp32)
   for (size_t o = 0; o < bytes; o += cap) {
     const uint32_t nb = uint32_t(std::min(cap, bytes - o));
-    k_reduce<F32><<<grid_for(I, nb), kThreads, 0, s>>>(I.ch, buf + o, 0, nb, 1, buf + o, 0, nb);
+    k_reduce<F32><<<grid_for(I, nb), kThreads, 0, s>>>(I.ch, buf + o, 0, nb, 1, buf + o, 0, nb, bits);
     CUDA_CHECK(cudaGetLastError());
   }
 }
@@ -928,12 +1144,21 @@ void RingRdma::reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) {
   if ((2 * n) % 16 || reinterpret_cast<uintptr_t>(buf) % 16)
     qlog::fail("ring", "reduce_scatter: parts of %zu elements (a multiple of 8, buffer 16-byte aligned)", n);
   const size_t c = std::max<size_t>(8, (I.L.cap / (2 * size_t(I.world))) & ~size_t(7));
+  const uint32_t bits = bal_bits() | (bulk_on(I) ? kOpRS : 0);  // (P709: each part only to its rank)
+  const size_t pc = I.bulk_chunk / size_t(I.world);  // P709: a piece of a part (a multiple of 16)
   char* b = reinterpret_cast<char*>(buf);
   for (size_t i0 = 0; i0 < n; i0 += c) {
     const uint32_t pb = uint32_t(2 * std::min(c, n - i0));
     char* out = b + 2 * (size_t(I.rank) * n + i0);
+    if (bulk_on(I) && I.rs_pipe && pb > pc) {  // P709: in pieces (k_rsbulk)
+      const int G = std::min(I.bulk_blocks, I.max_blocks);
+      const uint32_t cb = I.bulk_copy_blocks < G ? uint32_t(I.bulk_copy_blocks) : 0;
+      k_rsbulk<<<G, kThreads, 0, s>>>(I.ch, b + 2 * i0, 2 * n, pb, out, uint32_t(pc), kBal, cb);
+      CUDA_CHECK(cudaGetLastError());
+      continue;
+    }
     k_reduce<false><<<grid_for(I, size_t(pb) * I.world), kThreads, 0, s>>>(I.ch, b + 2 * i0, 2 * n, pb, I.world, out,
-                                                                         uint32_t(I.rank) * pb, pb);
+                                                                         uint32_t(I.rank) * pb, pb, bits);
     CUDA_CHECK(cudaGetLastError());
   }
 }
@@ -966,7 +1191,7 @@ void RingRdma::all_gather(const AgPiece* pc, int np, int M, cudaStream_t s, bool
     }
     const uint32_t nb = uint32_t(size_t(mc) * W);
     const int G = bg ? std::min(4, grid_for(I, nb)) : grid_for(I, nb);  // bg: few CTAs beside compute
-    k_gather<<<G, kThreads, 0, s>>>(I.ch, g, nb);
+    k_gather<<<G, kThreads, 0, s>>>(I.ch, g, nb, bal_bits());
     CUDA_CHECK(cudaGetLastError());
   }
 }
