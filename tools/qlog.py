@@ -1,4 +1,4 @@
-"""Common logger: one line per step, `[tag] point`. Green = OK, red = fail, yellow = warn.
+"""Common logger: one line per step, `[tag] point`. The tag is cyan; red = fail, yellow = warn, the rest plain.
 
 Screen gets summaries only. Anything long (tracebacks, library noise, tables) goes to the detail
 file and the screen shows its path. Repeated warnings print once and are counted at the end.
@@ -10,7 +10,7 @@ import sys
 import time
 
 _C = not os.environ.get("NO_COLOR")
-_CYAN, _GREEN, _RED, _YEL, _RST = ("\033[36m", "\033[32m", "\033[31m", "\033[33m", "\033[0m") if _C else ("",) * 5
+_CYAN, _RED, _YEL, _RST = ("\033[36m", "\033[31m", "\033[33m", "\033[0m") if _C else ("",) * 4
 _MAG = "\033[35m" if _C else ""
 # The mark: two linked rings, the two machines as one (a = the head's ring, b = the worker's; each passes over the
 # other once)
@@ -49,7 +49,7 @@ def info(tag, msg):
 
 
 def ok(tag, msg):
-    _out(tag, msg, _GREEN)
+    _out(tag, msg)
 
 
 def warn(tag, msg, key=None):

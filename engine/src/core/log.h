@@ -1,4 +1,4 @@
-// log.h — same contract as tools/qlog.py: one line per step `[tag] point`; green OK, red fail (exits), yellow warn
+// log.h — same contract as tools/qlog.py: one line per step `[tag] point` (cyan tag); OK plain, red fail (exits), yellow warn
 // (printed once per key, counted at exit). Long output goes to the detail file; the screen shows only its path.
 #pragma once
 #include <cstdarg>
@@ -27,7 +27,7 @@ inline void line(const char* col, const char* tag, const char* fmt, va_list ap) 
     line(color() ? col : "", tag, fmt, ap); va_end(ap);      \
   }
 QLOG_FN(info, "")
-QLOG_FN(ok, "\033[32m")
+QLOG_FN(ok, "")
 #undef QLOG_FN
 
 [[noreturn]] inline void fail(const char* tag, const char* fmt, ...) {

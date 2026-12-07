@@ -48,7 +48,7 @@ CH_PER_TOK = 4.4  # measured on this document (≈4.4 characters per token), onl
 
 
 def say(tag, msg):
-    print(f"\033[36m[lite {tag}]\033[0m \033[32m{msg}\033[0m", flush=True)
+    print(f"\033[36m[lite {tag}]\033[0m {msg}", flush=True)
 
 
 def warn(tag, msg):
