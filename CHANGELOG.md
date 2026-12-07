@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.4.6 — 2026-12-07
+- common: tool-call grammar for tool_choice auto calls and drafts kept inside constrained calls (P808, off unless an engine turns it on); the ring proxy naps after 50 ms idle (no idle CPU spin)
+- image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.5 — 2026-12-07
 - common: memory guard (bounded wait, then 503 + Retry-After), ring caches from the KV pool (ring_kind), the tool-call grammar hook (P808, off), sampled draft rounds verify with the drafter's own truncation, the DSpark library; defaults unchanged (goldens identical)
 - image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

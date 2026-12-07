@@ -750,9 +750,10 @@ struct RingRdma::Impl {
     st_relayed[D].fetch_add(1, std::memory_order_relaxed);
   }
 
-  // One thread, busy-polling: the GPU's doorbell, the relay sources' arrival flags, the completion queues. After 1 s
+  // One thread, busy-polling: the GPU's doorbell, the relay sources' arrival flags, the completion queues. After 50 ms
   // without traffic it naps 50 µs between rounds (an idle engine near 0 % CPU; the first call after a pause waits
-  // ≤ 50 µs more).
+  // ≤ 50 µs more). Steps and prefill layers call within a few ms, so they never nap; a 1 s window had the server's
+  // memory watch (a 4-byte all-gather every 5 s) spin a core 1 s in 5 at idle.
   void proxy() {
     auto active = clk::now();
     unsigned rounds = 0;
@@ -791,7 +792,7 @@ struct RingRdma::Impl {
         rounds = 0;
         const auto t = clk::now();
         if (worked) active = t, worked = false;
-        else if (t - active > std::chrono::seconds(1)) std::this_thread::sleep_for(std::chrono::microseconds(50)), rounds = 1023;
+        else if (t - active > std::chrono::milliseconds(50)) std::this_thread::sleep_for(std::chrono::microseconds(50)), rounds = 1023;
       } else {
         relax();
       }

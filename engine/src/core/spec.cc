@@ -103,14 +103,15 @@ void Spec::gm_set(int slot, const void* mask, size_t nbytes) {
     return;
   }
   const int W = (V_ + 31) / 32;
-  if (nbytes != size_t(W) * 4) qlog::fail("spec", "gm_set: a mask of %zu bytes (vocab %d: %d words)", nbytes, V_, W);
-  if (!gin_on_) {  // (first use: the device block for every slot's row and mask)
+  if (nbytes % (size_t(W) * 4) || nbytes / (size_t(W) * 4) > size_t(ND_ + 1))
+    qlog::fail("spec", "gm_set: masks of %zu bytes (vocab %d: %d words a row, ≤ %d rows)", nbytes, V_, W, ND_ + 1);
+  if (!gin_on_) {  // (first use: the device block for a round's rows and masks)
     gm_w_ = W;
-    gin_.init({size_t(S_) * 4, size_t(S_) * W * 4});
+    gin_.init({size_t(LR_) * 4, size_t(LR_) * W * 4});
     gin_on_ = true;
-    qlog::info("spec", "P808 tool_grammar · grammar masks of %d words a draw (%d slots)", W, S_);
+    qlog::info("spec", "P808 tool_grammar · grammar masks of %d words a row (≤ %d rows a draw)", W, LR_);
   }
-  g.resize(size_t(W));
+  g.resize(nbytes / 4);
   std::memcpy(g.data(), mask, nbytes);
 }
 
@@ -123,14 +124,14 @@ std::vector<std::vector<uint32_t>> Spec::gm_take(const std::vector<int>& slots) 
   return out;
 }
 
-// the masks into the device block (one pinned copy) and onto rows `rows` of x (full rows [·][ld])
-void Spec::gm_apply(float* x, int ld, const std::vector<int>& rows, const std::vector<std::vector<uint32_t>>& masks) {
+// the masks (gm_w_ words each) into the device block (one pinned copy) and onto rows `rows` of x (full rows [·][ld])
+void Spec::gm_apply(float* x, int ld, const std::vector<int>& rows, const std::vector<const uint32_t*>& masks) {
   const int n = int(rows.size());
   if (!n) return;
-  if (n > S_ || masks.size() != rows.size()) qlog::fail("spec", "gm_apply: %d rows, %zu masks", n, masks.size());
+  if (n > LR_ || masks.size() != rows.size()) qlog::fail("spec", "gm_apply: %d rows, %zu masks", n, masks.size());
   uint32_t* dm = reinterpret_cast<uint32_t*>(gin_.at(1));
   std::vector<StepInputs::Up> up{{gin_.at(0), rows.data(), size_t(n) * 4}};
-  for (int i = 0; i < n; i++) up.push_back({dm + size_t(i) * gm_w_, masks[size_t(i)].data(), size_t(gm_w_) * 4});
+  for (int i = 0; i < n; i++) up.push_back({dm + size_t(i) * gm_w_, masks[size_t(i)], size_t(gm_w_) * 4});
   gin_.send_pinned(up.data(), int(up.size()), size_t(gin_.at(1) - gin_.base()) + size_t(n) * gm_w_ * 4, s_);
   allow_rows(x, ld, V_, n, reinterpret_cast<const int*>(gin_.at(0)), dm, gm_w_, s_);
 }
@@ -157,7 +158,7 @@ int Spec::first(SpecSeq& q, float* row) {
     strict_send({m});
     strict_rows(row, V_, 0, V_, 1, a_smode_, s_ids_, strict_n(), strict.close, s_);
   }
-  if (!gm.empty()) gm_apply(row, V_, {0}, gm);  // P808: the grammar's allowed ids only
+  if (!gm.empty()) gm_apply(row, V_, {0}, {gm[0].data()});  // P808: the grammar's allowed ids only (its first mask)
   const float t = q.temp, tp = q.top_p, mp = q.min_p;
   const uint64_t sd = q.seed ^ xr_first, ct = uint64_t(q.pos);
   CUDA_CHECK(cudaMemcpyAsync(a_temp_, &t, 4, cudaMemcpyHostToDevice, s_));
@@ -189,15 +190,12 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
   std::vector<float> qmp(B);  // spec_accept's q_min_p: the drafts' own (prob drafts), else the sequence's
   std::vector<float> qtp(B);  // … q_top_p / q_top_k: the same
   std::vector<int> qtk(B);
-  // P808: a constrained sequence's row 0 is its only row this round (its drafts dropped before any length rule sees
-  // them), its mask taken now
+  // P808: a constrained sequence's masks, taken now — its rows 0 … n − 1 under them (row j: after its first j drafts;
+  // the server's masks reach the first draft its grammar refuses, which no masked draw accepts: later rows never emit)
   std::vector<int> gsl, grow;
+  std::vector<const uint32_t*> gptr;
   for (int b = 0; b < B; b++)
-    if (gm_on(seqs[b]->slot)) {
-      SpecSeq& q = *seqs[b];
-      q.drafts.clear(), q.conf.clear(), q.qp.clear();
-      gsl.push_back(q.slot);
-    }
+    if (gm_on(seqs[b]->slot)) gsl.push_back(seqs[b]->slot);
   const auto gmk = gm_take(gsl);
   const std::vector<int> len = tg.lengths ? tg.lengths(seqs) : std::vector<int>{};
   if (tg.lengths && int(len.size()) != B) qlog::fail("spec", "round: %zu lengths for %d sequences", len.size(), B);
@@ -228,7 +226,11 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
       k = g;
     }
     kv[b] = k, p0[b] = q.pos, nr[b] = k + 1, lasts[b] = q.last;
-    if (!gsl.empty() && std::find(gsl.begin(), gsl.end(), q.slot) != gsl.end()) grow.push_back(int(ids.size()));
+    if (const auto g = std::find(gsl.begin(), gsl.end(), q.slot); g != gsl.end()) {
+      const std::vector<uint32_t>& m = gmk[size_t(g - gsl.begin())];
+      const int n = std::min(int(m.size()) / gm_w_, k + 1);
+      for (int j = 0; j < n; j++) grow.push_back(int(ids.size()) + j), gptr.push_back(m.data() + size_t(j) * gm_w_);
+    }
     for (int j = 0; j <= k; j++) ids.push_back(j ? q.drafts[j - 1] : q.last), pos.push_back(q.pos + j);
     for (int j = 0; j < k; j++) dr.push_back(q.drafts[j]);
     slot.push_back(q.slot);
@@ -279,7 +281,7 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
   CUDA_CHECK(cudaEventRecord(ev_[1], s_));
   if (penal && !tg.cands) penalize_rows(lg, V, 0, V, V, M, a_pst_, a_qst_, a_dr_, B, a_pen_, s_);
   if (sany && !tg.cands) strict_rows(lg, V, 0, V, M, a_smode_, s_ids_, strict_n(), strict.close, s_);
-  gm_apply(lg, V, grow, gmk);  // P808 (full rows: sp is off then)
+  gm_apply(lg, V, grow, gptr);  // P808 (full rows: sp is off then)
   std::vector<int> nacc(B), next(B);
   auto read = [&] {
     CUDA_CHECK(cudaMemcpyAsync(nacc.data(), a_nacc_, B * 4, cudaMemcpyDeviceToHost, s_));
@@ -371,7 +373,7 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
 // of plain decoding itself.
 std::vector<int> Spec::copy(const SpecTarget& tg, SpecSeq& q, const std::vector<int>& copy, int follow,
                             bool draft_next) {
-  if (gm_on(q.slot)) return round(tg, {&q}, draft_next, false, 0.f)[0];  // P808: a constrained sequence, row 0 only
+  if (gm_on(q.slot)) return round(tg, {&q}, draft_next, false, 0.f)[0];  // P808: a constrained sequence: a round
   const int k = int(copy.size()), M = k + 1, V = V_;
   if (k < 1 || M > LR_ || k > kPenMaxX)
     qlog::fail("spec", "copy round: %d copied tokens (1 … %d)", k, std::min(LR_ - 1, kPenMaxX));

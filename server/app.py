@@ -11,8 +11,9 @@ media) are encoded in worker threads, off the event loop: the other requests' st
 (media as data: URLs) is parsed in a thread too, and a prompt's template render and tokenization run in one prep
 thread.
 tool_choice required / named (P808 tool_grammar, when the model and its image have it — grammar.py): the call after its
-forced opening is decoded under its grammar (the tool's parameters JSON schema), as vLLM decodes it with xgrammar; a
-grammar that does not compile is a 400 (vLLM's)."""
+forced opening is decoded under its grammar (the tool's parameters JSON schema), as vLLM decodes it with xgrammar; auto:
+each call the model opens itself, from its opening to its end token (grammar.Guide.arm); a grammar that does not
+compile is a 400 (vLLM's)."""
 import asyncio
 import functools
 import hmac
@@ -420,6 +421,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
                 extra["force"], extra["prefix_out"] = (None, force) if not thinking else (force, None)
                 if guide is not None:  # P808: the rest of the call under its grammar (the matcher took the opening)
                     extra["gm"] = await off(guide.matcher, tl, named, one_call, force)
+            elif guide is not None and tc == "auto" and tl:  # P808: each call the model opens, under the call grammar
+                extra["gm_arm"] = await off(guide.arm, tl)
             if tl and tc != "none" and (tc == "named" or b.get("parallel_tool_calls") is False):
                 extra["stop_tok"] = chat.call_end  # one tool block, then the reply ends
             r, q = submit(prompt, b, "chat", thinking, budget, **extra)

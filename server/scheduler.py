@@ -58,9 +58,13 @@ yet run, and a slot's history is exactly what plain decoding leaves.
 P808 tool_grammar (a request with a grammar matcher, Req.gm — app.py, grammar.py): from its forced call opening on
 (thinking off: the first draw; on: the draw after the injected opening) each draw of that sequence is made under the
 matcher's next-token mask, sent with the step (spec_mask, used once by the slot's next draw: spec_begin, run, or a
-round's row 0), and the drawn token fed to the matcher; while constrained the sequence emits one token a round (cap 1;
-the engine verifies none of its drafts, and no copy round runs for it) — the other sequences keep their drafts and
-their tokens. The matcher's end ends the constraint; a mask still pending when the request ends is cleared. A forced token has no target row that produced
+draft round — there one mask a verify row along the drafts, up to the first draft the grammar refuses, Matcher.rows;
+the round's cap stops there and at the grammar's end), and the drawn tokens fed to the matcher; no copy round runs for
+it — the other sequences keep their drafts and their tokens. The matcher's end ends the constraint; a mask still
+pending when the request ends is cleared.
+tool_choice auto (Req.gm_arm): unconstrained until the model draws a call's opening token — a round's cap stops at a
+draft that is one, so it is the round's last — then that call's rest under a new matcher, up to the call's end token
+(a round's last too). A forced token has no target row that produced
 it: the engine drops that sequence's drafts (spec_last) and its next round verifies none — one plain target step over
 the forced token — whose row the drafts resume from. Greedy requests get plain decoding's tokens bit for bit.
 How many drafts a round verifies: every one (the base), or with P230 verify_cost (VerifyCost below) for all its
@@ -324,8 +328,9 @@ class Req:
         # the reply after this token (named, or parallel_tool_calls false)
         self.force, self.prefix_out, self.stop_tok, self.inj = None, None, None, None
         # P808: the call's grammar matcher (grammar.Matcher: mask() → bytes, accept(tokens) → bool, done) — active once
-        # the forced opening is placed (force None); gm_pend: a mask was sent and no draw has used it yet
-        self.gm, self.gm_pend = None, False
+        # the forced opening is placed (force None); gm_pend: a mask was sent and no draw has used it yet; gm_arm
+        # (tool_choice auto, grammar.Arm: trig, new()): no matcher until the model draws trig, then gm = a new one
+        self.gm, self.gm_pend, self.gm_arm = None, False, None
         self.min_p, self.pen = 0.0, (1.0, 0.0, 0.0)  # min_p; (repetition, frequency, presence) penalties
         self.n_prompt = len(prompt)  # the prompt without tokens forced onto its end (tool_choice, thinking off)
         self.reuse = "reset"
@@ -861,6 +866,14 @@ class Scheduler:
                 r.gm = None
             elif r.gm.done:
                 r.gm = None
+        elif r.gm_arm is not None and r.force is None and r.gm_arm.trig in out:
+            # P808 auto: the model opened a call (the round's last token, _cap) → its rest under the call's grammar
+            m = r.gm_arm.new()
+            rest = out[out.index(r.gm_arm.trig) + 1:]
+            if not m.accept(rest):
+                qlog.warn("grammar", f"#{r.id}: token(s) {rest} outside the call's grammar — this call is not constrained")
+            elif not m.done:
+                r.gm = m
         if r.force and not r.thinking and r.last == self.think_end:  # the call's opening follows </think> at once
             r.state, r.inj, r.force = "inject", list(r.force), None
         self._emit(r, out)
@@ -871,11 +884,12 @@ class Scheduler:
         """r decodes under its call grammar now (a matcher, and the forced opening placed)"""
         return r.gm is not None and r.force is None
 
-    def _gm_send(self, rs):
-        """the next-token mask of each constrained sequence of rs, for the engine's next draw of its slot"""
-        for r in rs:
+    def _gm_send(self, rs, rows=None):
+        """the next-token mask of each constrained sequence of rs, for the engine's next draw of its slot (rows: a draft
+        round's, per sequence — its masks along its drafts, Matcher.rows)"""
+        for k, r in enumerate(rs):
             if self._gm(r):
-                self.eng.spec_mask(r.slot.i, r.gm.mask())
+                self.eng.spec_mask(r.slot.i, b"".join(rows[k]) if rows is not None else r.gm.mask())
                 r.gm_pend = True
 
     # ---- draft rounds -------------------------------------------------------------------------------------------
@@ -898,15 +912,20 @@ class Scheduler:
                 self.copy.stop(r)
                 r.cp_nodraft = False
 
-    def _cap(self, r, drafts):
+    def _cap(self, r, drafts, gm_rows=0):
         """Tokens r's next round may emit: up to max_tokens and the context's end (its rows stay below ctx), to the
         thinking budget's and the loop guard's first possible forced token, and to the first draft that would end the
         reply (an end token, the one-call stop token) or, with tool_choice forcing pending, close the thinking (draft i
-        is emitted as token i + 1). drafts: the round's (the drafter's or a copy's). P808: one while the sequence is
-        constrained (it verifies no drafts)."""
-        if self._gm(r):
+        is emitted as token i + 1). drafts: the round's (the drafter's or a copy's). P808: while the sequence is
+        constrained, to its gm_rows masked rows (Matcher.rows: up to the first draft the grammar refuses) and to a
+        draft that ends the grammar (the call's end); tool_choice auto: to a draft that opens a call (its rest is
+        constrained)."""
+        gm = self._gm(r)
+        if gm and gm_rows < 1:
             return 1
         cap = max(1, min(r.max_tokens - r.n_out, self.ctx - len(r.slot.hist)))
+        if gm:
+            cap = min(cap, gm_rows)
         if r.thinking and self.think_end is not None:
             if r.budget is not None:
                 cap = min(cap, max(1, r.budget - r.n_think))
@@ -914,8 +933,10 @@ class Scheduler:
                 cap = min(cap, r.loop_room())
         end = self.think_end if r.force and r.thinking else None
         reopen = self.think_open if self._no_reopen(r) else None  # (a draft that would be replaced: the round's last)
+        trig = r.gm_arm.trig if r.gm_arm is not None and r.gm is None else None  # P808 auto: a call's opening
+        gend = r.gm.end if gm else None  # P808: the call's end (auto: free text after it)
         for i, d in enumerate(drafts[:cap - 1]):
-            if d in self.eos or d == r.stop_tok or d == end or d == reopen:
+            if d in self.eos or d == r.stop_tok or d == end or d == reopen or d == trig or d == gend:
                 return i + 1
         return cap
 
@@ -951,8 +972,9 @@ class Scheduler:
             if nd:
                 self.eng.spec_draft([r.slot.i for r in nd])
         peek = self.peek
-        ds = [[] if self._gm(r) else list(peek.spec_drafts(r.slot.i)) for r in rs]  # (P808: none verified)
-        caps = [self._cap(r, d) for r, d in zip(rs, ds)]
+        ds = [list(peek.spec_drafts(r.slot.i)) for r in rs]
+        gmr = [r.gm.rows(d) if self._gm(r) else None for r, d in zip(rs, ds)]  # P808: masks along the drafts
+        caps = [self._cap(r, d, len(g) if g else 0) for r, d, g in zip(rs, ds, gmr)]
         vc = self.vc
         cf = [list(self.conf(r.slot.i)) if self.conf else [] for r in rs] if vc else None
         if vc:  # P230: the round's verify lengths (cap k + 1: k drafts, at most k + 1 tokens — what verifying k emits)
@@ -963,7 +985,7 @@ class Scheduler:
             caps = [c if self.pdraw and r.temp > 0 else min(c, k + 1) for r, c, k in zip(rs, caps, ks)]
         e0 = self.vstats(False) if self.vstats else None
         self._flush()
-        self._gm_send(rs)
+        self._gm_send(rs, gmr)
         outs = self.eng.spec_round([r.slot.i for r in rs], True, caps)
         nv = list(peek.spec_verified())  # the drafts each sequence verified (the engine's rule: caps, prob drafts, …)
         x = self.rstats.setdefault(B, [0, 0.0, 0.0, 0])

@@ -18,8 +18,11 @@ Scenes:
            engine's spec_last), the call's tokens after it
   grammar  P808 tool_grammar (a stand-in matcher): tool_choice forcing with the call's grammar — thinking off (the
            forced opening ends the prompt) and on (after </think>), plain and draft rounds: the reply is exactly the
-           grammar's call, each constrained draw had its mask (spec_mask right before it), a constrained round verified
-           no drafts and ran no copy round, a request beside it keeps the tokens it has alone; no mask left pending
+           grammar's call, each constrained token drawn under its mask (spec_mask right before the draw; a round one
+           mask a verify row: constrained rounds verify drafts), no copy round while constrained, a request beside it
+           keeps the tokens it has alone; no mask left pending;
+           tool_choice auto: a call the model opens itself — the round stops at the opening, the call's rest is the
+           grammar's, then free text and draft rounds again
   drain    drain(): a running and a waiting request are cut at the deadline, run() returns
   world3   world 3 through link.hello / Mirror / replay over socketpairs: every worker's engine calls = rank 0's
            mirrored ones, the reads rank 0 makes alone are peeks only; mem_free has 3 values
@@ -326,19 +329,29 @@ def scene_forced():
 
 class FakeGM:
     """a stand-in for grammar.Matcher (P808): the call must be exactly seq (its forced opening first — taken at once, as
-    the app does), then `end`; the mask allows the next one only"""
+    the app does), then `end`; the mask allows the next one only; rows(drafts) as Matcher.rows"""
 
     def __init__(self, seq, end, force):
         self.seq, self.end, self.i, self.done = list(seq), end, 0, False
-        self.masks = 0
         check(self.accept(force), "FakeGM: the forced opening does not fit")
 
-    def mask(self):
-        t = self.seq[self.i] if self.i < len(self.seq) else self.end
-        w = bytearray(4 * (-(-fake_engine.VOCAB // 32)))
+    def _mask(self, i):
+        t = self.seq[i] if i < len(self.seq) else self.end
+        w = bytearray(fake_engine.RW)
         w[t >> 3] |= 1 << (t & 7)  # (little-endian words: bit t & 31 of word t >> 5 = bit t & 7 of byte t >> 3)
-        self.masks += 1
         return bytes(w)
+
+    def mask(self):
+        return self._mask(self.i)
+
+    def rows(self, drafts):
+        out, i = [self._mask(self.i)], self.i
+        for d in drafts:
+            if self.done or d != (self.seq[i] if i < len(self.seq) else self.end) or i == len(self.seq):
+                break  # (refused, or the end taken: nothing constrained after it)
+            i += 1
+            out.append(self._mask(i))
+        return out
 
     def accept(self, toks):
         for t in toks:
@@ -369,18 +382,38 @@ def scene_grammar():
         a.wait(), b.wait()
         check(a.out == CALL + body and a.fin == "stop", f"block {block}: thinking off → {a.out[:16]} · {a.fin}")
         check(b.out == free, f"block {block}: the request beside it differs at {diff(b.out, free)}")
-        check(g1.masks == len(body), f"block {block}: {g1.masks} masks for {len(body)} constrained draws")
         # thinking on, calls then the end (required): </think> at the budget, the opening injected, the call, then EOS;
-        # alone, its call repeating its prompt's text (P168 would copy it: no copy round while constrained)
+        # alone, its call repeating its prompt's text (P168 would copy it: no copy round while constrained; the drafts
+        # follow it: masked rounds verify them)
         C = chat(300, 43)
         body2 = C[100:116] + [CALL_END]
         g2 = FakeGM(CALL + body2, EOS, CALL)
         c = R.ask(C, 80, thinking=True, budget=5, force=list(CALL), gm=g2).wait()
         check(c.out[4] == THINK_END and c.out[5:] == CALL + body2 and c.fin == "stop",
               f"block {block}: thinking on → {c.out[:20]} · {c.fin}")
-        check(g2.masks == len(body2) + 1, f"block {block}: {g2.masks} masks for {len(body2) + 1} constrained draws")
+        # tool_choice auto: the model opens a call itself (its prompt has pre, the opening, a call that goes wrong after
+        # 5 tokens: induction copies it); the round stops at the opening, the call's rest is the grammar's (its first 5
+        # tokens the model's own: masked rounds verify their drafts), then free text with drafts again
+        base, pre, junk = chat(300, 44), text(5, 45), text(8, 46)
+        core = junk[:5] + text(5, 47)
+        A = base + pre + [CALL[0]] + junk + [CALL_END] + text(20, 48) + base[-4:]
+        arm = FakeArm(CALL[0], core, CALL_END)
+        n0 = len(R.eng.log)
+        d = R.ask(A, 60, gm_arm=arm).wait()
+        want = pre + [CALL[0]] + core + [CALL_END]
+        check(d.out[:len(want)] == want and len(d.out) == 60,
+              f"block {block}: auto → {d.out[:len(want) + 2]} (want {want})")
+        check(len(arm.made) == 1 and arm.made[0].done, f"block {block}: auto: {[m.done for m in arm.made]}")
+        if block:  # after the call: rounds verify drafts again
+            log = R.eng.log[n0:]
+            k = max(i for i, (n, _) in enumerate(log) if n == "spec_mask")
+            check(any(n == "spec_round" and a[2][0] > 1 for n, a in log[k + 1:]),
+                  f"block {block}: auto: no draft round after the call")
+        # every constrained token drawn under its mask: a's body, c's body and EOS, d's call after the opening
+        n = len(body) + len(body2) + 1 + len(core) + 1
+        check(sum(R.eng.gm_drawn.values()) == n, f"block {block}: {R.eng.gm_drawn} masked draws for {n} tokens")
         draws = ("spec_begin", "spec_round", "run") if block else ("run",)
-        pend = {}  # slot → the spec_mask call's index; each must be used by the next draw of that slot
+        pend, wide = {}, 0  # slot → the spec_mask call's index; each must be used by the next draw of that slot
         for k, (n, args) in enumerate(R.eng.log):
             if n == "spec_mask":
                 check(args[1] == 0 or args[0] not in pend, f"block {block}: a second mask before a draw ({k})")
@@ -392,9 +425,21 @@ def scene_grammar():
                 sl = args[0] if n == "spec_round" else [args[0]] if n == "spec_begin" else args[3]
                 for j, i in enumerate(sl):
                     if pend.pop(i, None) is not None and n == "spec_round":
-                        check(args[2][j] == 1, f"block {block}: a constrained round with cap {args[2][j]}")
+                        wide += args[2][j] > 1
         check(not pend and not R.eng.gmask, f"block {block}: masks left pending {pend} {R.eng.gmask}")
+        check(not block or wide, f"block {block}: no constrained round verified drafts")
         R.stop()
+
+
+class FakeArm:
+    """a stand-in for grammar.Arm (P808 tool_choice auto): new() → a FakeGM that took the opening, the call core, end"""
+
+    def __init__(self, trig, core, end):
+        self.trig, self.core, self.end, self.made = trig, list(core), end, []
+
+    def new(self):
+        self.made.append(FakeGM([self.trig] + self.core, self.end, [self.trig]))
+        return self.made[-1]
 
 
 def scene_drain():

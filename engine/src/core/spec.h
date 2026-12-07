@@ -9,9 +9,9 @@
 // an accept reads — the first draw's row, a round's verify rows (each row's mode from its own prefix: a draft close
 // closes the block for the rows after it), a copy round's rows — and the drafter's chain (core/drafter.cc), from the
 // per-slot state the binding moves with strict_step on its fill / step / run rows and the rounds move by their kept rows.
-// P808 tool_grammar (off until a binding calls gm_set — the server's call grammar for tool_choice required / named):
-// a slot's pending mask limits its next draw to the ids it allows — first()'s row, or a round's (or copy round's) row 0,
-// whose drafts are then not verified (one row a step while the sequence is constrained); used once by that draw.
+// P808 tool_grammar (off until a binding calls gm_set — the server's call grammar for tool_choice required / named and
+// auto's calls): a slot's pending masks limit its next draw to the ids they allow — first()'s row, or a round's (or
+// copy round's) verify rows, one mask a row along the drafts; used once by that draw.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -171,10 +171,12 @@ class Spec {
   const int* strict_ids() const { return s_ids_; }  // device: strict.ids (the drafter's chain)
   int strict_n() const { return int(strict.ids.size()); }
 
-  // P808 tool_grammar: the next draw of `slot` only among the ids whose bit is set in `mask` (nbytes: ⌈vocab / 32⌉
+  // P808 tool_grammar: the next draw of `slot` only among the ids whose bit is set in its mask (a row: ⌈vocab / 32⌉
   // little-endian uint32 words — bit id & 31 of word id >> 5; the server's grammar matcher), every other logit −inf
-  // after penalties and P807 (kernels/sample allow_rows). Used once, by the slot's next draw: first() (run, spec_begin),
-  // round() — its row 0, its drafts dropped unverified — or copy() (a round then); taken at the call's start (a call
+  // after penalties and P807 (kernels/sample allow_rows). nbytes: n ≤ drafts + 1 rows of masks. Used once, by the
+  // slot's next draw: first() (run, spec_begin: the first row), round() — verify rows 0 … n − 1 (row j: the masks
+  // after the sequence's first j drafts; the rows after them unmasked: the server's masks end at the first draft its
+  // grammar refuses, which a masked draw never accepts) — or copy() (a round then); taken at the call's start (a call
   // that throws drops it). nbytes 0 clears. Every rank alike (the binding's mirrored call). Off until called: nothing
   // allocated, no other row touched.
   void gm_set(int slot, const void* mask, size_t nbytes);
@@ -195,14 +197,14 @@ class Spec {
   int* a_smode_ = nullptr;
   StepInputs smode_;
   void strict_send(const std::vector<int>& md);
-  // P808: per slot its pending mask (empty: none); the device block [slots] row indices + [slots][W] masks, one pinned
-  // copy a draw (made at the first gm_set)
+  // P808: per slot its pending masks (rows × W words; empty: none); the device block [rows] row indices + [rows][W]
+  // masks (a round's rows at most), one pinned copy a draw (made at the first gm_set)
   std::vector<std::vector<uint32_t>> gm_;
   int gm_w_ = 0;
   StepInputs gin_;
   bool gin_on_ = false;
   std::vector<std::vector<uint32_t>> gm_take(const std::vector<int>& slots);  // the slots' masks, now cleared
-  void gm_apply(float* x, int ld, const std::vector<int>& rows, const std::vector<std::vector<uint32_t>>& masks);
+  void gm_apply(float* x, int ld, const std::vector<int>& rows, const std::vector<const uint32_t*>& masks);
   cudaEvent_t ev_[5];
   void time_round(int B, int M);
 };
