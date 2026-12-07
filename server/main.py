@@ -16,6 +16,7 @@ engine (RDMA proxy and QPs, NCCL) and exits. A second signal leaves at once. A s
 If another rank goes away, a watcher thread fails the running requests (503 / an error event) and leaves at once."""
 import os
 import argparse
+import contextlib
 import glob
 import hashlib
 import json
@@ -135,14 +136,44 @@ if a.rank == 0:
                  (f" · {rails} rail{'s' if rails > 1 else ''}" if rails else "")])
 
 
+@contextlib.contextmanager
+def fds_to(path):
+    """fd 1 and 2 into path for a while: ninja and nvcc write to fd 1 themselves (redirect_stdout does not reach them)."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    keep = os.dup(1), os.dup(2)
+    with open(path, "a") as f:
+        os.dup2(f.fileno(), 1)
+        os.dup2(f.fileno(), 2)
+    try:
+        yield
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.dup2(keep[0], 1)
+        os.dup2(keep[1], 2)
+        os.close(keep[0])
+        os.close(keep[1])
+
+
 def load_engine(rank):
-    """The engine module: built here on the first start (or after its sources change), cached in /work/cache/ext."""
+    """The engine module: built here on the first start (or after its sources change), cached in /work/cache/ext.
+    The compiler's lines go to the build log only; a failed build shows its first error lines."""
     import ext
     why = ext.stale("engine", ext.engine_sources())
     if why and rank == 0:
         qlog.info("build", f"engine · compiling ({why}, a few minutes) · log {LOG_HOST}/build0.log")
     t0 = time.time()
-    m = ext.load("engine", ext.engine_sources(), log=f"{LOG}/build{rank}.log", ldflags=ext.ENGINE_LDFLAGS)
+    log = f"{LOG}/build{rank}.log"
+    try:
+        with fds_to(log):
+            m = ext.load("engine", ext.engine_sources(), log=log, ldflags=ext.ENGINE_LDFLAGS)
+    except Exception as e:
+        with open(log, errors="replace") as f:
+            errs = [x.rstrip() for x in f if "error" in x.lower() and "warning" not in x.lower()]
+        for x in errs[:8]:
+            qlog.error("build", x[:200])
+        qlog.fail("build", f"engine · rank {rank} · build failed ({type(e).__name__}) · {LOG_HOST}/build{rank}.log")
     if why and rank == 0:
         qlog.ok("build", f"engine · built · {time.time() - t0:.0f} s")
     return m
