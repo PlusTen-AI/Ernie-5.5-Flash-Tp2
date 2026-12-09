@@ -79,6 +79,12 @@ the patch was built, proved bitwise, measured, and left off.
   4-MMA chain per 64-k piece summed in fp32: a single full-K tensor-core chain measured 3–8× the error (the
   accumulator truncates). Dead: 64 × 64 warp tiles, warp-specialized variant, sharing one input rotation across
   matrices (each matrix has its own sign vector), a producer + PDL rotation.
+- prefill, 8-bit forms (a lossy model setting, not a patch): weights int8 / e4m3 decoded from the trellis in registers,
+  activations int8 / e4m3 per row and 128-block (scale + zero-point sum) from the fp32 rotation, mma.m16n8k32 (2× the
+  f16 rate), per-block chains folded in fp32 in order: ×1.3–1.6 a call over A16 at 2048–4096 rows. The GEMM stays at
+  ×1.9–2.4 of its 8-bit floor (the per-tile decode is A16's work, now the larger share), and the separate quantization
+  pass (DRAM-bound, ~0.23 ms a 2048 × 8192 call) hides only on SMs a slab leaves free. Dead: 64-column CTA halves as a
+  2-CTA cluster at 2 CTAs an SM (no faster).
 
 **MoE experts + routing**
 - decode: launches 6 → 2 (up; down + combine as PDL), plan built in-kernel; then one persistent launch (route +

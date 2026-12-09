@@ -52,6 +52,16 @@ sv, cl, dc = S["server"], S["cluster"], S["decode"]
 # model lets it be set (MODEL: its serve.model.toml's [decode] drafts, within server/model.py DRAFTS_RANGE). Every slot
 # verifies up to drafts + 1 rows a round, so the engine keeps logits for slots × (drafts + 1) rows; plain decoding: one
 # row a slot
+# server.prefill_8bit: the 8-bit prompt-chunk forms this model's engine has (MODEL: server/model.py PREFILL_8BIT; none
+# by default) — handed to init in cfg.extra["prefill_8bit"]
+P8 = str(sv.get("prefill_8bit", "off"))
+if P8 != "off" and P8 not in getattr(model, "PREFILL_8BIT", ()):
+    qlog.fail("serve", f'server.prefill_8bit "{P8}": this model has '
+                       f'{", ".join(getattr(model, "PREFILL_8BIT", ())) or "no 8-bit prompt chunks"} ("off" = none)')
+# server.prefill_attn_fp8: FP8 prompt attention, where the model's engine has it (MODEL: PREFILL_ATTN_FP8; False by default)
+PA8 = bool(sv.get("prefill_attn_fp8", False))
+if PA8 and not getattr(model, "PREFILL_ATTN_FP8", False):
+    qlog.fail("serve", "server.prefill_attn_fp8: this model's engine has no FP8 prompt attention (set it false)")
 ND = dc.get("drafts", model.DRAFTS)
 lo, hi = getattr(model, "DRAFTS_RANGE", (model.DRAFTS, model.DRAFTS))
 if dc["draft"] and not lo <= ND <= hi:
@@ -200,7 +210,7 @@ def init_engine(eng, rank):
     """iface 1 init (D: every rank with its own rank) → the engine's facts, checked against this server's interface."""
     cfg = iface.cfg(a.model, a.table, rank, WORLD, head, cl["nccl_port"], sv["slots"], sv["context"],
                     max(sv["chunk"], LOGIT_ROWS), LOGIT_ROWS, KV_POOL, DRAFT, os.environ.get(names.env("LINKS"), ""),
-                    model.init_extra(S))
+                    {**model.init_extra(S), "prefill_8bit": P8, "prefill_attn_fp8": PA8})
     facts = eng.init(cfg)
     try:
         iface.check_facts(facts, WORLD)
@@ -331,7 +341,9 @@ d = chat.defaults
 pool = (f"KV pool {kv.total * 2 / 1024:.1f} GiB · ≤ {kv.max_tokens():,} tokens a request" if kv.pool else
         f"{sv['context'] // 1024}K each")
 qlog.ok("serve", f"http://{sv['host']}:{sv['port']}/v1 · {SERVED} · {sv['slots']} slots · {pool} · "
-                 f"chunk {sv['chunk']} · {str(BLOCK) + ' drafts a round' if BLOCK else 'plain decoding'}"
+                 f"chunk {sv['chunk']}"
+                 f"{' (' + ', '.join(x for x in (P8 + ' linears' if P8 != 'off' else '', 'fp8 attention' if PA8 else '') if x) + ')' if P8 != 'off' or PA8 else ''} · "
+                 f"{str(BLOCK) + ' drafts a round' if BLOCK else 'plain decoding'}"
                  f"{' · copy ≤ ' + str(dc['copy_rows']) + ' rows' if sched.copy else ''} · default "
                  f"sampling T {d['temperature']} · top_k {d['top_k']} · top_p {d['top_p']}")
 front.state = "ready"

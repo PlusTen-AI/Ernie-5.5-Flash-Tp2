@@ -19,24 +19,34 @@ MXFP4 kernels, DSpark speculative decoding, two-rail RDMA between the Sparks. No
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-```
-┌─────────────────────────────────────────────────────────────┬────────────────────────────┐
-│ ERNIE 5.5 Flash on 2x DGX Spark · 131K-token agent context  │                 plus 1.2.0 │
-├─────────────────────────────────────────────────────────────┼────────────────────────────┤
-│ one agent writing                                           │                 58.6 tok/s │
-│   code · JSON · counting                                    │         70 · 70 · 97 tok/s │
-│ four agents at once, total                                  │                  124 tok/s │
-│   JSON · counting                                           │            147 · 199 tok/s │
-│ 1 · 4 · 8 · 16 at once, total (coding) *                    │ 71 · 128 · 183 · 247 tok/s │
-│ reading a 128K prompt                                       │         3,259 tok/s · 40 s │
-│ reading a 990K prompt *                                     │        1,894 tok/s · 523 s │
-│ an agent's next turn after a tool result                    │       3.3 s to first token │
-│ rewriting a file with one edit (copy drafts)                │                  307 tok/s │
-│ context a request · KV pool (12 GiB kept free)              │          1,048,576 · ~6.7M │
-└─────────────────────────────────────────────────────────────┴────────────────────────────┘
-  our bench (2026-11-25, engine 0.5.0) · effort max (engine high) · default sampling (T 1.0, top_p 0.95) · seed 1
-  * updated 2026-11-28, engine 0.6.0 (server/bench_lite.py: the coding item at ≈9.4K context; prefill_marks)
-```
+**Decode on 2x DGX Spark, tok/s** (plus 1.2.0 · our bench, 2026-11-25, engine 0.5.0 · 131K-token agent context ·
+effort max, engine high · default sampling T 1.0, top_p 0.95 · seed 1)
+
+| | one agent | four agents at once, total |
+| --- | ---: | ---: |
+| writing | **58.6** | **124** |
+| code | 70 | |
+| JSON | 70 | 147 |
+| counting | 97 | 199 |
+| rewriting a file with one edit (copy drafts) | **307** | |
+
+**1 · 4 · 8 · 16 at once, total tok/s** (coding) \*
+
+| | 1 | 4 | 8 | 16 |
+| --- | ---: | ---: | ---: | ---: |
+| coding | **71** | 128 | 183 | **247** |
+
+**Prompts** (plus 1.2.0)
+
+| | tok/s | first token |
+| --- | ---: | ---: |
+| reading a 128K prompt | **3,259** | 40 s |
+| reading a 990K prompt \* | 1,894 | 523 s |
+| an agent's next turn after a tool result | | **3.3 s** |
+
+Context: **1,048,576** tokens a request · **~6.7M** in the KV pool (12 GiB kept free).
+
+\* updated 2026-11-28, engine 0.6.0 (server/bench_lite.py: the coding item at ≈9.4K context; prefill_marks)
 
 ```sh
 git clone https://github.com/PlusTen-AI/Ernie-5.5-Flash-Tp2.git && cd Ernie-5.5-Flash-Tp2
@@ -48,7 +58,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.4.8** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.4.9** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves the [`ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) checkpoint (`de3ffd3e`)
 at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. The weights
 run as Baidu ships them: block FP8 linears and MXFP4 routed experts (W4A8), FP8 KV caches, an FP4 indexer. Rank 0
@@ -91,56 +101,51 @@ effort max (the engine's `high`), default sampling (T 1.0, top_p 0.95), seed 1; 
 
 The summary is at the top. In detail:
 
-```
-┌──────────────────────────────────────────────────────────┬───────┬───────┬───────┬───────┐
-│ 1 to 4 at once                                           │     1 │     2 │     3 │     4 │
-├──────────────────────────────────────────────────────────┼───────┼───────┼───────┼───────┤
-│ decode, total tok/s                                      │  58.6 │  87.7 │ 107.0 │ 124.2 │
-│ prefill, total tok/s (cold 128K prompts)                 │ 3,259 │ 3,277 │ 3,272 │ 3,281 │
-│ slowest first token                                      │  40 s │  80 s │ 120 s │ 160 s │
-└──────────────────────────────────────────────────────────┴───────┴───────┴───────┴───────┘
-```
+**1 to 4 at once** (131K-token agent context · effort max, engine high · T 1.0, top_p 0.95 · seed 1 · engine 0.5.0)
+
+| | 1 | 2 | 3 | 4 |
+| --- | ---: | ---: | ---: | ---: |
+| decode, total tok/s | **58.6** | 87.7 | 107.0 | **124.2** |
+| prefill, total tok/s (cold 128K prompts) | **3,259** | 3,277 | 3,272 | 3,281 |
+| slowest first token | 40 s | 80 s | 120 s | 160 s |
 
 Updated 2026-11-28 (engine 0.6.0): up to 16 requests at once (`server.slots`, 4 by default), measured with
-`server/bench_lite.py` on the bench's coding item (≈9.4K-token context, effort max, default sampling, 2,048 tokens
-a stream, 16 slots):
+`server/bench_lite.py` on the bench's coding item:
 
-```
-┌──────────────────────────────────────────────────┬─────────┬─────────┬─────────┬─────────┐
-│ decode by streams at once (coding)               │       1 │       4 │       8 │      16 │
-├──────────────────────────────────────────────────┼─────────┼─────────┼─────────┼─────────┤
-│ total tok/s                                      │    71.0 │   128.1 │   183.0 │   246.8 │
-│ accepted                                         │     64% │     70% │     73% │     71% │
-└──────────────────────────────────────────────────┴─────────┴─────────┴─────────┴─────────┘
-```
+**Decode by streams at once, coding** (≈9.4K-token context · effort max · default sampling · 2,048 tokens a stream ·
+16 slots · engine 0.6.0)
+
+| | 1 | 4 | 8 | 16 |
+| --- | ---: | ---: | ---: | ---: |
+| total tok/s | **71.0** | 128.1 | 183.0 | **246.8** |
+| accepted | 64% | 70% | 73% | 71% |
 
 Decode depends on how predictable the text is (accepted = drafts the model kept):
 
-```
-┌────────────────────────────────────────────┬───────────┬──────────┬───────────┬──────────┐
-│ decode by item, tok/s                      │ 1 at once │ accepted │ 4 at once │ accepted │
-├────────────────────────────────────────────┼───────────┼──────────┼───────────┼──────────┤
-│ coding                                     │      70.3 │      67% │     121.5 │      73% │
-│ JSON                                       │      70.0 │      66% │     147.0 │      80% │
-│ reasoning                                  │      66.4 │      66% │     128.0 │      74% │
-│ summary                                    │      52.1 │      56% │     107.3 │      68% │
-│ prose                                      │      44.1 │      49% │      92.7 │      59% │
-│ prose (Korean)                             │      46.0 │      50% │      96.5 │      60% │
-│ counting                                   │      97.0 │      89% │     199.4 │      95% │
-└────────────────────────────────────────────┴───────────┴──────────┴───────────┴──────────┘
-```
+**Decode by item, tok/s** (131K-token agent context · effort max, engine high · T 1.0, top_p 0.95 · seed 1 · engine
+0.5.0)
 
-Prefill by prompt length, updated 2026-11-28 (engine 0.6.0), from one cold read of a 990K-token prompt (the server's
-`prefill_marks`; 0.5.0: 625.8 s for 995K):
+| | 1 at once | accepted | 4 at once | accepted |
+| --- | ---: | ---: | ---: | ---: |
+| coding | **70.3** | 67% | **121.5** | 73% |
+| JSON | 70.0 | 66% | 147.0 | 80% |
+| reasoning | 66.4 | 66% | 128.0 | 74% |
+| summary | 52.1 | 56% | 107.3 | 68% |
+| prose | 44.1 | 49% | 92.7 | 59% |
+| prose (Korean) | 46.0 | 50% | 96.5 | 60% |
+| counting | 97.0 | 89% | 199.4 | 95% |
 
-```
-┌──────────────────────────────────┬───────┬────────┬────────┬─────────┬─────────┬─────────┐
-│ prefill by prompt length         │    8K │    32K │   128K │    256K │    512K │    990K │
-├──────────────────────────────────┼───────┼────────┼────────┼─────────┼─────────┼─────────┤
-│ first token                      │ 2.1 s │  8.6 s │ 37.9 s │  85.6 s │ 209.2 s │ 522.7 s │
-│ tok/s                            │ 3,907 │  3,816 │  3,454 │   3,063 │   2,506 │   1,894 │
-└──────────────────────────────────┴───────┴────────┴────────┴─────────┴─────────┴─────────┘
-```
+**Prefill by prompt length** (one cold read of a 990K-token prompt · the server's `prefill_marks` · updated
+2026-11-28, engine 0.6.0; 0.5.0: 625.8 s for 995K)
+
+| prompt | first token | tok/s |
+| ---: | ---: | ---: |
+| 8K | 2.1 s | 3,907 |
+| 32K | 8.6 s | 3,816 |
+| 128K | **37.9 s** | **3,454** |
+| 256K | 85.6 s | 3,063 |
+| 512K | 209.2 s | 2,506 |
+| 990K | **522.7 s** | **1,894** |
 
 - Prompts are read one at a time in 8,192-row chunks (2.1 s each at the start of a prompt); requests
   that are decoding run a round between chunks. Four cold 128K prompts at once read at 3,281 tok/s in total.
@@ -233,15 +238,14 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
   `kv_pool_gib`. One request is at most 1,048,576 tokens (the model's limit); the pool is shared by the slots (4 by
   default, up to 16; beside the pool each slot takes ~40 MB and each logit row ~3.2 MB, estimated).
 
-```
-┌──────────────────────────────┬────────────────┬────────────────────┬─────────────────────┐
-│ memory_free_gib              │ KV pool a node │ tokens in the pool │ 1M requests at once │
-├──────────────────────────────┼────────────────┼────────────────────┼─────────────────────┤
-│ 12 (measured)                │       14.6 GiB │              6.72M │      6, plus ~0.43M │
-│ 15 (computed)                │      ~11.6 GiB │             ~5.32M │      5, plus ~0.08M │
-└──────────────────────────────┴────────────────┴────────────────────┴─────────────────────┘
-  15: computed from the start at 12 (same free memory before the pool; measured 2026-12-02, engine 0.7.0)
-```
+**KV pool by memory_free_gib** (engine 0.7.0, 2026-12-02)
+
+| memory_free_gib | KV pool a node | tokens in the pool | 1M requests at once |
+| --- | ---: | ---: | ---: |
+| 12 (measured) | 14.6 GiB | **6.72M** | **6, plus ~0.43M** |
+| 15 (computed) | ~11.6 GiB | ~5.32M | 5, plus ~0.08M |
+
+15: computed from the start at 12 (same free memory before the pool; measured 2026-12-02, engine 0.7.0)
 
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
   running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with

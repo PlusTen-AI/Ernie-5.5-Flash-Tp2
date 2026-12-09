@@ -81,6 +81,16 @@ context = 1048576
 # left in the context. A request's own value wins (cut to the room as vLLM does).
 max_tokens = 131072
 chunk = 8192            # prompt rows per prefill step (measure the best chunk with step_prof)
+# Prompt chunks with 8-bit weights and activations on the 8-bit tensor cores (twice the 16-bit rate): "int8" or "fp8"
+# where the model's engine has that form (server/model.py PREFILL_8BIT; others refuse to start), "off" = as the weights
+# are stored. Lossy: the prompt's numbers (its KV, the first token) are not the stored format's; the reply's tokens
+# (decode, verify, drafts) are computed as before.
+prefill_8bit = "off"
+# Prompt chunks' attention over an FP8 KV cache with the query and the softmax weights as FP8 too (e4m3 tensor cores:
+# QK and PV at twice the 16-bit rate; the gain grows with the context), where the model's engine has it
+# (server/model.py PREFILL_ATTN_FP8; others refuse to start). Lossy as prefill_8bit; the reply's tokens as before.
+# A model that offers either states its measured loss (KL) and gain beside its defaults in serve.model.toml.
+prefill_attn_fp8 = false
 # Prompt rows a prefill step reads while other requests are decoding (0 = chunk): a new prompt's chunk is then read in
 # pieces of this many rows (≥ 512; the chunk's rest ≥ 512) with a decode round between two, so the running replies
 # wait one piece instead of a whole chunk. The same output (each piece runs the prefill kernels, which give a row the

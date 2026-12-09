@@ -38,6 +38,7 @@ omit = [
   "engine/src/kernels/exl3/p1312_tk.cuh",
   "engine/src/kernels/exl3/p1313_dk.cuh",
   "engine/src/kernels/exl3/p1314_pf3.cuh",
+  "engine/src/kernels/exl3/q8_pf.cuh",
   "engine/tests/bind/exl3d.cpp",
   "engine/tests/bind/exl3d_k.cu",
   "engine/tests/test_exl3d.py",

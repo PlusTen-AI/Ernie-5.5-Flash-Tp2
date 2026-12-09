@@ -13,6 +13,10 @@ sent (server defaults), seed 1 (1..n at once), answers run to their natural end 
                           token + --window s, then the streams are closed (at that time, whether or not a line is
                           arriving); tokens = /metrics generation counter delta / window (plus the server's
                           per-batch-size decode step counters); then how long the server takes to stop (bench: within 5 s)
+  complete              — a short code completion as speed tables usually quote it: /v1/completions (no chat template,
+                          no thinking), a fixed C++ prompt, greedy (temperature 0), up to --complete-tokens tokens,
+                          1 … 4 at once (--streams); per stream = (completion tokens − 1) / time after its first piece
+                          (completion tokens from the usage chunk)
   agent                 — the bench's One agent order (bench §5): a cold --read prompt written to its natural end
                           (read = prompt tokens / time to first token, solo decode tok/s at that context), then right
                           after the answer the next turn (same conversation + ≈7K new tokens, max_tokens 1)
@@ -34,7 +38,8 @@ ap.add_argument("--ctx", type=int, default=8192, help="approx. prompt tokens for
 ap.add_argument("--streams", default="1,2,3,4", help="decode: streams at once, one case each (comma list)")
 ap.add_argument("--read", type=int, default=131072, help="approx. prompt tokens for the read / next-turn cases")
 ap.add_argument("--cap", type=int, default=8192)
-ap.add_argument("--only", default="decode,read", help="decode, read, agent, together, items (comma list)")
+ap.add_argument("--only", default="decode,read", help="decode, read, agent, together, items, complete (comma list)")
+ap.add_argument("--complete-tokens", type=int, default=512, help="complete: tokens a reply")
 ap.add_argument("--items", default="", help="items: the bench's decode-items.json (llm bench data/) — its tasks by id")
 ap.add_argument("--item-ids", default="coding,prose", help="items: which tasks (comma list)")
 ap.add_argument("--effort", default="", help="reasoning_effort sent with every request (empty = none sent)")
@@ -274,6 +279,44 @@ if "together" in a.only:
     say(f"together steps {n}", rounds(d))
     (say if idle - 0.5 <= 5 else warn)(f"together close {n}", f"server stops {max(idle - 0.5, 0):.1f} s after the "
                                                               f"close (bench: within 5 s)")
+
+CPP = ("// C++17. A thread-safe LRU cache: get / put in O(1), a capacity fixed at construction, a mutex around both\n"
+       "// operations, and a small test in main() that fills it past its capacity and checks what was evicted.\n"
+       "#include <cassert>\n#include <cstdio>\n#include <list>\n#include <mutex>\n#include <optional>\n"
+       "#include <unordered_map>\n\ntemplate <class K, class V>\nclass LruCache {\n public:\n")
+
+
+def complete(seed, out, i):
+    body = {"model": MODEL, "prompt": CPP, "max_tokens": a.complete_tokens, "temperature": 0, "seed": seed,
+            "stream": True, "stream_options": {"include_usage": True}}
+    req = urllib.request.Request(BASE + "/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    t0, first, usage = time.time(), None, None
+    for line in urllib.request.urlopen(req, timeout=3600):
+        line = line.decode().strip()
+        if not line.startswith("data: ") or line == "data: [DONE]":
+            continue
+        ch = json.loads(line[6:])
+        usage = ch.get("usage") or usage
+        if first is None and any(c.get("text") for c in ch.get("choices", [])):
+            first = time.time()
+    end = time.time()
+    out[i] = {"t0": t0, "first": first or end, "end": end, "usage": usage}
+
+
+if "complete" in a.only:
+    warm = [None]
+    complete(1, warm, 0)  # the prompt cached once, as a client repeating a request
+    for n in [int(x) for x in a.streams.split(",") if x]:
+        out = [None] * n
+        th = [threading.Thread(target=complete, args=(i + 1, out, i)) for i in range(n)]
+        [t.start() for t in th]
+        [t.join() for t in th]
+        if any(not o["usage"] for o in out):
+            warn(f"complete {n} at once", "no usage chunk (server too old for stream_options on /v1/completions)")
+            continue
+        rates = [(o["usage"]["completion_tokens"] - 1) / (o["end"] - o["first"]) for o in out]
+        say(f"complete {n} at once", f"greedy C++ · {a.complete_tokens} tokens · per stream "
+                                     f"{', '.join(f'{x:.1f}' for x in rates)} · total {sum(rates):.1f} tok/s")
 
 if "items" in a.only:
     # the bench's Decode by item, short: per task one prompt (a --ctx document + the task) read once (max_tokens 1),

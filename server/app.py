@@ -561,6 +561,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
                     "choices": [{"index": 0, "text": text, "finish_reason": finish, "logprobs": None}]}
 
         if b.get("stream"):
+            inc = (b.get("stream_options") or {}).get("include_usage", False)
+
             async def sse():
                 det, n = Detok(chat), 0
                 try:
@@ -569,6 +571,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
                         txt = (det.add(t) if t else "") + (det.flush() if f else "")
                         if txt or f:
                             yield f"data: {json.dumps(chunk(txt, None if not f else ('stop' if f == 'abort' else f)), ensure_ascii=False)}\n\n"
+                        if f and inc:  # vLLM: one last chunk with no choices and the usage
+                            u = {"id": cid, "object": "text_completion", "created": created, "model": served,
+                                 "choices": [], "usage": usage(r, n)}
+                            yield f"data: {json.dumps(u)}\n\n"
                 except EngineGone as e:
                     yield f"data: {json.dumps({'error': {'message': str(e), 'type': ERR_TYPE[503], 'param': None, 'code': 503}})}\n\n"
                 yield "data: [DONE]\n\n"
