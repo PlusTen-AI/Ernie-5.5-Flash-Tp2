@@ -30,13 +30,20 @@
 // where the equivalent all-gather would place them, with no staging copies. zc_ok: the transport can take these
 // ranges now (both ranks decide alike: same patches, same regions).
 //
+// P710 sp_xchg — exchange_rows: all_gather_rows' pieces over rows [M] cut in world parts of ⌈M / world⌉ rows (the
+// rows a rank owns under sequence parallel: Lanes::part) — a rank receives the other ranks' pieces of its own part's
+// rows only: those rows end as the all-gather leaves them, its other rows are not written. World > 2: the ring's
+// reduce-scatter post, placed (kernels/comm/ring.h: a third of the gather's bytes on a link); world 2, or pieces the
+// ring's gather would not take as they are: the all-gather itself (every row — a superset). No patch is read here:
+// a caller picks the call (core/program PColl::xchg).
+//
 // XX_COMM_TRACE=<label> (measurement; read at every async issue, so a test switches it per window): a wall-time
 // timeline of the asynchronous collectives from timing events, no synchronization added — per call when s reaches it,
 // when the comm stream takes it and when it ends, per join the time s waits; mark() adds a point of s. Written at close
 // to XX_COMM_TRACE_FILE.rank<r> (TSV; events pre-created at start when that is set).
 //
 // XX_COMM_CALLS=<path> (diagnostics, read at start): every collective call as one line of <path>.rank<r>, written as
-// it is issued (line-buffered: complete up to a hang) — call number, kind (A F R G X H Z; lowercase asynchronous),
+// it is issued (line-buffered: complete up to a hang) — call number, kind (A F R G E X H Z; lowercase asynchronous),
 // bytes, "c" while the stream is being captured (a graph's replays are not lines), the caller (symbol + offset, else
 // module + offset). Every rank must write the same lines but for the callers' addresses: diff the ranks' files to find
 // a call one rank issues and another does not (a collective sized or skipped by a rank-local value).
@@ -86,6 +93,7 @@ class Comm {
   // rows [M] of np ≤ kAgMaxPieces pieces (AgPiece, core/transport.h: rank r's part of row m lands at dst + m·dst_ld +
   // off + r·stride on every rank; 16-byte aligned). RDMA with P076, else NCCL (packed through a scratch buffer).
   void all_gather_rows(const AgPiece* p, int np, int M, cudaStream_t s);
+  void exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s);  // P710 (above)
   void barrier(cudaStream_t s);
 
   // P075 (above)
@@ -93,6 +101,7 @@ class Comm {
   int all_reduce_f32_async(float* buf, size_t n, cudaStream_t s);
   int reduce_scatter_bf16_async(bf16* buf, size_t n, cudaStream_t s);
   int all_gather_rows_async(const AgPiece* p, int np, int M, cudaStream_t s);  // (RDMA: rdma_ar's bg path)
+  int exchange_rows_async(const AgPiece* p, int np, int M, cudaStream_t s);    // P710
   // P707 (above)
   void* zc_alloc(size_t bytes);
   bool zc_ok(const ZcPut* p, int np) const;
@@ -113,6 +122,7 @@ class Comm {
   void ar_f32(float* buf, size_t n, cudaStream_t s);
   void rs_bf16(bf16* buf, size_t n, cudaStream_t s);
   void ag_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg = false);
+  void xg_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg);  // P710: the ring's exchange, else ag_rows
   void ag_flat(const void* send, void* recv, size_t bytes, ncclDataType_t t, size_t n, cudaStream_t s);
   void ring_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg);  // world > 2 (comm.cc)
   void rendezvous(const std::string& head_ip, int port);                        // world > 2 bootstrap
@@ -128,8 +138,8 @@ class Comm {
   size_t scratch_bytes_ = 0;
   std::vector<void*> scratch_old_;  // outgrown scratch buffers, freed at close: a captured graph keeps its address
   void* scratch(size_t need);       // scratch_ of at least need bytes (grown, never freed while open)
-  // XX_COMM_TRACE (above): records {kind (A all-reduce, F fp32 all-reduce, R reduce-scatter, G gather, Z put; J join;
-  // M mark),
+  // XX_COMM_TRACE (above): records {kind (A all-reduce, F fp32 all-reduce, R reduce-scatter, G gather, E row exchange
+  // (bytes: the gather's it stands for), Z put; J join; M mark),
   // label, bytes / ticket / mark number, events}
   struct Trace {
     char kind;

@@ -387,6 +387,24 @@ void Comm::ring_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg)
     pre += q.width;
   }
 }
+// P710 exchange_rows (comm.h): the ring's row exchange when it takes the pieces as they are (ring_gather's rule: every
+// address, stride, offset and width a multiple of 16, a row within the staging); else — world 2, the scratch form —
+// the all-gather of the same rows (every row complete: a superset of the rows a rank reads)
+void Comm::xg_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
+  if (M <= 0) return;
+  if (world_ > 2 && np >= 1 && np <= kAgMaxPieces) {
+    uint64_t bits = 0;
+    size_t W = 0;
+    for (int j = 0; j < np; j++) {
+      const AgPiece& q = p[j];
+      bits |= reinterpret_cast<uintptr_t>(q.src) | reinterpret_cast<uintptr_t>(q.dst) | uint64_t(q.src_ld) |
+              uint64_t(q.dst_ld) | uint64_t(q.off) | uint64_t(q.stride) | uint64_t(q.width);
+      W += size_t(q.width);
+    }
+    if (!(bits & 15) && W <= rd_->max_elems() * 2) return rd_->exchange_rows(p, np, M, s, bg);
+  }
+  ag_rows(p, np, M, s, bg);
+}
 // recv = [rank0 | … | rank world − 1] of `bytes` each: over RDMA as rows (≤ 1 MiB each when it divides evenly; 16-byte aligned, or
 // 8 for ≤ 16 KiB), else NCCL
 void Comm::ag_flat(const void* send, void* recv, size_t bytes, ncclDataType_t t, size_t n, cudaStream_t s) {
@@ -549,6 +567,17 @@ int Comm::all_gather_rows_async(const AgPiece* p, int np, int M, cudaStream_t s)
   CT('g', ag_bytes(p, np, M));
   std::vector<AgPiece> v(p, p + np);
   return issue_async(s, [=](cudaStream_t x) { ag_rows(v.data(), np, M, x, true); }, 'G', ag_bytes(p, np, M));
+}
+// P710 (comm.h); the trace's and the call list's bytes: those of the gather it stands for
+void Comm::exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s) {
+  CT('E', ag_bytes(p, np, M));
+  std::vector<AgPiece> v(p, p + np);
+  issue(s, [=](cudaStream_t x) { xg_rows(v.data(), np, M, x, false); }, 'E', ag_bytes(p, np, M));
+}
+int Comm::exchange_rows_async(const AgPiece* p, int np, int M, cudaStream_t s) {
+  CT('e', ag_bytes(p, np, M));
+  std::vector<AgPiece> v(p, p + np);
+  return issue_async(s, [=](cudaStream_t x) { xg_rows(v.data(), np, M, x, true); }, 'E', ag_bytes(p, np, M));
 }
 // P707 (comm.h)
 void* Comm::zc_alloc(size_t bytes) { return rd_ ? rd_->zc_alloc(bytes) : nullptr; }

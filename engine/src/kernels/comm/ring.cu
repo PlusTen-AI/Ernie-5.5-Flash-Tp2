@@ -477,6 +477,48 @@ __global__ void __launch_bounds__(kThreads) k_gather(Chan c, GDesc g, uint32_t n
   finish_grid(c, s);
 }
 
+// P710 — row exchange (ring.h): an all-gather's rows cut in N parts of `part` rows (part k: the rows rank k owns), this
+// call rows [j0, j0 + rows) of every part (g's addresses start at row j0). The post's stream: slice k = those rows of
+// part k (k_gather's stream of them: rows in order, pieces in order within a row), q = rows · W bytes a slice, posted
+// as a reduce-scatter post — slice k reaches rank k only. Byte b of slice k is byte v = b + k · gap of the all-gather's
+// stream from row j0 (gap = (part − rows) · W); bytes of rows past the caller's M (v ≥ live) are neither sent nor
+// placed. This rank copies the other ranks' slices into its send buffer (own ≠ 0: also its pieces of its own part's
+// rows to their places, when a piece's source is another place), posts, waits for every rank's post, then places every
+// other rank's slice `rank` at that rank's places of its own rows — the bytes and the places k_gather gives those rows.
+__global__ void __launch_bounds__(kThreads) k_xchg(Chan c, GDesc g, uint32_t q, uint32_t gap, uint32_t live,
+                                                   uint32_t own, uint32_t bits) {
+  const unsigned long long s = next_seq(c);
+  const int p = int(s % kSlots), N = c.world, r = c.rank;
+  const size_t t0 = size_t(blockIdx.x) * kThreads + threadIdx.x, st = size_t(gridDim.x) * kThreads;
+  char* snd = dbuf(c, p, r);
+  const uint32_t nb = q * uint32_t(N);
+  for (size_t i = t0; i < nb / 16; i += st) {
+    const uint32_t b = uint32_t(16 * i), k = b / q, v = b + k * gap;
+    if (v >= live || (int(k) == r && !own)) continue;
+    const char* sp;
+    char* d0;
+    long long sd;
+    gmap(g, v, sp, d0, sd);
+    const uint4 x = *reinterpret_cast<const uint4*>(sp);
+    if (int(k) != r) *reinterpret_cast<uint4*>(snd + b) = x;
+    else if (d0 + r * sd != sp) *reinterpret_cast<uint4*>(d0 + r * sd) = x;
+  }
+  post_grid(c, s, nb | bits);
+  wait_all(c, s);
+  const uint32_t b0 = uint32_t(r) * q, v0 = b0 + uint32_t(r) * gap;
+  for (size_t i = t0; i < q / 16; i += st) {
+    const uint32_t o = uint32_t(16 * i);
+    if (v0 + o >= live) break;  // (rows past M: the rest of this thread's units too)
+    const char* sp;
+    char* d0;
+    long long sd;
+    gmap(g, v0 + o, sp, d0, sd);
+    for (int k = 0; k < N; k++)
+      if (k != r) *reinterpret_cast<uint4*>(d0 + k * sd) = ld_cv16(dbuf(c, p, k) + b0 + o);
+  }
+  finish_grid(c, s);
+}
+
 // ---- host helpers ----------------------------------------------------------------------------------------------------
 int env_int(const char* k, int def) {
   const char* e = std::getenv(k);
@@ -1193,6 +1235,47 @@ void RingRdma::all_gather(const AgPiece* pc, int np, int M, cudaStream_t s, bool
     const uint32_t nb = uint32_t(size_t(mc) * W);
     const int G = bg ? std::min(4, grid_for(I, nb)) : grid_for(I, nb);  // bg: few CTAs beside compute
     k_gather<<<G, kThreads, 0, s>>>(I.ch, g, nb, bal_bits());
+    CUDA_CHECK(cudaGetLastError());
+  }
+}
+// P710 (ring.h): parts of ⌈M / N⌉ rows; a call = the same rows of every part (as many as the staging holds: N slices a
+// post). Without P709's reduce-scatter post (the patch off, N > 4), a row too wide for a slice or a stream of 4 GiB:
+// the all-gather (every row — a superset of what the callers read)
+void RingRdma::exchange_rows(const AgPiece* pc, int np, int M, cudaStream_t s, bool bg) {
+  Impl& I = *d_;
+  if (np < 1 || np > kAgMaxPieces || M < 0) qlog::fail("ring", "exchange_rows: %d pieces, %d rows", np, M);
+  if (M == 0) return;
+  size_t W = 0;
+  uint64_t bits = 0;
+  bool own = false;  // a piece whose source is not its place in the rows: the own part's rows are copied there
+  for (int j = 0; j < np; j++) {
+    const AgPiece& q = pc[j];
+    bits |= reinterpret_cast<uintptr_t>(q.src) | reinterpret_cast<uintptr_t>(q.dst) | uint64_t(q.src_ld) |
+            uint64_t(q.dst_ld) | uint64_t(q.off) | uint64_t(q.stride) | uint64_t(q.width);
+    if (q.width <= 0) qlog::fail("ring", "exchange_rows piece %d: width %d", j, q.width);
+    W += size_t(q.width);
+    own = own || q.src_ld != q.dst_ld ||
+          static_cast<const char*>(q.src) != static_cast<const char*>(q.dst) + q.off + (long long)I.rank * q.stride;
+  }
+  if (bits & 15) qlog::fail("ring", "exchange_rows: addresses, strides, offsets and widths must be multiples of 16");
+  const size_t N = size_t(I.world), part = (size_t(M) + N - 1) / N;
+  if (!bulk_on(I) || N * W > I.L.cap || (size_t(M) + N) * W >= (size_t(1) << 32)) return all_gather(pc, np, M, s, bg);
+  const size_t rc = std::min(part, I.L.cap / (N * W));  // rows of a part a call
+  for (size_t j0 = 0; j0 < part; j0 += rc) {
+    const size_t rows = std::min(rc, part - j0);
+    GDesc g{};
+    g.W = int(W), g.np = np;
+    for (int j = 0, pre = 0; j < np; j++) {
+      const AgPiece& q = pc[j];
+      g.src[j] = static_cast<const char*>(q.src) + j0 * q.src_ld;
+      g.dst[j] = static_cast<char*>(q.dst) + j0 * q.dst_ld + q.off;
+      g.sld[j] = q.src_ld, g.dld[j] = q.dst_ld, g.stride[j] = q.stride, g.pre[j] = pre;
+      pre += q.width;
+    }
+    const size_t nb = N * rows * W;  // the post: N slices
+    const int G = bg ? std::min(4, grid_for(I, nb)) : grid_for(I, nb);  // bg: few CTAs beside compute (as all_gather)
+    k_xchg<<<G, kThreads, 0, s>>>(I.ch, g, uint32_t(rows * W), uint32_t((part - rows) * W),
+                                  uint32_t((size_t(M) - j0) * W), own ? 1u : 0u, kOpRS | kBal);
     CUDA_CHECK(cudaGetLastError());
   }
 }

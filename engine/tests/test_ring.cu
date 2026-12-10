@@ -80,7 +80,7 @@ uint64_t fnv(uint64_t h, const void* p, size_t n) {
 }
 uint64_t key(int c, int r, size_t i) { return (uint64_t(c) << 48) ^ (uint64_t(r) << 40) ^ i; }
 
-enum Kind { AR16, AR32, RS16, AG };
+enum Kind { AR16, AR32, RS16, AG, XG, XGI };  // XG / XGI: exchange_rows (P710), pieces out of place / one in place
 struct Case {
   const char* name;
   Kind kind;
@@ -103,9 +103,12 @@ const Case kCases[] = {
     {"all-reduce fp32 256 Ki (bulk fp32)", AR32, 262144},
     {"reduce-scatter bf16 196608 / part (2 calls)", RS16, 196608},
     {"reduce-scatter bf16 100000 / part (pieces, short last)", RS16, 100000},
+    {"exchange 22 rows · 1024 + 256 B (short last part)", XG, 22},
+    {"exchange 3 rows · 1024 + 256 B (rows < ranks)", XG, 3},
+    {"exchange 3000 rows · 1024 B in place (2 calls)", XGI, 3000},
 };
 constexpr int kCases_n = int(sizeof kCases / sizeof kCases[0]);
-constexpr size_t kBufBytes = size_t(4) << 20;
+constexpr size_t kBufBytes = size_t(16) << 20;  // (the in-place exchange: 3000 rows × 4 ranks × 1024 B)
 constexpr int kPasses = 3;  // P709 off · on · on with the bulk all-reduce forced (64 KiB chunks)
 // every rank alike, between barriers (--loop: one process-wide switch, the ranks' threads at different calls); passes
 // in order, so the defaults stand until pass 2
@@ -187,6 +190,46 @@ void run_rank(RingRdma& R, int rank, int world, bool timing, char* d_in, char* d
       R.all_reduce_f32(reinterpret_cast<float*>(d_in), C.n, s);
       CUDA_CHECK(cudaStreamSynchronize(s));
       CUDA_CHECK(cudaMemcpyAsync(h.data(), d_in, 4 * C.n, cudaMemcpyDeviceToHost, s));
+    } else if (C.kind == XG || C.kind == XGI) {
+      // exchange_rows (P710): rows [M] in world parts of ⌈M / world⌉ rows. dst row = [piece 0 of ranks 0 … N − 1 | piece
+      // 1 of ranks 0 … N − 1] (XG: 1024 + 256 B from d_in, as AG; XGI: one 1024-B piece, this rank's already in its
+      // place), every other byte 0x5a before the call. After it this rank's part's rows must be the all-gather's; the
+      // rows of the other parts must be as before the call when the ring exchanges (P709 on, world 3 or 4) — and the
+      // all-gather's when it falls back to one (pass 0, another world)
+      const bool inpl = C.kind == XGI, xg = pass > 0 && (world == 3 || world == 4);
+      const int M = int(C.n), W1 = inpl ? 0 : 256, part = (M + world - 1) / world;
+      const size_t row = size_t(world) * (1024 + W1), dst_bytes = size_t(M) * row;
+      if (dst_bytes > kBufBytes) qlog::fail("test", "%s: %zu bytes at world %d", C.name, dst_bytes, world);
+      auto s0 = [&](int r, int m, int b) { return char(mix(key(c, r, size_t(m) * 1024 + b)) & 0xff); };
+      auto s1 = [&](int r, int m, int b) { return char(mix(key(c, r, (size_t(1) << 32) + size_t(m) * 256 + b)) & 0xff); };
+      std::vector<char> src(inpl ? 0 : size_t(M) * (1024 + 512));
+      for (int m = 0; m < M && !inpl; m++) {
+        for (int b = 0; b < 1024; b++) src[size_t(m) * 1024 + b] = s0(rank, m, b);
+        for (int b = 0; b < 256; b++) src[size_t(M) * 1024 + size_t(m) * 512 + b] = s1(rank, m, b);
+      }
+      for (int m = 0; m < M; m++) {
+        const bool mine = m / part == rank;
+        for (int k = 0; k < world; k++) {
+          const size_t o0 = size_t(m) * row + size_t(k) * 1024, o1 = size_t(m) * row + size_t(world) * 1024 + size_t(k) * 256;
+          const bool there = inpl && k == rank;  // (in place: this rank's piece of every row)
+          for (int b = 0; b < 1024; b++) {
+            h[o0 + b] = there ? s0(k, m, b) : char(0x5a);
+            want[o0 + b] = mine || !xg || there ? s0(k, m, b) : char(0x5a);
+          }
+          for (int b = 0; b < W1; b++) h[o1 + b] = char(0x5a), want[o1 + b] = mine || !xg ? s1(k, m, b) : char(0x5a);
+        }
+      }
+      out_bytes = dst_bytes;
+      if (!inpl) CUDA_CHECK(cudaMemcpyAsync(d_in, src.data(), src.size(), cudaMemcpyHostToDevice, s));
+      CUDA_CHECK(cudaMemcpyAsync(d_aux, h.data(), dst_bytes, cudaMemcpyHostToDevice, s));
+      AgPiece p[2];
+      p[0] = inpl ? AgPiece{d_aux + size_t(rank) * 1024, d_aux, (long long)row, (long long)row, 0, 1024, 1024}
+                  : AgPiece{d_in, d_aux, 1024, (long long)row, 0, 1024, 1024};
+      p[1] = AgPiece{d_in + size_t(M) * 1024, d_aux, 512, (long long)row, (long long)world * 1024, 256, 256};
+      settle(R, s);
+      R.exchange_rows(p, inpl ? 1 : 2, M, s, false);
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      CUDA_CHECK(cudaMemcpyAsync(h.data(), d_aux, dst_bytes, cudaMemcpyDeviceToHost, s));
     } else {  // AG: src rows in d_in (piece 0 rows at 0, piece 1 rows at 6·1024 with ld 512), dst in d_aux
       const int M = int(C.n);
       const size_t src_bytes = 6 * 1024 + size_t(M) * 512, dst_bytes = size_t(M) * world * 1280;
@@ -214,7 +257,8 @@ void run_rank(RingRdma& R, int rank, int world, bool timing, char* d_in, char* d
     for (size_t b = 0; b < out_bytes; b++)
       if (h[out_off + b] != want[out_off + b] && !bad++) first = b;
     res.mism += bad;
-    if (C.kind != RS16) res.hash = fnv(res.hash, h.data() + out_off, out_bytes);  // (RS: each rank its own part)
+    // (RS, exchange: each rank its own part — not in the hash the ranks compare)
+    if (C.kind != RS16 && C.kind != XG && C.kind != XGI) res.hash = fnv(res.hash, h.data() + out_off, out_bytes);
     if (bad || verbose)
       std::printf("[test] rank %d · pass %d · %-48s %s", rank, pass, C.name, bad ? "" : "= CPU reference\n");
     if (bad) std::printf("%lld bytes differ from the CPU reference (first at byte %zu)\n", bad, first);

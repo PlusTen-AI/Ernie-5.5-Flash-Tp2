@@ -98,6 +98,12 @@ class Transport {
   // r·stride on every rank (the own part copied too). bg: issued under compute (P261 lanes) — no CTAs spinning on SMs
   // while the NIC moves large data
   virtual void all_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) = 0;
+  // P710 row exchange (optional: this default is the all-gather, a superset). all_gather's rows [M] in world parts of
+  // h = ⌈M / world⌉ rows, part k = rows [k·h, (k + 1)·h) ∩ [0, M) (core/lanes.h Lanes::part: the rows rank k owns): a
+  // rank's pieces of part k's rows go to rank k only. Afterwards rank k's own part holds every rank's pieces at their
+  // all_gather places (its own copied there too when src is another place); its other rows are not written. The same
+  // bytes in those rows as all_gather(p, np, M, …) — no arithmetic.
+  virtual void exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) { all_gather(p, np, M, s, bg); }
 
   // P707 zero-copy puts (optional: a transport without them returns nullptr / false, and the engine keeps gathers).
   // zc_alloc: every rank, the same sizes in the same order (nullptr on all if any fails); freed by the destructor.

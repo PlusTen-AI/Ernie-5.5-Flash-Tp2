@@ -41,6 +41,10 @@
 //          lane's exchange-free work before the first lane joins an exchange). `hoist`: the op (its collective with it)
 //          runs lane by lane right before the run of kWhole ops before it, where nothing from there up to it conflicts
 //          with it — e.g. a later layer's lookup and its all-reduce under an FFN front (the decode / eager plans keep its place).
+//          `by_lane` (a patch id): a row-wise kWhole op runs lane by lane while the patch is on, its collective after
+//          each lane's call. PColl::xchg (a patch id; with sp): a gather issued lane by lane whose written buffers only
+//          SP ops read is an exchange — each rank receives the other ranks' pieces of its own SP rows of the lane only
+//          (the bytes the gather puts in those rows).
 //   sp     (lanes, TP2, even lanes — Lanes::odd_last: the last one may be odd) kRep ops with `sp` run on this rank's half of each lane (Lanes::own); what a
 //          non-SP call then reads is all-gathered in place (one gather per run of SP ops, ≤ kAgMaxPieces buffers,
 //          ending a segment); a bf16 all-reduce whose result only SP ops read becomes a reduce-scatter (rank r's half
@@ -78,6 +82,11 @@ class PComm {
   virtual int all_reduce(void* buf, size_t n, bool f32, cudaStream_t s, bool async) = 0;
   virtual int reduce_scatter(bf16* buf, size_t n, cudaStream_t s, bool async) = 0;
   virtual int gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) = 0;
+  // PColl::xchg: gather_rows' rows [M] in world parts (Lanes::part) — each rank receives the other ranks' pieces of its
+  // own part's rows only (Comm::exchange_rows). A stand-in without it: the gather (every row — a superset)
+  virtual int exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) {
+    return gather_rows(p, np, M, s, async);
+  }
   virtual void join(int ticket, cudaStream_t s) = 0;
 };
 class CommP final : public PComm {  // the engine's: Comm (P075 tickets, P261 reduce-scatter, P076 row gathers)
@@ -88,6 +97,7 @@ class CommP final : public PComm {  // the engine's: Comm (P075 tickets, P261 re
   int all_reduce(void* buf, size_t n, bool f32, cudaStream_t s, bool async) override;
   int reduce_scatter(bf16* buf, size_t n, cudaStream_t s, bool async) override;
   int gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) override;
+  int exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) override;
   void join(int t, cudaStream_t s) override { c_.join(t, s); }
 
  private:
@@ -114,6 +124,10 @@ struct PColl {
   // decode plans: the collective is issued (and prefetched for) only while this returns true when the plan is built
   // (plans are keyed by the patch state; null: always) — e.g. a gather whose bytes another op's collective carries
   std::function<bool()> on;
+  // kGather, lanes + sp: a patch id (patches.def; 0: none). While it is on, the gather — issued lane by lane — is an
+  // exchange (PComm::exchange_rows) when every later read of the buffers it writes, until they are written again, is
+  // by an SP op (the reduce-scatter rule's scan): a rank then holds the other ranks' pieces of its own SP rows only
+  int xchg = 0;
 };
 struct POp {
   std::string name;
@@ -139,6 +153,9 @@ struct POp {
   bool hoist = false;      // before the run of kWhole ops before it (lanes only)
   bool coll_lanes = false; // kWhole with a kGather / kCustom collective: issued lane by lane like P673's all-reduces
                            // (its pieces called with each lane's rows; off: one call over the step)
+  int by_lane = 0;         // kWhole, row-wise (a row range is the same call per row): a patch id (0: none) — while it
+                           // is on the lanes plan runs the op lane by lane (as above whole_rows), its collective after
+                           // each lane's call
 };
 
 struct PMode {
@@ -161,6 +178,7 @@ class Program {
   // the table (before the first plan)
   int buf(const std::string& name, void* p, long row_bytes, bool persist = false, bool per_layer = false);
   void set_buf(int b, void* p);  // a buffer moved (plans keep ids, not pointers)
+  void set_row(int b, long row_bytes);  // its rows re-typed between steps (the bytes a row its collectives move; > 0)
   int kind(const std::string& name, std::vector<POp> ops);
   void pre(std::vector<POp> ops);   // step start (embedding …), layer −1
   void post(std::vector<POp> ops);  // step end (head …), layer nlayers
@@ -186,7 +204,7 @@ class Program {
   // reading the table / a plan
   std::string table() const;               // TSV per op instance: layer, kind, op, rows, coll, weight bytes (floor.py)
   std::string describe(const Plan& p) const;  // the plan's actions, one a line
-  struct Count { int runs, side_runs, forks, waits, cuts, colls, async, joins, gathers, rs, prefetch, parts; };
+  struct Count { int runs, side_runs, forks, waits, cuts, colls, async, joins, gathers, rs, prefetch, parts, xchg; };
   Count count(const Plan& p) const;
   // graph cut layers: XX_GRAPH_SPLIT "a,b,…" if set, else parts of first, first·grow, … layers
   std::vector<int> auto_cuts(int first = 2, double grow = 3.0) const;

@@ -58,6 +58,13 @@
 //     1.5 n of an all-exchange and 0.5 n of a reduce-scatter (base: rail 1 carried 2 n of every 3 n a node sends),
 //     and a direction's relays stay on one QP (in order: the relay rule above counts their completions)
 //
+// P710 row exchange (exchange_rows, core/transport.h; N = 3 or 4 with P709 on — else the all-gather): an all-gather
+// whose rows only their owners read. The rows are cut in N parts (part k = the rows rank k owns); the stream of a call
+// = slice k the rows of part k, posted as P709's reduce-scatter post, so slice k reaches rank k only: 0.5 n a link and
+// direction instead of 1.5 n, at N = 4 ¾ n copied in and ¾ n placed instead of n and 3 n. The consumer (k_xchg) places, for every
+// other origin, the bytes of its own slice at the all-gather's places of its own rows — bytes moved, no sums. The
+// post, its relays, flags and flow control are the reduce-scatter's (nothing new on the wire).
+//
 // Measured on the four-node ring A–D (test_comm --bench, graph replays; test_ring --large, eager): all-reduce bf16
 // [1 / 8 / 32, 8192] 15.3 / 39.8 / 113 → 14.9 / 32.4 / 69.2 µs, [1 / 8 / 32, 16384] 20.8 / 66.2 / 203 → 19.6 / 48.3 /
 // 110.4 µs, [4096, 8192] 64 MiB 12.71 → 5.32 ms (12.6 GB/s; the transfer alone 4.65 ms), [4096, 16384] 128 MiB 25.35
@@ -99,6 +106,7 @@ class RingRdma final : public Transport {
   void all_reduce_f32(float* buf, size_t n, cudaStream_t s) override;
   void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) override;
   void all_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) override;
+  void exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) override;  // P710 (above)
 
   // tests: a host barrier over the bootstrap sockets (every rank), the proxy's counters {posted, relayed to next,
   // relayed to prev, relays held for the other direction, send-queue retries}

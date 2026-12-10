@@ -38,6 +38,11 @@ int CommP::gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool asy
   c_.all_gather_rows(p, np, M, s);
   return -1;
 }
+int CommP::exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) {
+  if (async) return c_.exchange_rows_async(p, np, M, s);
+  c_.exchange_rows(p, np, M, s);
+  return -1;
+}
 
 namespace {
 using Range = std::pair<int, int>;  // rows [first, second)
@@ -83,7 +88,8 @@ struct Program::Plan {
     int inst = -1, r0 = 0, n = 0, lane = -1, sid = 0, a = -1, b = 0;
   };
   // kLayer a = layer · kRun inst, rows, lane, sid · kColl inst, rows, lane, a = ticket slot (−1 plain), b = 1: a
-  // reduce-scatter of the lane (rows = the lane) · kGather rows = the lane, a = ticket slot, b = SP set · kJoin a = slot ·
+  // reduce-scatter of the lane (rows = the lane), b = 2: an exchange of the lane's rows (PColl::xchg) ·
+  // kGather rows = the lane, a = ticket slot, b = SP set · kJoin a = slot ·
   // kFork / kCut sid · kMark sid, a = event · kWait a = event · kPf a = list, b = window · kEnd the part's end
   std::vector<long> key;
   std::vector<std::vector<Item>> parts;
@@ -103,6 +109,11 @@ int Program::buf(const std::string& name, void* p, long row_bytes, bool persist,
   return int(bufs_.size()) - 1;
 }
 void Program::set_buf(int b, void* p) { bufs_.at(b).p = p; }
+void Program::set_row(int b, long row_bytes) {
+  if (row_bytes <= 0 || bufs_.at(b).row <= 0)
+    qlog::fail("program", "set_row %s: %ld", bufs_.at(b).name.c_str(), row_bytes);
+  bufs_[b].row = row_bytes;
+}
 int Program::kind(const std::string& name, std::vector<POp> ops) {
   if (!insts_.empty()) qlog::fail("program", "kind %s after the first plan", name.c_str());
   kind_name_.push_back(name);
@@ -394,10 +405,12 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   // P673 whole_lanes: a kWhole op's all-reduce (e.g. the experts' output) issued lane by lane — a reduce-scatter like the lanes' when
   // only SP ops read it — so each lane's next calls wait for that lane's rows only
   const bool whole_lanes = patch::on(patch::whole_lanes);
-  // kWhole ops that run as one call at this M (POp::whole_rows: lane by lane above it)
+  // kWhole ops that run as one call at this M (POp::whole_rows: lane by lane above it; POp::by_lane: lane by lane
+  // while its patch is on)
   auto whole = [&](int i) {
     const POp& o = *insts_[i].op;
-    return o.rows == Rows::kWhole && (o.whole_rows <= 0 || M <= o.whole_rows);
+    return o.rows == Rows::kWhole && (o.whole_rows <= 0 || M <= o.whole_rows) &&
+           !(o.by_lane && patch::on(patch::Id(o.by_lane)));
   };
   // which ops run sequence parallel
   std::vector<char> spon(N, 0);
@@ -413,7 +426,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   // buffer states (own half only / full), the gathers after runs of SP ops, the all-reduces that become reduce-scatters
   std::map<int, int> half, lastw;
   std::vector<std::vector<int>> gat(N);
-  std::vector<char> rs(N, 0);
+  std::vector<char> rs(N, 0), xch(N, 0);
   for (int i = 0; i < N && sp; i++) {
     const Inst& in = insts_[i];
     if (!spon[i])
@@ -435,6 +448,28 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
         if (wr && !rd) break;
       }
       if (ok && any) rs[i] = 1, half[k] = 1, lastw[k] = i;
+    }
+    // PColl::xchg: a gather issued lane by lane whose written buffers (row buffers) only SP ops read before they are
+    // written again — the same scan: an exchange, each rank holding the other ranks' pieces of its own SP rows only
+    const PColl& gc = in.op->coll;
+    if (gc.kind == PColl::kGather && gc.xchg && patch::on(patch::Id(gc.xchg)) && !gc.writes.empty() &&
+        (!whole(i) || (whole_lanes && in.op->coll_lanes))) {
+      bool ok = true;
+      for (int b : gc.writes) {
+        const int k = bkey(b, in.layer);
+        bool any = false;
+        if (bufs_[b].persist || bufs_[b].row <= 0 || bufs_[b].per_layer) ok = false;
+        for (int j = i + 1; j < N && ok; j++) {
+          const bool rd = has(insts_[j].dk, k), wr = has(insts_[j].wk, k);
+          if (rd) any = true, ok = spon[j];
+          if (wr && !rd) break;
+        }
+        ok = ok && any;
+      }
+      if (ok) {
+        xch[i] = 1;
+        for (int b : gc.writes) half[bkey(b, in.layer)] = 1, lastw[bkey(b, in.layer)] = i;
+      }
     }
   }
   // segments: end at every collective, SP gather and kWhole op
@@ -507,7 +542,9 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     joins(i, x, whole);
     setlayer(i);
     const int slot = P->tickets++;
-    it.push_back(It{It::kColl, i, x.first, x.second - x.first, k, 0, slot, rs[i]});
+    // (an exchange writes only this rank's SP rows of the lane; its entry below keeps the gather's — the lane: the
+    // same joins, its readers are SP calls on those rows)
+    it.push_back(It{It::kColl, i, x.first, x.second - x.first, k, 0, slot, rs[i] ? 1 : xch[i] && k >= 0 ? 2 : 0});
     auto add = [&](int b, std::vector<Range> rd, std::vector<Range> wr) {
       out.push_back(TEnt{slot, bkey(b, insts_[i].layer), std::move(rd), std::move(wr)});
     };
@@ -648,7 +685,7 @@ void Program::exec(const Plan& P, int part) {
           } else if (o.coll.kind == PColl::kGather) {
             AgPiece pc[kAgMaxPieces];
             const int np = o.coll.pieces(c, pc);
-            t = comm_->gather_rows(pc, np, x.n, main_, async);
+            t = x.b == 2 ? comm_->exchange_rows(pc, np, x.n, main_, async) : comm_->gather_rows(pc, np, x.n, main_, async);
           } else {
             t = o.coll.custom(c, *comm_, async);
           }
@@ -719,7 +756,7 @@ std::string Program::describe(const Plan& P) const {
         case It::kLayer: o << "layer " << x.a; break;
         case It::kRun: o << "  run " << nm(x.inst) << " [" << x.r0 << ',' << x.r0 + x.n << ") s" << x.sid
                          << (x.lane >= 0 ? " lane " + std::to_string(x.lane) : std::string()); break;
-        case It::kColl: o << "  coll " << nm(x.inst) << (x.b ? " reduce-scatter" : "") << " [" << x.r0 << ','
+        case It::kColl: o << "  coll " << nm(x.inst) << (x.b == 1 ? " reduce-scatter" : x.b == 2 ? " exchange" : "") << " [" << x.r0 << ','
                           << x.r0 + x.n << ')' << (x.a >= 0 ? " ticket " + std::to_string(x.a) : " plain"); break;
         case It::kGather: o << "  sp gather lane " << x.lane << " ticket " << x.a; break;
         case It::kJoin: o << "  join ticket " << x.a; break;
@@ -743,7 +780,7 @@ Program::Count Program::count(const Plan& P) const {
   for (const auto& part : P.parts)
     for (const It& x : part) switch (x.k) {
         case It::kRun: c.runs++, c.side_runs += x.sid > 0; break;
-        case It::kColl: c.colls++, c.async += x.a >= 0, c.rs += x.b; break;
+        case It::kColl: c.colls++, c.async += x.a >= 0, c.rs += x.b == 1, c.xchg += x.b == 2; break;
         case It::kGather: c.gathers++; break;
         case It::kJoin: c.joins++; break;
         case It::kFork: c.forks++; break;

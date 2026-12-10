@@ -85,6 +85,13 @@ the patch was built, proved bitwise, measured, and left off.
   ×1.9–2.4 of its 8-bit floor (the per-tile decode is A16's work, now the larger share), and the separate quantization
   pass (DRAM-bound, ~0.23 ms a 2048 × 8192 call) hides only on SMs a slab leaves free. Dead: 64-column CTA halves as a
   2-CTA cluster at 2 CTAs an SM (no faster).
+- prefill, 8-bit forms, operand given (`exl3_linear_q8` over rows that `exl3_operand8` or a model kernel fused with
+  x's producer wrote — the same bytes and scales, so the same bits; nothing calls it unless a model patch does): the
+  GEMM alone in one launch. It saves what the slabs did not hide of the operand pass — at in 8192, 4096 rows
+  −187 … −371 µs a call (wqkv K 6 1,901 → 1,713, shared 8192 → 2048 K 5 1,674 → 1,303), 1024 rows −2 … −82 — and the
+  operand row is 17/32 of the bf16 row for whatever moves it between ranks (the producer's own rank writes it once).
+  The rows layout is its own instantiation of the GEMM kernel: as arguments of the one kernel the same call on x
+  moved −6.8 … +3.9 % by shape (the slabs' schedule), so the workspace kernels keep their source.
 
 **MoE experts + routing**
 - decode: launches 6 → 2 (up; down + combine as PDL), plan built in-kernel; then one persistent launch (route +

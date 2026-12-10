@@ -152,7 +152,11 @@ are in, limit `XX_BOOT_TIMEOUT_S` 900 s), then the ring's own bootstrap with the
   `all_reduce_bf16(buf, n, s)` · `all_reduce_f32(buf, n, s)` · `reduce_scatter_bf16(buf, n, s)` (buf [world·n]; rank r
   ends with the sum in [r·n, (r+1)·n)) · `all_gather(pieces, np, M, s, bg)` (rank r's piece of row m lands at
   dst + m·dst_ld + off + r·stride on every rank) · zero-copy `zc_alloc` / `put_ready` / `put_ok` / `put` (ZcPut.to =
-  the receiving rank) *opt*.
+  the receiving rank) *opt* · `exchange_rows(pieces, np, M, s, bg)` *opt* (the default is `all_gather` itself: a
+  transport without it changes nothing) — all_gather's rows in world parts of ⌈M / world⌉ rows (the rows rank k owns,
+  `Lanes::part`); a rank's pieces of part k's rows go to rank k only, so rank k's own rows end as all_gather leaves
+  them and its other rows are not written (ring: P709's reduce-scatter post, placed; `Comm::exchange_rows`, the frame's
+  `PColl::xchg`).
 - Sums: fp32 adds in rank order, one rounding (bf16(fp32 sum)) — every rank the same bits; world 2 = today's
   bf16(float(a) + float(b)). Gathers and puts move bytes unchanged.
 - Buffers: 16-byte aligned; `max_elems()` bf16 elements a call (Comm splits larger ones); host staging / registered
