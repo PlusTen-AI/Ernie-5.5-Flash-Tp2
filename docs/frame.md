@@ -16,14 +16,21 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
 - `POp`: `run(PCtx)` (stream, sid for per-stream workspaces, layer, rows [r0, r0 + n), lane, rank), `reads` / `writes`,
   `rows` (kRep replicated per row · kHeads this rank's heads, row-wise · kCols a partial for the collective after it ·
   kWhole one call over all rows — up to `whole_rows` rows, lane by lane above: a kernel's call limit), `causal`, `coll` (kAllReduce in place on a buffer · kGather row pieces · kCustom a
-  call returning a ticket; `window` = its prefetch budget; `on` = issued only while true at plan time), `weights(layer)`,
+  call returning a ticket; `window` = its prefetch budget; `on` = issued only while true at plan time; `xchg` = a patch
+  id: a lane's gather as a row exchange, below), `weights(layer)`,
   and the placement hints: `side`, `side_rows`, `early`, `stream`, `gate` (a patch id), `pdl(M)`; `sp`, `own_first`,
   `defer`, `hoist`, `coll_lanes` (a kWhole op's gather / custom collective lane by lane, as P673 issues its all-reduces;
-  off by default).
+  off by default), `by_lane` (a patch id: a row-wise kWhole op lane by lane, below). A `kGather`'s `pieces` fills at
+  most `kAgMaxPieces` (5) pieces for the call's rows; a `kCustom` call is how a table issues Comm's other collectives
+  (`all_to_all`, `all_reduce_add_norm`: iface.md §4) and returns their ticket (−1: it ran on the stream).
 - `kind(name, ops)`, `pre(ops)` (layer −1), `post(ops)` (layer nlayers), `layers({kind…})`; `init(PComm*, main, l2pf
   defaults)`; `plan(M, PMode)` (cached; sync mode → no sides / l2pf / parts, lanes kept), `exec(plan[, part])`, `run(plan, GraphCache*, key, cap)`,
   `count` / `describe` / `table()` (TSV per op instance for `tools/floor.py`), `auto_cuts(first, grow)`
   (XX_GRAPH_SPLIT overrides). Collectives through `PComm` (`CommP` wraps Comm; tests a one-GPU stand-in).
+  The table closes at the first plan (`buf` / `kind` after it stop); what may still change between steps:
+  `set_buf(id, ptr)` (a buffer moved: plans keep ids, not pointers) and `set_row(id, bytes)` (a row buffer's rows
+  re-typed: the bytes a row its collectives move). `PComm::mark(what, i, s)`: a point of stream s in the collectives'
+  trace (`CommP` → `Comm::mark`; the default, a stand-in's, ignores it) — "Traces" below.
 - Passes (`PMode`, each a patch of the caller; the eager plan is the base, every pass bitwise it):
   - `sides` (decode / verify): a `side` op without a collective forks right after the last call it depends on (RAW /
     WAR / WAW on the named buffers; its layer's start at the earliest unless `early`), joins before the first later
@@ -45,16 +52,86 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
     kWhole op; `hoist`: lane by lane before the run of kWhole ops before it (a later layer's lookup and its all-reduce
     under an FFN front; the decode / eager plans keep its place). P673 whole_lanes: a kWhole op's all-reduce lane by lane (a reduce-scatter when only SP ops read it).
   - `seg_end`: a segment also ends after the op (e.g. every lane's exchange-free work before the first join).
+  - `by_lane` (POp, a patch id; 0: none): a kWhole op that is row-wise (a row range is the same call per row) runs
+    lane by lane while the patch is on — in each lane's place like any row-wise op, its collective after each lane's
+    call, and no barrier for the lanes or the wave — instead of once over the chunk (e.g. a shared expert's GEMMs as
+    each lane's gather lands, under the later lanes' collectives). Off: the one call as before. Lanes plans only (the
+    decode / eager plans call the op once over the step's rows).
+  - `wave` (PMode, int, default 0 = the phase-major order above; a model sets it from its own patch, e.g. GLM-5.3
+    P713): the wavefront order. The phase-major emission is cut in units — a lane's ops of one segment with their
+    collectives and SP gathers, a kWhole call (a barrier: nothing crosses it), a kWhole op's collective of one lane
+    (P673) — and between two barriers re-listed by priority phase + wave · lane (a kWhole op's lane collectives at
+    their phase + ½), ties to the lower lane: lane k runs `wave` segments behind lane k − 1 (lane 0 into the next ops
+    while the later lanes' collectives travel), a kWhole op's lane reduce-scatters posted each behind the previous
+    lane's consumer (lane 0's next ops start after a quarter of the transfer). A unit goes only after every earlier
+    unit of its lane and every earlier unit touching a buffer it touches (one writing) on intersecting rows — a lane's
+    rows, a causal read every row up to its lane's end, a flat buffer all — so only independent lanes' calls move: the
+    same bits. Rank-independent (lane rows, not SP parts). Ops that hand data on through a workspace they do not name
+    must keep it within one segment (as the phase-major order already needs).
   - `sp` (P261, TP2, even lanes — or `odd_last`): kRep ops with `sp` (no persistent writes) run on this rank's half of each lane; what a
     non-SP call reads is all-gathered in place right after the run of SP ops that wrote it (one gather of ≤ 5 buffers
     ending a segment, so every lane's front runs before the attentions); a bf16 all-reduce read only by SP ops becomes
     a reduce-scatter (comm `reduce_scatter_bf16`: the residual stays SP); `own_first`: a row-wise op reading a gathered
     buffer runs this rank's rows before the join, the peer's after it.
+    World N (the plan takes world from `PComm::world()`): a "half" is this rank's part — ⌈lane rows / world⌉ rows
+    (`Lanes::part`; every lane splitting evenly, `Lanes::even(world)`, or `odd_last`) —, "the peer's" rows are the
+    other ranks', a reduce-scatter leaves this rank's part of the lane.
+    `PColl::xchg` (a patch id): a kGather issued lane by lane whose written row buffers are read only by SP ops before
+    they are written again is issued as a row exchange while the patch is on (`PComm::exchange_rows`; iface.md §4) — a
+    rank then holds the other ranks' pieces of its own SP rows only.
+  - What an SP gather carries is the table's choice. The frame gathers exactly the row buffers a run of SP ops wrote
+    and a non-SP call reads: one `AgPiece` a buffer (its row bytes, this rank's part of the lane), `kAgMaxPieces` (5)
+    buffers a gather call, further buffers in further calls (each its own ticket). So an SP op that writes its
+    consumer's operand rows in place of bf16 x — e.g. the next GEMM's 8-bit activation rows and scales, a routed
+    expert's 4-bit codes, scales and routing — makes the gather carry those bytes: fewer bytes a row, and the consumer
+    skips its own quantization. Required of such an op: kRep with `sp`, not causal, no collective of its own, every
+    buffer it writes a row buffer (not `persist`, not `per_layer`) — else the op is not run sequence parallel. Row
+    bytes and addresses that are multiples of 16 keep the ring's direct gather (else Comm's scratch form: the same
+    bytes). The frame moves bytes and proves no equality: that a consumer reading gathered operands gives the bits of
+    computing them itself is the model's to show.
 - What the table does not derive (the model writes it as a variant table for that mode, the frame schedules it): ops
   that change operands — e.g. an attention's output side on the row owner with the peer's weights, both halves of a
   shared expert on the owner, column halves of replicated weights, a data-dependent skip of a lane's call. Not
-  expressed: lanes running n fronts ahead (the plan is phase-major), FFN parts smaller than the chunk (kWhole = the
-  whole chunk), SP of per-layer buffers. A side op's collective is a separate op on main after it.
+  expressed: lanes running fronts ahead past a kWhole call (`wave` stops at it), FFN parts smaller than the chunk
+  (kWhole = the whole chunk), SP of per-layer buffers. A side op's collective is a separate op on main after it.
+- A variant table is a second `Program`, picked per step (one `Program` holds one table). Build it from the same `buf`
+  calls in the same order (the same ids), `init` both with the same `PComm` and main stream — each makes its own side
+  streams, prefetch stream (`l2()`) and plan cache; `set_buf` goes to both when a buffer moves, `destroy` to both —
+  then `pr.plan(M, mode)` → `pr.exec` / `pr.run` on the one the step takes. What the frame requires of it:
+  - every rank picks the same table for a step — from the step's shape and kind and the patch state, never from a
+    rank-local value (each plan issues its own collectives: they must pair up);
+  - when one `GraphCache` serves both, the pick is in the caller's graph key unless the plan's key already holds what
+    decides it (`Program::key` is of the plan — M, the mode, the lanes, the patch state — not of the table);
+  - each table's plans are bitwise that table's own eager plan, nothing more: that the variant gives the base table's
+    bits is the model's to show (its patch: patch_check, or an output hash a step).
+  E.g. GLM-5.3 P4522: a one-sequence prefill step in lanes + SP runs a table whose SP gathers carry operands (above),
+  every other step the base table.
+- Traces (measurement, dev; off by default: no event is made, nothing is recorded; on, no synchronization is added).
+  - `XX_COMM_TRACE_FILE=<path>` at start: Comm makes its timing events up front (`XX_COMM_TRACE_EVENTS`, default
+    32768, at least 1024: a call takes 3, a join 2, a mark 1 — when they are used up recording stops, the calls run
+    on) and writes `<path>.rank<r>` at close (no records: no file).
+  - `XX_COMM_TRACE=<label>` (read at every asynchronous issue and every mark, so a test sets and clears it around a
+    window; the label names the window in the records): while set, every asynchronous collective (P075 on: the
+    `_async` calls and a plain call that goes behind outstanding tickets) is a record — when the caller's stream
+    reaches it, when the comm stream takes it, when it ends — and every join of such a ticket another — the wait's
+    start and end on the joining stream. A plain collective that runs on the caller's stream is no record.
+  - `XX_OP_TRACE` (set and not `0`; read at each `Program::exec`): each op call's start and end, and each plan
+    collective's issue (before / after it on main: a plain one runs between the two, an asynchronous one has its own
+    record), as marks of their stream through `PComm::mark` — so only while `XX_COMM_TRACE` names a window. SP
+    gathers and joins get no marks (they are records of their own).
+  - A record is one line of 7 tab-separated fields: kind · label · name (a mark's op; else `-`) · value · three times
+    in ms from the trace's first event (4 decimals; −1.0000: none). Kinds: `A` all-reduce bf16 · `F` all-reduce fp32 ·
+    `R` reduce-scatter · `G` row gather · `E` row exchange · `T` all_to_all · `N` all_reduce_add_norm · `Z` put ·
+    `?` a flat all-gather (0 bytes) — value = bytes (`E`: those of the gather it stands for), times = reached, taken,
+    ended; `J` a join — value = its call's record number (the line, from 0), times = wait start, wait end; `M` a mark
+    — value = ((layer + 2) · 100 + lane + 1) · 10 + c (layer −1: the pre ops, nlayers: the post ops; no lane: −1; c =
+    0 an op's start, 1 its end, 2 / 3 before / after its plan collective), one time.
+  - The records are made by the host code that issues a call, so a step replayed from a graph records nothing: trace
+    eager steps (step graphs off for the traced steps) beside the graph-mode wall.
+  - Tools (engine/tests): `pf_timeline.py` (a prefill chunk) and `dec_timeline.py` (a decode / verify step) run traced
+    steps and leave each rank's record file; `timeline_an.py` (per rank and window: busy / idle by cause, the
+    collectives) and `timeline_layer.py` (one layer of one window in time order) read the record files,
+    `timeline_sum.py` sums up timeline_an.py's analysis.
 
 ## Sequence caches (core/cache.h)
 - Kinds on top of kv_pool: `pos_kind(name, row_bytes, layers, ratio)` — positional rows (ratio 1) or pooled rows (one
@@ -124,6 +201,8 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
 ## core/lanes.h
 - `Lanes::plan(M, want, align)`, `n()`, `off(k)`, `rows(k)`, `half(k)`, `own(k, rank)`, `even()`; `odd_last`: the last
   lane may be odd (parts of ⌈rows / 2⌉, rank 1's last SP row a scratch row past the step the model's buffers hold).
+  World N: `part(k, world)` = ⌈rows(k) / world⌉ (a rank's SP rows of lane k; `half` = world 2), `own(k, rank, world)`,
+  `even(world)`; `sp_gather` takes the world from its Comm.
 - `ag_flat_async(comm, send, recv, bytes, s)` → ticket; `sp_gather(comm, lanes, k, rank, {(buffer, bytes a row)…}, s)`
   → ticket (sequence-parallel halves gathered in place). The model keeps its per-layer phase order; it joins each
   ticket (`comm.join`) only where the rows are read.
@@ -155,6 +234,94 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
   The gate stops at the first draft whose running Π σ(conf) falls below `gate` (a stopping time: exact).
 - `SpecRule` (P684, `Spec::rule`, XX_SPEC_TH): the drafter's own stop while it drafts — draft j + 1 only while
   Π_{i≤j} qp_i ≥ th[j + 1] (`SpecSeq::qp`: each draft's q probability), in calls of ≤ `solo` sequences; else `fixed`.
+  Fields: `th[2 … kSpecRuleMax]` (16 drafts at most; defaults 0.56 0.61 0.58 0.59 for drafts 2 … 5, then 0.59 — a
+  model sets its own from its measured acceptance and costs; `XX_SPEC_TH="t2,t3,…"`, read when `Spec` is made,
+  overrides `Spec::rule`), `fixed` (2: the drafts a round where the rule does not run — greedy sequences, draft calls
+  of more than `solo` sequences), `solo` (1); `next(qp, n, kmax)`: whether draft n + 1 follows n drafts. The drafter
+  applies it — a model's own chain, or `dsk::Drafter::draft` with `Switches::adapt` (below) — and a second drafter
+  takes a rule of its own (`Switches::rule`; null: `Spec::rule`). The decision for a draft reads the drafts before it
+  only: a stopping time, exact.
+- `SpecPick` (a model with two drafters — 0 the default one, e.g. the checkpoint's own chain, 1 a block drafter; off =
+  never constructed): which of them drafts a sequence's next round. One drafter a sequence a round; a round of several
+  sequences may hold both (each drafts its own sequences, one verify step, the accept per slot with the q its drafts
+  came from). Any choice is exact — the target verifies — and the choice is a function of the sequence's own rounds
+  and of cost constants the model gives (table ms, no clock): the same on every rank and on every replay.
+  - Calls: `init(slots)`; `round(slot, drafter, emitted, ms, full)` for every sequence of a round that verified drafts
+    (never for copy rounds, caps to one row, constrained rows), with the drafter that drafted it, the tokens it
+    emitted, the round's table ms for that sequence, and full = its drafter's full length was verified and every draft
+    accepted; `next(slot)` → the drafter of its next round; `reset(slot)` at a new reply (the choice starts over).
+  - Rule: a drafter's rate = emitted tokens / table ms over a window (sums decayed by 1 / 8 a round of that drafter).
+    Start on 0. After `warm` (8) rounds, then every `period` (32), the other drafter gets a probe of `probe` (4)
+    rounds: it takes over when its probe rate beats the active window's by `margin` (0.05), else the next probe comes
+    after twice as many rounds (≤ `period_max`, 128; back to `period` after a takeover). Early probe: `up` (2) full
+    rounds of the default in a row, at most one every `period` / 4 rounds. Fallback: drafter 1 active and its window
+    below the default's last window by `margin` → the default at once. (Early probe and fallback: only after `probe`
+    rounds of the active drafter since the last probe or switch.)
+  - Counters a slot — `Slot::rounds[2]`, `probes`, `takeovers` — are totals (`reset` keeps them); a binding reports
+    them in `spec_stats` (iface.md §1.2).
+- `Spec::ndraft()`: the loop's drafts a round at most (the constructor's `ndraft`) = the stride of a slot's q rows in
+  `qs` / `qc`. A model with two drafters sizes the loop by the longer one: the shorter drafter writes its q rows at
+  this stride, and a `dsk::Drafter` writes at its own `drafts()` — so it must be the longer one (`ndraft()` =
+  its `drafts()`). The server's side of the same size: `model.DRAFTS` (iface.md §2).
+
+## core/drafter.h — the block drafter library (kernels/dsk)
+`dsk::Drafter`: a drafter that proposes a block of tokens from the target's hidden rows, model-free. The model gives its
+shape, its tensors, the target's hooks and its switches; the round loop reaches it through `SpecTarget::draft`. Sources
+of the math: the headers (core/drafter.h, kernels/dsk/dsk.h, kernels/dsk/dfl2.h). The drafts only propose — the target
+verifies — so the drafter's formats and rounding points are free; they are kept close to the maker's.
+- A round. Context rows: every committed target row at position p (prompt chunks, plain and verify rows) → f =
+  hidden_norm(fc(taps)), taps = the target's residual rows after its tap layers, concatenated [`ntaps` · hidden] —
+  then per draft layer K = rope(k_norm(f · k_projᵀ), p) and V = f · v_projᵀ into that layer's cache row of p (no input
+  norm). Block: anchor p = the position of `last`; rows j = 0 … block − 1 at p + j, row 0 the target's embedding of
+  `last`, the others the mask token's; the layers (their K / V written at p … p + block − 1 first), the final norm,
+  the target's head on the rows. No rollback: cache rows are addressed by position, and a rejected verify row or a
+  block's own rows are rewritten before a later draft reads them.
+- Kinds (`Config`; backbone `kQwen3`: pre-norm layers, GQA with per-head q / k RMSNorm + RoPE, SwiGLU, head
+  dimension 128):
+  - `Markov::kVanilla` — the dsk kind: a sequential chain, step i's logits = the head's row + a Markov bias of the
+    previous token; greedy argmax, or a draw with the sequence's sampling whose q rows are kept for the accept;
+    optional confidence head (`confidence`); `anchor_first`: every block row predicts (drafts = block), else rows
+    1 … (block − 1 drafts).
+  - `Markov::kSelector` — the DFlash2 kind (kernels/dsk/dfl2.h), no Markov head. Each rank's top candidates of the
+    head's rows are gathered and merged — `kSelTop` (16) a draft position, larger logit first, ties to the lower id —,
+    hp = hidden_projection(row), then scores S[t][p][c] for every (predecessor p, candidate c) pair of draft t from two
+    codebook tables looked up by token id, and one walk from the anchor: greedy the largest S (ties: the lower token
+    id); drawn softmax(S / T) over the candidates — temperature only —, the q row (−inf off the candidates) kept in
+    `Spec::qs` for the accept. Drafts = block − 1 (rows 1 …). `load` checks: `sel_topk` = `kSelTop`, `mrank` a
+    multiple of 16 up to `kSelRank` (256), `anchor_first` / `confidence` / `draw_trunc` off, `vocab_real` = `vocab`.
+    P807's mask runs on the kVanilla chain's steps, not on the selector's (the verify rows are masked either way).
+  - `conv_group` (> 0; DFlash2): two-tap grouped dynamic convolutions over the block rows around every layer's
+    attention and MLP — x = norm(res) → coef = kernel_projection(x) → conv side 0 → the sublayer → its all-reduce →
+    conv side 1 → the residual add; context rows pass no conv.
+  - `window` (a sliding window: the cache is then a ring per slot), `causal`, and `row_window` (optional; non-causal
+    with a window only): row j's first key is p + j − window + 1 — the row's own bound — in place of the anchor's
+    p − window + 1.
+- Weights: every matrix NVFP4 W4A16 through kernels/linear (≤ 64-row passes: the same per-row bits at any M), norms
+  and the convs' base kernels bf16, the confidence head fp32. World W: q / kv heads, the MLP's intermediate and fc's
+  output rows split by rank (bf16 all-reduces; fc: a row gather), the head's logits and the Markov bias by vocabulary
+  part; the convs' projections, hidden_projection and the lookup tables whole on every rank.
+- What a model provides:
+  - `Config` (from the drafter checkpoint's config.json; the model checks it) and a `Source` — name → tensor under the
+    checkpoint's own names (`st_source(file)` reads a safetensors file: BF16 / F32, NVFP4 as `<name>` U8 codes +
+    `<name>_scale` + `<name>_scale_2`); `Init::pre_cut`: the file is this rank's part already (else whole tensors, cut
+    at load).
+  - `Hooks::embed` (the target's embedding rows of B tokens, its collective included) and `Hooks::head` (this rank's
+    vocabulary part of the head's logits of M rows: the target's head, or a draft copy of it).
+  - The cache rows: `row_bytes()` a row and layer on this rank (K e4m3 by default or bf16, V bf16 by default — e4m3
+    only when its values fit) — with a window a ring of `ring_rows()` rows a slot (core/cache `ring_kind`), else
+    positional rows — handed over with `caches(views)`.
+  - The tap rows of every committed row: `ctx(taps, pos, slot, s, sw)` after each step (taps [M][ntaps · hidden] bf16,
+    ≤ `Init::ctx_rows` rows a call; `ctx_dev` with a device meta: graph-capturable), and `draft(seqs, spec, max_pos,
+    s, sw)` from `SpecTarget::draft` — a sequence whose block would pass `max_pos` gets no drafts.
+  - `Switches` per call (the library reads no patch name): `graph` (the drafting as a CUDA graph), `pdl`, `agree`
+    (world > 1: every rank takes rank 0's drafts), `ctx_pin`, `adapt` (P684) and `rule` (this drafter's own
+    `SpecRule`). With `adapt`: a sampling sequence in a draft call of ≤ `solo` sequences keeps drafts while
+    `SpecRule::next`, every other one min(drafts, `fixed`) — the block is drafted whole either way, the rule saves
+    verify rows.
+  - Limits: block ≤ 16, block · slots ≤ 64, block · (q heads a kv head) a multiple of 16 and ≤ 64, layers ≤ 8.
+  E.g. GLM-5.3's second drafter (its patch P3301): the DFlash2 kind, 6 layers, 6 taps, block 8 → 7 drafts, window
+  2048 with `row_window`, convs of group 16, a ring per slot; `SpecPick` (P3302) chooses between it and the
+  checkpoint's own chain.
 
 ## core/stage.h
 - `chk_stage(s, what, __LINE__)` after each stage (a second source file adds a line offset, e.g. 4096),
@@ -169,6 +336,7 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
 2. Decode path: `decode_path` → `PMode{sides, l2pf, cuts}` → `Program::run` with the step's graph key; `StepInputs`.
    Mark the side ops (`side`, `pdl`), give side streams their own workspaces (`PCtx::sid`).
 3. Prefill: `Lanes::plan` → `PMode{lanes, sp}`; lane sub-step views per `PCtx::lane`.
-4. Drafter forward + `SpecTarget` → `Spec`; `Caches::commit` in the target's commit. Every pass is a patch with the
+4. Drafter forward (its own, or the library's block drafter: core/drafter.h) + `SpecTarget` → `Spec`;
+   `Caches::commit` in the target's commit. Every pass is a patch with the
    eager plan kept (patches.def), proven bitwise (patch_check; `engine/tests/test_frame.py` checks the frame itself on a
    synthetic model). Without the table: the core/step and core/lanes pieces by hand, as above.

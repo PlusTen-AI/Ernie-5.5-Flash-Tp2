@@ -189,5 +189,8 @@ Family: ____  Format: ____  Regimes: decode ≤16 | mid 17–128 | prefill >128 
 - Prefill: 128×128 / 64×128 tiles, 3-stage pipeline, group chaining, lanes-friendly (async collectives).
 - Long ctx: no full score buffers; ticketed persistent items; partials in L2 (evict_last).
 - Tests: per regime vs base bitwise, poisoned intermediates, chunk / batch invariance, cold-repeat determinism.
+- Before the first GPU start of a new or changed kernel: tools/sass_check.sh lists the kernels with an LDL.LU reload —
+  on sm_121a one such kernel (a spilled MMA operand reloaded inside its K loop) died with Xid 13, others run: look at
+  the new ones; make test variants separate compile-time instances.
 - Skip known dead ends (above) unless the floor says otherwise. Report ms before → after, per regime.
 ```

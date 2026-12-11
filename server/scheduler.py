@@ -428,8 +428,16 @@ class Scheduler:
     def __init__(self, eng, eos, slots, ctx, chunk, think_end=None, loop_guard=True, block=0, kv=None,
                  checkpoints=128, checkpoint_every=8192, prefill_marks=False, copy=False, copy_rows=64, copy_match=8,
                  vcost=None, decode_chunk=0, prob_drafts=False, msg_start=(), think_open=None, think_other=(),
-                 think_answer=None):
+                 think_answer=None, ckpt_align=1, chunk_big=0):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
+        # MODEL: server/model.py CKPT_ALIGN (default 1: no change) — prompt cuts (chunk ends, decode_chunk pieces, the
+        # prompt-end checkpoint before the last rows, planned checkpoint points) at positions that are multiples of it,
+        # so a restored prefix and a fresh prefill split the same row groups (e.g. GLM-5.3: the prefill attention's row
+        # pairs 2k, 2k + 1 — model.cc step runs an unpaired row alone)
+        self.align = max(1, int(ckpt_align))
+        # MODEL: server/model.py CHUNK_BIG (default 0: off) — a prompt chunk of up to this many rows (an engine that
+        # takes it as one step when its memory allows, else as steps of server.chunk — the guaranteed size)
+        self.pf_rows = max(chunk, int(chunk_big or 0))
         # server.decode_chunk: prompt rows a prefill step reads while other requests decode (0: the whole chunk)
         self.dchunk = max(MIN_PIECE, decode_chunk) if 0 < decode_chunk < chunk else 0
         # (request, tokens, finish) for the HTTP thread, in order; pushed by the pusher thread while a long engine call
@@ -705,7 +713,7 @@ class Scheduler:
             if len(hits) >= 2:
                 cand.append(L - 1 - sorted(hits)[1])
         have, want = [p for p, _ in s.ck.values()] + [r.pf, L - 1], []
-        for d in sorted(cand):
+        for d in sorted(x - x % self.align for x in cand):
             if r.pf + CKPT_GAP <= d <= L - 1 - CKPT_GAP and all(abs(d - h) >= CKPT_GAP for h in have + want):
                 want.append(d)
         return want
@@ -731,19 +739,28 @@ class Scheduler:
         planned checkpoint point (P146) ends the fill there"""
         s, P = r.slot, r.prompt
         c0 = r.pf
+        A = self.align
+
+        def al(x):  # (a cut at the largest multiple of A ≤ x that is past c0; else x)
+            y = x - x % A
+            return y if y > c0 else x
+
         if r.cend is None or r.cend <= c0:
-            r.cend = min(len(P), c0 + self.chunk)
+            r.cend = min(len(P), c0 + self.pf_rows)
+            if r.cend < len(P):
+                r.cend = al(r.cend)
         c1 = r.cend
         if self.dchunk and c1 - c0 > self.dchunk and any(x.state in ("decode", "inject") for x in self.running):
-            c1 = c0 + self.dchunk
+            c1 = al(c0 + self.dchunk)
             if r.cend - c1 < MIN_PIECE:
                 c1 = r.cend
         # P146: the prompt's last row runs as a step of its own, after a checkpoint at len(P) − 1 — the same prompt sent
         # again (and a next turn that leaves the history at this prompt's end) restores there and runs that one row
         # (a checkpoint at the prompt's end can't serve it: its last row must run again for its logits)
         end1 = self.ck_n and len(P) >= 2 and c1 == len(P)
-        if end1 and c1 - c0 >= 2:
-            c1 = len(P) - 1
+        q = (len(P) - 1) - (len(P) - 1) % A  # (CKPT_ALIGN: the largest aligned point ≤ len(P) − 1; the rows after it run
+        if end1 and q > c0:                  # as the last step — A 1: len(P) − 1)
+            c1 = q
         # P146: a planned point inside the chunk or at its end: the fill ends there (a point is before the last row)
         plan = min((d for d in r.ck_plan if c0 < d <= c1 and d < len(P) - 1), default=0)
         if plan:

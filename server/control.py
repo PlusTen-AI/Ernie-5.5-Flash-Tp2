@@ -792,9 +792,11 @@ class Ctl:
                 hi = [r for r, v in cpu.items() if float(v.rstrip("%") or 0) > 3.0]
                 line(not hi, "idle CPU", " · ".join(f"{self.node(r)} {v}" for r, v in cpu.items()) + " (idle; ≤ 3% each)")
         else:
-            # world > 2: every rank listens on nccl_port + 1 (the ring's bootstrap with its neighbours)
-            ports = {0: [sv["port"], c["nccl_port"], c["nccl_port"] + 1],
-                     **{r: [c["link_port"]] + ([c["nccl_port"] + 1] if self.world > 2 else []) for r in self.wranks}}
+            # world > 2: every rank listens on nccl_port + 1 (the ring's bootstrap with its neighbours) and, with a second
+            # ring (P714 comm2), on nccl_port + 17
+            ring = [c["nccl_port"] + 1, c["nccl_port"] + 17] if self.world > 2 else []
+            ports = {0: [sv["port"], c["nccl_port"], c["nccl_port"] + 1] + ring[1:],
+                     **{r: [c["link_port"]] + ring for r in self.wranks}}
             if self.holder is not None:  # cluster.weights_on: the node with the files serves the other's reads there
                 ports[self.holder].append(c["weights_port"])
             for r, ps in ports.items():
@@ -1199,6 +1201,8 @@ print(before, sum(resident(f) for f in files) if before else 0)
         after loading; any still cached are dropped here). → (problems, "N GiB free")"""
         sv, cl = self.S["server"], self.S["cluster"]
         ports = [sv["port"], cl["nccl_port"], cl["nccl_port"] + 1, cl["link_port"]]
+        if self.world > 2:  # (P714 comm2: the second ring's bootstrap)
+            ports.append(cl["nccl_port"] + 17)
         sport = " or ".join(f"sport = :{p}" for p in ports)
         probe = (f"echo c=$(docker ps -aq --filter name=^{name}$ | wc -l); "
                  "echo g=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | wc -l); "

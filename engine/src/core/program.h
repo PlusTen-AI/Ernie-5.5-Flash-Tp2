@@ -88,6 +88,9 @@ class PComm {
     return gather_rows(p, np, M, s, async);
   }
   virtual void join(int ticket, cudaStream_t s) = 0;
+  // XX_OP_TRACE (measurement, dev): a point of stream s in the collectives' trace (Comm::mark, XX_COMM_TRACE) — a
+  // stand-in without one ignores it
+  virtual void mark(const char* what, int i, cudaStream_t s) { (void)what, (void)i, (void)s; }
 };
 class CommP final : public PComm {  // the engine's: Comm (P075 tickets, P261 reduce-scatter, P076 row gathers)
  public:
@@ -99,6 +102,7 @@ class CommP final : public PComm {  // the engine's: Comm (P075 tickets, P261 re
   int gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) override;
   int exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) override;
   void join(int t, cudaStream_t s) override { c_.join(t, s); }
+  void mark(const char* what, int i, cudaStream_t s) override { c_.mark(what, i, s); }
 
  private:
   Comm& c_;
@@ -163,6 +167,11 @@ struct PMode {
   int nside = 3;                 // side streams used (≤ Program::kMaxSides)
   std::vector<int> cuts;         // graph parts: their first layers (increasing, 0 < L < nlayers)
   const Lanes* lanes = nullptr;  // prefill lanes (null / empty: none)
+  // prefill lanes: the wavefront order (program.cc build_lanes) — lane k runs `wave` segments behind lane k − 1 between
+  // two kWhole calls, a kWhole op's lane collectives staggered; 0 (the default): the phase-major order. The same calls
+  // and bits either way (only independent lanes' calls move). A model sets it from its own patch (common code reads no
+  // patch name for it)
+  int wave = 0;
 };
 
 // ---- the program ----------------------------------------------------------------------------------------------------

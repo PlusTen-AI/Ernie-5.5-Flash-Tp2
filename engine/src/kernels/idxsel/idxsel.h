@@ -1,5 +1,6 @@
 // idxsel.h — the sparse-attention indexer's selection, shared by the models whose indexer picks pools of tokens (GLM
-// indexer: 4-token pools, top 512; Hy4 IndexPool: 4-token groups, top 511): from the order keys of a row's scores to
+// indexer: 4-token pools, top 512; Hy4 IndexPool: 4-token groups, top 511; GLM-5.3: single tokens, top 2048 of 4 ranks,
+// 256-token pages): from the order keys of a row's scores to
 // its exact top-K pools as per-rank lists, then the rank merge into the row's token list. Format-free: the kernels read
 // only order keys (okey of the fp32 score) and pool indices — the score kernels that write them (e4m3 pools: the
 // models') stay in the model folder. Device code (kernels, launch helpers): idxsel.cuh. Unit test: tests/test_idxsel.py.
@@ -22,30 +23,76 @@
 //
 // The rule's constants — the model's (its indexer header defines a struct with these members):
 //   kTop       K: pools a row selects at most (≤ kList; < kList when kCountLast)
-//   kPool      tokens a pool (4)
+//   kPool      tokens a pool: 4 (token lists written as int4 rows) or 1 (GLM-5.3: single tokens, no pooling)
 //   kLd        the final token list's row stride (int32)
 //   kOwnTail   true: the row's own pool is always a tail (U = p / kPool complete pools scored; Hy4), false: only the
 //              open pool (U = (p + 1) / kPool; GLM)
 //   kCountLast true: a list's count in entry kList − 1's key (Hy4), false: the entries before the first unused (GLM)
 //   kDense     true: a row with U ≤ kTop scores nothing (local count 0) and its final list is every token 0 … p (GLM)
 //   kCount     true: the final merge writes the row's token count
-// Position split of the pools (both models): 64-pool pages dealt round the ranks — pool g on rank (g >> 6) % nrank at
-// local index ((g >> 6) / nrank) · 64 + (g & 63) (= core/split.h PosSplit{nrank, rank, 64}, in shifts).
+//   kList      optional (default 512): entries of a candidate list — a power of two 512 … 2048 (list_len)
+//   kPage      optional (default 64): pools a page, the ranks' interleave unit — a power of two ≥ 64 (page_len)
+// Position split of the pools: kPage-pool pages dealt round the ranks — pool g on rank (g / kPage) % nrank at local
+// index ((g / kPage) / nrank) · kPage + g % kPage (= core/split.h PosSplit{nrank, rank, kPage}, in shifts). Flash /
+// Hy4: 64 pools (256 tokens); GLM-5.3: 256 tokens (the MLA page owner). The local index stays in 64-entry blocks
+// whatever kPage (the sampled bound's maps below and the models' key caches).
 // Rank merge: the lists are sorted by g (the token order), not by key, so the merge places each selected entry by its
 // g among the other lists' selected ones (per-list prefix + lower bound) — core/split.h merged_rank's counterpart for
-// lists sorted by position; the selection itself is the radix threshold on key64 over the union.
+// lists sorted by position; the selection itself is the radix threshold on key64 over the union. Lists of 512 entries
+// (≤ 8 a block) take k_merge (P2111: k_merge2, ≤ 2 ranks); longer lists k_mergew (4 a block, dynamic shared memory:
+// GLM-5.3's final merge of 4 rank lists of 2048 in one block a row).
 #pragma once
 #include <climits>
+#include <type_traits>
 
 #include "core/common.h"
 
 namespace PLUS_NS {
 namespace idxsel {
 
-constexpr int kList = 512;   // entries of a candidate list (one a thread of the 512-thread kernels)
-constexpr int kPage = 64;    // pools a page: the ranks' interleave unit
+constexpr int kList = 512;   // default entries of a candidate list (one a thread of the 512-thread kernels)
+constexpr int kPage = 64;    // default pools a page: the ranks' interleave unit
+constexpr int kListMax = 2048;  // the longest list a rule may ask for
 constexpr int kC0 = 8192;    // dense path: local pools a level-0 chunk
-constexpr int kFan = 8;      // lists a merge block takes
+constexpr int kFan = 8;      // lists a merge block takes (512-entry lists; k_mergew: kFanW)
+constexpr int kFanW = 4;     // lists a k_mergew block takes
+
+// the rule's optional members (absent: the defaults above)
+template <class R, class = void>
+struct ListOf {
+  static constexpr int v = kList;
+};
+template <class R>
+struct ListOf<R, std::void_t<decltype(R::kList)>> {
+  static constexpr int v = R::kList;
+};
+template <class R, class = void>
+struct PageOf {
+  static constexpr int v = kPage;
+};
+template <class R>
+struct PageOf<R, std::void_t<decltype(R::kPage)>> {
+  static constexpr int v = R::kPage;
+};
+template <class R>
+__host__ __device__ constexpr int list_len() {
+  return ListOf<R>::v;
+}
+template <class R>
+__host__ __device__ constexpr int page_len() {
+  return PageOf<R>::v;
+}
+template <class R>
+__host__ __device__ constexpr int page_shift() {
+  int s = 0;
+  while ((1 << s) < page_len<R>()) s++;
+  return s;
+}
+// lists a merge block takes for the rule (k_merge: kFan; k_mergew: kFanW)
+template <class R>
+__host__ __device__ constexpr int fan_of() {
+  return list_len<R>() == kList ? kFan : kFanW;
+}
 
 // One sequence's rows in a step: rows row0 … row0 + n − 1 at positions pos0 … pos0 + n − 1 (its context before the
 // step: pos0 tokens).
@@ -69,6 +116,28 @@ __host__ __device__ inline int local_count(int U, int rank, int nrank) {
   const int P = U >> 6, rem = U & 63;
   return 64 * (P > rank ? (P - rank + nrank - 1) / nrank : 0) + (P % nrank == rank ? rem : 0);
 }
+// the same with the rule's page (page_len<R>(): kPage 64 = the functions above, the same expressions)
+template <class R>
+__host__ __device__ inline int owner(int g, int nrank) {
+  constexpr int S = page_shift<R>();
+  return (g >> S) % nrank;
+}
+template <class R>
+__host__ __device__ inline int local(int g, int nrank) {
+  constexpr int S = page_shift<R>();
+  return (((g >> S) / nrank) << S) | (g & ((1 << S) - 1));
+}
+template <class R>
+__host__ __device__ inline int global(int lg, int rank, int nrank) {
+  constexpr int S = page_shift<R>();
+  return ((((lg >> S) * nrank) + rank) << S) | (lg & ((1 << S) - 1));
+}
+template <class R>
+__host__ __device__ inline int local_count(int U, int rank, int nrank) {
+  constexpr int S = page_shift<R>();
+  const int P = U >> S, rem = U & ((1 << S) - 1);
+  return (1 << S) * (P > rank ? (P - rank + nrank - 1) / nrank : 0) + (P % nrank == rank ? rem : 0);
+}
 
 // ---- the rule's row quantities -----------------------------------------------------------------------------------
 // U: the complete pools of a row at position p that are scored (the rest, 4U … p, is its tail)
@@ -80,7 +149,7 @@ __host__ __device__ inline int pools(int p) {
 template <class R>
 __host__ __device__ inline int row_local(int p, int rank, int nrank) {
   const int U = pools<R>(p);
-  return R::kDense && U <= R::kTop ? 0 : local_count(U, rank, nrank);
+  return R::kDense && U <= R::kTop ? 0 : local_count<R>(U, rank, nrank);
 }
 
 // ---- the sampled bound's index maps (Hy4 P2114; GLM's sampled path) -------------------------------------------------

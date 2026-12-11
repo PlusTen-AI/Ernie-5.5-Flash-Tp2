@@ -42,7 +42,7 @@ version `iface N+1`; optional calls (marked *opt*) and extra fact / stats keys a
 
 | call → returns | meaning | path |
 |---|---|---|
-| `init(cfg)` → facts | cfg (`iface.cfg`): `model` checkpoint dir, `table` tensor table, `rank`, **`world`**, `head_ip`, `port` (bootstrap; the transport uses port + 1), `slots`, `ctx` (positions a slot holds), `max_rows` (rows a step), `logit_rows`, `pool` (P125: the server will call `kv_pool_init`), `draft` (None, or `{kind, n}` for an engine that declares its drafter's caches at init), `links` (world > 2: this rank's rails, §4), `extra` (the model's dict, `model.init_extra`). facts: `iface` (= 1), `world`, `vocab`, `verify_rows` (rows of one sequence in a verify step), `drafts` (most drafts a round, 0 = no drafter) + the model's keys. A world the binding does not build for (`model.WORLDS`) fails here | D |
+| `init(cfg)` → facts | cfg (`iface.cfg`): `model` checkpoint dir, `table` tensor table, `rank`, **`world`**, `head_ip`, `port` (bootstrap; the transport uses port + 1, a second ring channel port + 17: §4), `slots`, `ctx` (positions a slot holds), `max_rows` (rows a step), `logit_rows`, `pool` (P125: the server will call `kv_pool_init`), `draft` (None, or `{kind, n}` for an engine that declares its drafter's caches at init), `links` (world > 2: this rank's rails, §4), `extra` (the model's dict, `model.init_extra`, with the server's own two keys laid over it: `prefill_8bit` and `prefill_attn_fp8`, §2). facts: `iface` (= 1), `world`, `vocab`, `verify_rows` (rows of one sequence in a verify step), `drafts` (most drafts a round, 0 = no drafter) + the model's keys. A world the binding does not build for (`model.WORLDS`) fails here | D |
 | `close()` | sync `s`, free the transport (RDMA proxy, QPs), NCCL, the GPU memory. Rank 0: `m.close()` (the others get `__close__`) then its own | M |
 | `fill(kind, ids, pos, slot, ss, nxt)` | a step without logits. kind PROMPT (a prompt chunk) or INJECT (forced tokens). `nxt`: [the token after the chunk] or [] — an engine whose drafter writes a row's state at once takes it (a checkpoint after the chunk then holds the drafter's state); others ignore it | M |
 | `step(kind, ids, pos, slot, ss, all_logits, rows)` → logits | a step with logits: device fp32 tensor [R, vocab] — every row (all_logits), else `rows` (step rows, any order) when not empty, else each sequence's last row. kind LAST / INJECT / DECODE / VERIFY (PROMPT: tests). Keeps each sequence's last row's draft source for `spec_begin` | M |
@@ -75,6 +75,19 @@ version `iface N+1`; optional calls (marked *opt*) and extra fact / stats keys a
 A binding may have more calls (its tests'); the server calls only the ones above. An engine without a drafter has no
 `draft_init` / `spec_*` (the server decodes plainly: `model.DRAFTS = 0`); an engine without P146 returns false from
 `ckpt_on`; without P125, false from `kv_on`.
+
+Test calls by convention (never called by the server; the common tools in engine/tests look for them with `hasattr`;
+a call that changes what a round drafts is made on every rank alike): `spec_rule(th, fixed, solo)` → [fixed, solo, t2,
+t3, …] — P684's rule (core/spec.h `SpecRule`) set and read back: `th` = the thresholds of drafts 2, 3, … (empty:
+kept), `fixed` / `solo` ≤ 0: kept (conc_prof.py `--variants th=… / fixed=N`; without the call such a variant stops
+with a message); `dfl_force(v)` — an engine with two drafters: −1 its chooser, 0 / 1 every sequence on the first / the
+second drafter (conc_prof.py `dfl=`; without it such a variant stops likewise); `hidden_hash(rows)` → a string, a hash
+of the last step's output hidden rows (e.g. 16 hex digits of FNV-1a 64 over its final-norm rows [rows][hidden] bf16) —
+pf_timeline.py prints it a chunk and compares its arms with the defaults (an arm that changes no bits prints the same
+hash; without the call it runs with no bit check). An engine with two drafters adds to `spec_stats`: `pick_rounds_<d>`,
+`pick_rows_<d>`, `pick_tokens_<d>` (the sequence-rounds that verified drafts, their rows and their tokens by drafter;
+conc_prof.py prints its `[pick]` line when it finds `pick_rounds_mtp`, and reads the `_mtp` / `_dflash` names),
+`pick_probes`, `pick_takeovers` (core/spec.h `SpecPick`).
 
 ### 1.3 Kinds
 
@@ -110,7 +123,7 @@ else decode; DECODE / VERIFY → decode). The server has no row threshold of its
 | file | what |
 |---|---|
 | `plus.toml` | names: short (C++ namespace, metric prefix), env prefix, project label, served name, checkpoint folder, image, container; *opt* stem (the public name stem: owned_by `<stem>-engine`, `.<stem>-download`, helper / dev containers, locks; default short); *opt* build_skip (common sources the build leaves out: ext.engine_sources, CMakeLists); tree only: common pin, overrides, omit |
-| `server/model.py` | NAME, MAX_CONTEXT, WORLDS (ranks the engine builds for; now (2,)), DRAFTS, DRAFTER, VERIFY_ROWS, PROB_DRAFTS, INIT_CALLS; `draft_args(S)` → draft_init's args; `init_extra(S)` → cfg.extra; memory: ENGINE_GIB, CHUNK_GIB, TOKEN_BYTES, SLOT_BYTES, MEM_GROUPS, `engine_gib(chunk, rank)`, NEED_MEM_GIB; downloads: VARIANTS, SHARED, WEIGHT_GLOBS; checks (checks/server_check.py): MEDIA, IMAGE_ROWS, *opt* MAX_MEDIA_TOKENS (server.max_media_tokens' default: a request's image / video tokens at most; none = no cap), THINK_OFF, REUSE_SHORT, *opt* ANSWER_FRAME (a plain answer's hidden framing tokens beside its text and end token; default 0); tests (engine/tests): PROMPTS_FALLBACK, DRAFT_PREFIXES, CHAT_THINKING, *opt* PATCH_FIXED (patch_screen.py: the patches it does not flip in-process, name → why; default none); *opt* SCREEN_DRAFTS (its c 1 / c 4 drafts a sequence); *opt* PROF_GROUPS ((group, (stage name prefix, …)), …: step_prof's group profile, engine/tests/group_prof.py — else a stage's group is its name up to the first `.`); *opt* LANES_ENV (the key after `XX_` of the prefill lanes variable step_prof `--lanes` sets; default PF_LANES); *opt* DRAFTS_RANGE (lo, hi): the drafts a round as a setting (serve.model.toml `[decode] drafts`, default DRAFTS; draft_args reads it); *opt* EXTRA_FILES (control.py: files from another repo beside the checkpoint — fetched and sha256-checked with it, mounted read-only at `<mount>/<file>`, named in `XX_<env>`, `<patch>` off on a node without it); *opt* `download_extra(S)` → [(repo, revision, file, dest relative to the checkpoint folder, sha256 or None)] (control.py: files a setting asks for inside the checkpoint folder, e.g. an option's adapter — `./start.sh download` fetches them in the image as it fetches the checkpoint, on the node(s) with its weight files (`cluster.weights_on`), sha256-checked (None: present is enough), kept when already there; [] = none, no line); *opt* `verify_note(S)` → the start line's words for how a round's drafts are verified (else P230 verify_cost or "every one verified"); *opt* `wrap(eng, rank, S)` → what each rank's engine calls go to (rank 0 through link.Mirror, the others replayed; made after init in the same order on every rank; forwards every other call to eng — e.g. a vision tower with its own collectives); *opt* MEM_FIELD (the /proc/meminfo field the start check reads and the engine's `mem_free` returns, when not MemFree — e.g. MemAvailable for an engine whose pool is sized by it: kvguard's lines, /health's key and the metric name follow it); *opt* `metrics(sched)` → more /metrics lines (the scheduler's counters under the model's own names, e.g. an earlier release's: `sched.kstats` drafter rounds by (sequences, deepest verified), `sched.ck_evicted`, the checkpoints) |
+| `server/model.py` | NAME, MAX_CONTEXT, WORLDS (a tuple: the worlds — rank counts, §3 — the engine builds for: (2,) for a pair engine — `cluster.world`'s default —, (4,) for an engine built for a ring of four; the server refuses to start on a `cluster.world` that is not in it, `./start.sh check` names it, and init fails), DRAFTS (drafts a round at most: the server sizes the round loop by it — cfg.draft.n, the logit rows slots × (DRAFTS + 1), the cache rows a round reserves — so an engine with two drafters gives the longer round's, e.g. GLM-5.3: 7 with its second drafter of block 8 beside a chain of 5), DRAFTER, VERIFY_ROWS, PROB_DRAFTS, INIT_CALLS; `draft_args(S)` → draft_init's args (read by the binding; by convention `th` = [t2, t3, …], `fixed`, `solo`: P684's rule, core/spec.h `SpecRule` — `XX_SPEC_TH` wins over `th` — and a second drafter's own knobs as a sub-dict under its name, e.g. GLM-5.3 `"dflash": {"fixed": n, "th": […]}`); `init_extra(S)` → cfg.extra; *opt* CKPT_ALIGN (default 1: none; the scheduler cuts a prompt at multiples of it — a chunk's end and a server.decode_chunk piece at the largest multiple not past the cut (kept as it is when none lies past the chunk's start), planned checkpoint points rounded down, and with P146 the prompt-end checkpoint at the largest multiple ≤ len − 1, the 1 … CKPT_ALIGN rows after it the LAST step — so a restored prefix and a fresh read split the same row groups; a read may still start at any position (a continued history) and a prompt ends anywhere: the engine still takes a call that starts or ends inside a group; e.g. GLM-5.3: 2, its prompt attention runs rows 2k, 2k + 1 as a pair); *opt* CHUNK_BIG (default 0: off; prompt chunks of up to this many rows in place of server.chunk, cut at CKPT_ALIGN like any chunk — a prompt chunk (`fill(PROMPT, …)`; without P146 a prompt's LAST step too) then carries more rows than init's `max_rows`, which stays max(server.chunk, logit rows): the engine runs such a chunk as one step when its memory allows, else as steps of server.chunk, the guaranteed size); *opt* PREFILL_8BIT (default (): none; the 8-bit prompt-chunk forms the engine has, a tuple of "int8" / "fp8" — what serve.toml `server.prefill_8bit` may be set to beside its default "off": a form the model does not list stops the start; the server hands the setting to init on every rank as cfg.extra["prefill_8bit"], a str, and the engine then runs its prompt chunks with 8-bit weights and activations of that form — "off", or no key as in the tests' init: as the weights are stored; lossy: the prompt's numbers — its KV, the first token — are not the stored format's, while the reply's tokens — decode, verify, drafts — are computed as before); *opt* PREFILL_ATTN_FP8 (default False; True lets serve.toml `server.prefill_attn_fp8` — default false — be set, else a true setting stops the start; handed to init as cfg.extra["prefill_attn_fp8"], a bool (a binding that reads cfg through engine/tests/bind/iface_bind.h gets every extra value as its str: "True" / "False"): the engine then runs its prompt chunks' attention over an FP8 KV cache with the query and the softmax weights as FP8 too; lossy as PREFILL_8BIT's forms, the reply's tokens as before; these two are the only keys the common serve.toml marks lossy — off there, the model's opt-in: it offers a form here and may make it its default in serve.model.toml, stating its measured loss and gain beside it, and the operator's layers override it as any key); memory: ENGINE_GIB, CHUNK_GIB, TOKEN_BYTES, SLOT_BYTES, MEM_GROUPS, `engine_gib(chunk, rank)`, NEED_MEM_GIB; downloads: VARIANTS, SHARED, WEIGHT_GLOBS; checks (checks/server_check.py): MEDIA, IMAGE_ROWS, *opt* MAX_MEDIA_TOKENS (server.max_media_tokens' default: a request's image / video tokens at most; none = no cap), THINK_OFF, REUSE_SHORT, *opt* ANSWER_FRAME (a plain answer's hidden framing tokens beside its text and end token; default 0); tests (engine/tests): PROMPTS_FALLBACK, DRAFT_PREFIXES, CHAT_THINKING, *opt* PATCH_FIXED (patch_screen.py: the patches it does not flip in-process, name → why; default none); *opt* SCREEN_DRAFTS (its c 1 / c 4 drafts a sequence); *opt* PROF_GROUPS ((group, (stage name prefix, …)), …: step_prof's group profile, engine/tests/group_prof.py — the first group with a matching prefix, `other` when none; a plan collective's stage name is `<op> coll`; without the hook a stage's group is its name up to the first `.`); *opt* LANES_ENV (the key after `XX_` of the prefill lanes variable step_prof `--lanes` sets; default PF_LANES); *opt* DRAFTS_RANGE (lo, hi): the drafts a round as a setting (serve.model.toml `[decode] drafts`, default DRAFTS; draft_args reads it); *opt* EXTRA_FILES (control.py: files from another repo beside the checkpoint — fetched and sha256-checked with it, mounted read-only at `<mount>/<file>`, named in `XX_<env>`, `<patch>` off on a node without it); *opt* `download_extra(S)` → [(repo, revision, file, dest relative to the checkpoint folder, sha256 or None)] (control.py: files a setting asks for inside the checkpoint folder, e.g. an option's adapter — `./start.sh download` fetches them in the image as it fetches the checkpoint, on the node(s) with its weight files (`cluster.weights_on`), sha256-checked (None: present is enough), kept when already there; [] = none, no line); *opt* `verify_note(S)` → the start line's words for how a round's drafts are verified (else P230 verify_cost or "every one verified"); *opt* `wrap(eng, rank, S)` → what each rank's engine calls go to (rank 0 through link.Mirror, the others replayed; made after init in the same order on every rank; forwards every other call to eng — e.g. a vision tower with its own collectives); *opt* MEM_FIELD (the /proc/meminfo field the start check reads and the engine's `mem_free` returns, when not MemFree — e.g. MemAvailable for an engine whose pool is sized by it: kvguard's lines, /health's key and the metric name follow it); *opt* `metrics(sched)` → more /metrics lines (the scheduler's counters under the model's own names, e.g. an earlier release's: `sched.kstats` drafter rounds by (sequences, deepest verified), `sched.ck_evicted`, the checkpoints) |
 | `server/media.py` | *opt*: image / video inputs (`Media.items(parts[, max_tokens])` — max_tokens when its signature names it: the request's cap, server.max_media_tokens, refused from the media's headers before decoding (chat.media_items; the HTTP front checks the expanded plan's rows in any case), `feed(eng, plan, c0, c1[, slot])` — slot when its signature names it); *opt* `release(item)`: an item whose prompt rows are all fed lets go of its payload (without it the frame's rule, scheduler._release: every attribute holding a buffer — numpy array, torch tensor, bytes — set to None; digests, grids and the plan's spans stay for prefix reuse); *opt* `idle(eng, budget_s)` → work left: the scheduler loop's gap, once a pass after its steps (e.g. a tower in slices on every rank through eng; feed finishes the rest); *opt* `place(eng, slot, plan)`: a request took the slot (its caches continued / restored / shared / reset), before its first chunk — plan = its prompt's media plan or None: the slot's media state set, or cleared for a prompt without media |
 | `server/chat_model.py` + `server/proto/` | the model's part of the common chat frame (`server/chat.py`, `proto/render.py`, `proto/stream.py`): template markers THINK, THINK_END, CALLS, CALLS_END, CALL, CALL_END, GRAMMAR, KNOWN_ROLES, KWARGS, MSG_STARTS; `prepare_message(m)`; EFFORT_LEVEL, EFFORT_DEFAULT, OFF_CLOSES_THINK, `template_vars(thinking, level)`, `tool_kwargs(body, kw)`; a `Parser` class of its own (*opt* a `stream=` argument: whether the reply streams; `feed(ids, final)` gets the finish reason as final — "length" for a reply cut off) or `parse_call(parser, body)` for the common BlockParser; `proto/` the template file (and its license). A protocol that is not a Jinja template (e.g. the checkpoint's own Python encoder): `Chat` (replaces the Jinja Chat: render → .reasoning, encode_chat, force_ids, encode / decode, template_kwargs, tok, eos, think_end, call / call_end, msg_start, defaults; *opt* think_open / think_other: a reply that opens its own blocks — the scheduler counts the thinking budget and loop guard only inside think_open's blocks, a think_other block ends the thinking; *opt* call_grammar(tools, named, one, auto) → an xgrammar structural tag of the reply's calls from the call's first token (force_ids' first; auto: one call the model opened, for tool_choice auto) and grammar_vocab() → (each token id's bytes, the end ids): P808 tool_grammar, with xgrammar in the image and the engine's `spec_mask`), with its own `normalize_messages` / `normalize_tools` and `TemplateError`; thinking_mode, Detok and Parser stay the frame's (the marker names above are still read by proto/render.py) |
 | `serve.model.toml` | the model's defaults over the common `serve.toml` (same keys keep their type; the model may add keys and sections) and its aliases of operator keys (`[alias]`: "old.key" = "new.key", read in serve.local.toml, the environment and --set; the new key may be a patch, "patches.<name>", for an old server switch that is a patch now). Order: serve.toml < serve.model.toml < serve.local.toml < env < --set |
@@ -132,8 +145,8 @@ its own world-2 assumptions until it lists more in `model.WORLDS`.
 
 ## 4. Transport (`engine/src/core/transport.h`)
 
-`Comm` (core/comm.h, `Comm(const Topo&, staging = 0)`; staging: P079's bf16 elements a call, 0 = 32 MiB) runs every
-collective either on NCCL or on a `Transport` (P001 rdma_ar on).
+`Comm` (core/comm.h, `Comm(const Topo&, staging = 0, channels = 1)`; staging: P079's bf16 elements a call, 0 = 32 MiB;
+channels: the ring's channels, below) runs every collective either on NCCL or on a `Transport` (P001 rdma_ar on).
 Its constructor picks: world 2 → `RdmaAR` (kernels/comm/rdma_ar.h, "pair": the pair's two rails, unchanged; NCCL as
 the patch-off path); world > 2 → `RingRdma` (`make_ring_transport`, kernels/comm/ring.{h,cu}, "ring") and **no NCCL**
 (the ranks across the ring have no cable, NCCL cannot connect them): P001 must be on (else the start stops), every
@@ -156,16 +169,94 @@ are in, limit `XX_BOOT_TIMEOUT_S` 900 s), then the ring's own bootstrap with the
   transport without it changes nothing) — all_gather's rows in world parts of ⌈M / world⌉ rows (the rows rank k owns,
   `Lanes::part`); a rank's pieces of part k's rows go to rank k only, so rank k's own rows end as all_gather leaves
   them and its other rows are not written (ring: P709's reduce-scatter post, placed; `Comm::exchange_rows`, the frame's
-  `PColl::xchg`).
+  `PColl::xchg`) · `all_to_all(pieces, np, M, s, bg)` *opt* (`has_all_to_all()`) · `all_reduce_add_norm(ArNorm, s)`
+  *opt* (`has_add_norm()`, `post_dst(PostDst*)`) — both below; the defaults answer false, so a transport without them
+  changes nothing.
 - Sums: fp32 adds in rank order, one rounding (bf16(fp32 sum)) — every rank the same bits; world 2 = today's
-  bf16(float(a) + float(b)). Gathers and puts move bytes unchanged.
+  bf16(float(a) + float(b)). Gathers and puts move bytes unchanged. None of the additions below changes a sum or a
+  byte: a reduce's adds are its ring's rank-order fp32 adds whatever the channels (the reduces stay on channel 0) and
+  in the nap form (the same posts, the same sum); `all_reduce_add_norm` gives the bits of `all_reduce_*` followed by
+  `add_rmsnorm`; `all_to_all`, `exchange_rows` and the gathers place bytes.
 - Buffers: 16-byte aligned; `max_elems()` bf16 elements a call (Comm splits larger ones); host staging / registered
   memory is the transport's own.
+- Row gathers with several pieces: a call takes np ≤ `kAgMaxPieces` (5) pieces (`AgPiece`: src, dst, src_ld, dst_ld,
+  off, stride, width — bytes) of the same M rows; a row's pieces travel packed as one row of W = Σ width bytes, so
+  several buffers' rows cost one call. The ring posts as many rows as its staging holds (a larger M: several posts); a
+  row wider than the staging, or an address / stride / offset / width that is no multiple of 16, goes through Comm's
+  scratch form (rows of W rounded up to 16 bytes, gathered in column chunks the staging holds, then copied to their
+  places — the same bytes). The frame (core/program): a `PColl::kGather` op's `pieces` fills at most `kAgMaxPieces`;
+  the SP gather after a run of SP ops takes one piece a buffer (width = its row bytes, this rank's part of the lane's
+  rows) and issues the buffers `kAgMaxPieces` a call — a sixth buffer starts a second call with its own ticket.
+- `Comm::all_to_all(pieces, np, M, s)` (+ `_async`) — the head-keyed exchange: np ≤ `kA2aMaxPieces` (4) pieces
+  (`A2aPiece`: src, dst, src_ld, src_k, dst_ld, dst_k, width — bytes) of rows [M]. This rank's rows for rank k, at
+  src + k·src_k + m·src_ld, land on rank k at dst + r·dst_k + m·dst_ld (r = the sending rank, on rank k's own dst):
+  rank k ends with every rank's part k (e.g. a position-split attention's partial results at the rank that owns the
+  heads); a rank's own part is copied src → dst too unless it is there already. Bytes moved, no arithmetic. The ring
+  has it: addresses, strides and widths multiples of 16, any M below 4 GiB a peer a call — one post when the world
+  parts fit its staging, else pipelined pieces; with P709 on at world 3 / 4 a part travels to its rank only, else as
+  all-exchange posts (more bytes on the links, the same result). World 2: Comm does it itself — a row gather of the
+  peer's part and a copy of the own part (an own part already in place is not supported there: the call stops).
+  World > 2 on a transport without it: the call stops.
+- `Comm::all_reduce_add_norm(ArNorm, s)` (+ `_async`, `part` given) — an all-reduce fused with the residual add and the
+  next RMSNorm. `ArNorm` (core/transport.h): rows m < M of H elements (H a multiple of 256, ≤ 8192; of 512 with y8),
+  leading dimensions in elements (y8: bytes), rows and addresses 16-byte aligned — `part` (this rank's partial rows,
+  fp32 or bf16 by `f32`), `res` → `res_out` (may be `res`; null: not written), `w`, `eps`, `y`, optional `y8` + `ys`
+  (both or neither), `rule`.
+  - S = the partials' sum in rank order (fp32 adds; bf16 partials: rounded to bf16 once — `all_reduce_bf16`'s bits;
+    fp32 partials: kept fp32 — `all_reduce_f32`'s); h = bf16(float(res) + S); y = the norm of h by `ArNorm::Rule`:
+    `kTwice` (the default) bf16(float(bf16(h · rstd)) · float(w)), rstd = 1 / sqrt(ss / H + eps) with IEEE division
+    and square root; `kOnce` bf16((h · rstd) · float(w)) in fp32, rstd = rsqrtf(ss / H + eps) — for a model whose own
+    norm rounds once. The rule is the model's numerics, not a patch. ss = Σ h² in a fixed order a row, whatever M
+    (batch-invariant).
+  - `y8` / `ys`: y also as the W8A8 operand of the next FP8-block GEMM — e4m3 a 1 × 128 group, fp32 scale amax / 448:
+    the bytes that GEMM's own activation quantization writes from y (a consumer, or a gather, takes them in place of
+    bf16 y).
+  - `add_rmsnorm(ArNorm, s)` (kernels/comm/ring.h, defined in ring.cu: a build that calls it builds that file): the
+    same add + norm without a collective — `part` = S itself (null: h = res) — and the same bits a row as the fused
+    call, so `all_reduce_*` + `add_rmsnorm` and the fused call are interchangeable (a model's patch picks: e.g.
+    GLM-5.3 P711).
+  - The ring has the fused call (one kernel); world 2: Comm runs the all-reduce on a copy, then `add_rmsnorm`.
+  - Posted partials (`part` null, when `Comm::post_dst(&d)` is true: the ring): a producer kernel writes this rank's
+    rows, packed [M][H], at `PostDst::at()` — the transport's send buffer of its next call — and no copy-in runs. The
+    producer runs on the call's stream after the transport's previous call and before this one, with no other
+    collective of that transport between them; Comm stops a posted call while an asynchronous ticket of the reduces'
+    channel is outstanding; the rows fit one call's staging (`PostDst::cap`); there is no `_async` form and none at
+    world 2.
+- Channels (world > 2; `Comm(topo, staging, 2)` — the model's choice, e.g. GLM-5.3's patch P714 comm2: core reads no
+  patch for it; world 2: one channel whatever is asked): a second ring (channel 1) with its own registered region,
+  queue pairs, sequence numbers, proxy thread and high-priority comm stream. Channel 1 carries every gather —
+  `all_gather_rows`, `exchange_rows`, the flat `all_gather_bf16` / `_f32`, `all_to_all`; channel 0 keeps the reduces —
+  `all_reduce_*`, `reduce_scatter_bf16`, `all_reduce_add_norm`, `barrier`. A gather then never waits in the FIFO
+  behind an unrelated reduce. Calls of one channel keep their issue order; between channels the caller orders by
+  joins (the frame joins a ticket before any call that touches its rows), and a plain call goes behind outstanding
+  tickets of its own channel only. With P709 on, channel 1's rails are the mirror of channel 0's — toward next the
+  last rail, toward prev rail 0: the two RDMA functions channel 0 leaves idle. A channel's one-kernel calls take at
+  most 24 blocks (48 / channels), so both channels' waiting grids can be resident at once. `Comm::channels()`;
+  tests: `Comm::route(1 | 2)`.
+- The nap form of large calls (`ring_nap(from_bytes)`, kernels/comm/ring.h; 0 = off, the default; a model's patch
+  calls it with its threshold, e.g. GLM-5.3 P715 with 1 MiB — common code reads no patch name; every ring of the
+  process, every rank the same value, changed only with no collective in flight): a reduce-scatter (with P709's
+  reduce-scatter post) or an all-gather whose post is at least from_bytes runs as a copy + post kernel, a one-warp
+  wait kernel (it polls the arrival flags, sleeping between polls, and rings the next piece's doorbell) and a sum /
+  placement kernel, in place of one kernel whose blocks stay on the SMs while the NIC moves the bytes — an op running
+  beside the call keeps those SMs. The posts, pieces, flags, sequence numbers and flow-control order are the
+  one-kernel form's: the same bytes and sums. Its copy / sum grid: `XX_RING_NAP_BLOCKS` (16, in 1024-thread units) ×
+  `XX_RING_NAP_THREADS` (1024). `all_to_all`, `exchange_rows`, the all-reduces and `all_reduce_add_norm` keep their
+  one-kernel forms.
 - Links (world > 2): the launcher (server/control.py `link_ring`, settings.py `ifaces` / `routes` / `ring_rails` /
   `ring_links`) lists every node's RDMA interfaces, takes a cable = the subnets two neighbours share (rail k = the k-th
   subnet at both ends), checks each route on its node, and passes each rank its `XX_LINKS`. Ring staging: 3 slots ×
   world × the call's bytes (Comm: 8 MiB, P079 32 MiB → world 4: 96 / 384 MiB of pinned host memory a rank). Proxy core:
   `XX_RING_CPU` (serve.toml `cluster.proxy_cpu`).
+- What the additions cost. A second channel: its own region, 3 slots × world × min(8 MiB, the first channel's bytes a
+  call) (`XX_RING2_STAGING_MB` overrides; world 4: + 96 MiB of pinned host memory a rank); a second proxy thread on
+  another core (`XX_RING_CPU2`, else the highest-capacity CPU that is not channel 0's); its bootstrap on port + 17
+  (the channel's own port = port + 16, + 1 as every ring). The launcher (server/control.py) counts both ring ports at
+  world > 2, whether or not the engine opens the second channel: `./start.sh check` (no server running) wants port + 1
+  and port + 17 free on every rank, and a stop looks for listeners on both among its leftovers. The nap form takes no
+  memory: a call is 3 launches (an all-gather) or 1 + 2 a piece (a reduce-scatter) in place of one.
+  `all_reduce_add_norm` and `all_to_all` use the ring's staging as any call does; world 2's `all_reduce_add_norm`
+  copies the partial rows into Comm's scratch buffer first.
 - N-way helpers for a model's position-split attention (core/split.h, host + device, unit-tested): `PosSplit` (block b
   on rank b % world, local rows packed; world 2 × 256 = GLM's MLA split), `lse_weights` / `lse_mix` / `lse_total`
   (partial results merged in rank order without FMA; world 2 = GLM's k_merge bits), `topk_key` (score desc, position

@@ -29,7 +29,8 @@ Engine calls: iface 1 (docs/iface.md) — prompt chunks fill(PROMPT), the bitwis
 the source rows step(DECODE) (the binding's kind table picks the kernels: e.g. GLM's decode kernels for ≤ 16 rows).
 
 --seqs 1,4,8,16 (concurrency, engine/tests/conc_prof.py): max(seqs) slots, each prefilled to --ctx, then draft rounds
-over the first B slots for each B (rounds, phases, parts, verify widths, the verify_ms table).
+over the first B slots for each B (rounds, phases, parts, verify widths, the verify_ms table); --content: several
+contents in one run (e.g. prose + code), --variants with fixed=N and a B / content scope, --turns: conc_prof.py.
 
 The group profile (engine/tests/group_prof.py: --steps / --verify / --prefill-at / --nsys; the modes above skipped):
   XX_TREE=<t> tools/tp2.sh prof python3 engine/tests/step_prof.py --ctx 64,9400 [--steps 32] [--verify 8 --vseqs 1,4]
@@ -62,6 +63,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--ctx", default="8192", help="prefill length (the group profile: several, e.g. 64,9400)")
 ap.add_argument("--rows", default=None, help="verify widths (default 1,2,4,6; the group profile: --verify)")
 ap.add_argument("--reps", type=int, default=8)
+ap.add_argument("--reps-at", default="", help="conc_prof (--seqs): the timed rounds of these B values, 'B=N,…' (others "
+                "--reps; default none)")
 ap.add_argument("--model", default=f"/models/{names.CKPT}")
 ap.add_argument("--table", default="/work/cache/table.tsv")
 ap.add_argument("--prompts", default="", help="prompts.json, or a json with prompt_ids (default: the first of "
@@ -84,8 +87,13 @@ ap.add_argument("--pool", type=float, default=-1.0, help="right after init: the 
 ap.add_argument("--no-draft", "--no-mtp", dest="no_draft", action="store_true",
                 help="no drafter (init without cfg.draft, no draft_init, no drafting line)")
 ap.add_argument("--seqs", default="", help="concurrency profile: B values (e.g. 1,4,8,16); the other modes are skipped")
-ap.add_argument("--variants", default="base=", help="--seqs: 'name=+patch,-patch;…' (each on top of the defaults)")
+ap.add_argument("--variants", default="base=", help="--seqs: 'name[@B,…,content,…]=+patch,-patch,fixed=N;…' (each on "
+                "top of the defaults; conc_prof.py)")
 ap.add_argument("--staged-variant", default="", help="--seqs: also the staged parts under this variant at the largest B")
+ap.add_argument("--content", default="", help="--seqs: the contents in turn, 'code' or name=FILE.json (request, filler), "
+                "e.g. prose=engine/tests/prose_prompt.json,code (default: the code request on doc_long; conc_prof.py)")
+ap.add_argument("--turns", type=int, default=0, help="--seqs: a B's variants in turns of this many rounds, round robin "
+                "(default 0: one variant after the other; conc_prof.py)")
 # the group profile (engine/tests/group_prof.py; its docstring)
 ap.add_argument("--steps", type=int, default=None, help="group profile: plain decode steps (run) a measurement, also the "
                 "--verify and --nsys repeats (default 32)")
@@ -117,6 +125,8 @@ def say(*x):
 
 
 a.ctxs = [int(x) for x in a.ctx.split(",") if x]
+if (a.content or a.turns) and not a.seqs:
+    raise SystemExit("--content / --turns: the concurrency profile's (with --seqs)")
 if a.steps is not None or a.verify or a.prefill_at or a.nsys:  # the group profile
     if a.rows is not None or a.ab or a.ab_env or a.pf or a.pf_ab or a.seqs:
         raise SystemExit("the group profile (--steps / --verify / --prefill-at / --nsys) takes --verify N, --pf-rows R, "

@@ -5,7 +5,7 @@
 #   ORPHAN        a node-side waiter or container of tools/agent.sh / tools/tp2.sh whose Mac caller is gone (it would
 #                 still run later, with nobody reading it)
 #   STALE LOCK    an extension build lock (<work>/dev/<name>/ext/<module>/lock) older than 15 min: an interrupted build
-#                 left it and the next build of that module waits forever
+#                 left it (the next build of that module removes it: engine/tests/ext.py) or a build runs that long
 #   TP2 run       started / finished clean / FAILED? (<work>/results/runs/tp2-*): clean = no failure line in either
 #                 rank's log and both ranks' containers exited 0 (the nodes' docker events: a script that stops with
 #                 a plain message, e.g. SystemExit, prints no failure line)
@@ -60,9 +60,11 @@ while true; do
       fi
       case "$l" in
         mem\ *) m=${l#mem }; [ "$m" -lt 5 ] && once "mem-$nd-$(date +%H%M)" "[watch] LOW MEMORY on $L: ${m} GiB available" ;;
-        lock\ *) once "lock-$nd-${l#lock }" "[watch] STALE LOCK on $L (> 15 min): ${l#lock } — its next build waits forever" ;;
+        lock\ *) once "lock-$nd-${l#lock }" "[watch] STALE LOCK on $L (> 15 min): ${l#lock } — a killed build's (the next build removes it) or a build that long" ;;
         window\ *) win=${l#window } ;;
-        *'|Exited'*|*'|Created'*|*'|Dead'*) once "left-$nd-${l%%|*}-${l#*|}" "[watch] LEFTOVER container on $L: $l" ;;
+        *'|Exited'*|*'|Created'*|*'|Dead'*)  # once per node, container, state word and exit code (not the age text)
+          st=${l#*|}; st=${st%%|*}; ec=""; [[ $st =~ \(([0-9-]+)\) ]] && ec=${BASH_REMATCH[1]}
+          once "left-$nd-${l%%|*}-${st%% *}-$ec" "[watch] LEFTOVER container on $L: $l" ;;
       esac
       if [[ $l == "$N_STEM-"*'|Up '* ]] && [[ $l != "$N_CONTAINER"* ]] && [[ $l =~ (hour|day) ]]; then
         once "long-$nd-${l%%|*}-$(date +%H)" "[watch] LONG RUN on $L: $l"

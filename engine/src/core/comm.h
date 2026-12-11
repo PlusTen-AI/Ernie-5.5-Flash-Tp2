@@ -37,13 +37,23 @@
 // ring's gather would not take as they are: the all-gather itself (every row — a superset). No patch is read here:
 // a caller picks the call (core/program PColl::xchg).
 //
+// P714 comm2 — two channels (Comm(…, channels 2), world > 2; the model's patch picks it): a second ring (its own
+// region, QPs, sequence numbers, proxy core and comm stream; staging min(8 MiB, the first's), XX_RING2_STAGING_MB) carries
+// every gather (all_gather_rows, exchange_rows, the flat all-gathers, all_to_all) while the first carries the reduces
+// (all-reduce, reduce-scatter, all_reduce_add_norm, barrier): a gather never waits in the FIFO behind an unrelated
+// reduce, and the second ring's P709 rails are the mirror of the first's (kernels/comm/ring.h) — the two RDMA functions
+// one ring leaves idle carry it. Every call's bytes and sums are as with one ring (the add order of a reduce is its
+// ring's, unchanged); calls of one channel keep their issue order; between channels the caller orders by joins (the
+// frame joins a ticket before any call that touches its rows). Each channel's grids within 24 blocks.
+//
 // XX_COMM_TRACE=<label> (measurement; read at every async issue, so a test switches it per window): a wall-time
 // timeline of the asynchronous collectives from timing events, no synchronization added — per call when s reaches it,
 // when the comm stream takes it and when it ends, per join the time s waits; mark() adds a point of s. Written at close
 // to XX_COMM_TRACE_FILE.rank<r> (TSV; events pre-created at start when that is set).
 //
 // XX_COMM_CALLS=<path> (diagnostics, read at start): every collective call as one line of <path>.rank<r>, written as
-// it is issued (line-buffered: complete up to a hang) — call number, kind (A F R G E X H Z; lowercase asynchronous),
+// it is issued (line-buffered: complete up to a hang) — call number, kind (A F R G E X H Z, T all_to_all, N
+// all_reduce_add_norm; lowercase asynchronous),
 // bytes, "c" while the stream is being captured (a graph's replays are not lines), the caller (symbol + offset, else
 // module + offset). Every rank must write the same lines but for the callers' addresses: diff the ranks' files to find
 // a call one rank issues and another does not (a collective sized or skipped by a rank-local value).
@@ -80,7 +90,9 @@ class Comm {
   // staging: P079 ar_staging's size — bf16 elements of one transport call with the patch on (its pinned staging; larger
   // calls are split in calls of this size), e.g. the model's largest all-reduce; 0: 32 MiB. Off: 8 MiB.
   // XX_RDMA_STAGING_MB overrides either
-  explicit Comm(const Topo& t, size_t staging = 0);
+  // channels (P714, world > 2; the caller's patch — core reads no patch for it): 2 = a second ring for the gathers
+  // (comm.h above); 1: one ring, as before
+  explicit Comm(const Topo& t, size_t staging = 0, int channels = 1);
   Comm(int rank, const std::string& head_ip, int port, size_t staging = 0);  // world 2 (Topo{2, rank, head_ip, port})
   ~Comm();
   int rank() const { return rank_; }
@@ -94,6 +106,16 @@ class Comm {
   // off + r·stride on every rank; 16-byte aligned). RDMA with P076, else NCCL (packed through a scratch buffer).
   void all_gather_rows(const AgPiece* p, int np, int M, cudaStream_t s);
   void exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s);  // P710 (above)
+  // The head-keyed exchange (core/transport.h A2aPiece, ≤ kA2aMaxPieces pieces, 16-byte aligned): rank k receives
+  // every rank's part k of rows [M]. World > 2: the ring's (kernels/comm/ring.h; any M — large calls in pipelined
+  // pieces); world 2: the peer's part as a row gather + this rank's own part copied. Bytes moved unchanged
+  void all_to_all(const A2aPiece* p, int np, int M, cudaStream_t s);
+  // The all-reduce of a.part fused with the residual add and the RMSNorm (core/transport.h ArNorm: the same bits as
+  // all_reduce_f32 / _bf16 of the partials followed by add_rmsnorm). a.part null: posted (the producer wrote this rank's
+  // rows at post_dst's at(); stream-ordered, no asynchronous ticket outstanding — else the call stops). World > 2: the
+  // ring's one kernel; world 2: the all-reduce on a copy, then add_rmsnorm (no posted form)
+  void all_reduce_add_norm(const ArNorm& a, cudaStream_t s);
+  bool post_dst(PostDst* d) const;  // posted partials possible now (the ring) → *d
   void barrier(cudaStream_t s);
 
   // P075 (above)
@@ -102,6 +124,8 @@ class Comm {
   int reduce_scatter_bf16_async(bf16* buf, size_t n, cudaStream_t s);
   int all_gather_rows_async(const AgPiece* p, int np, int M, cudaStream_t s);  // (RDMA: rdma_ar's bg path)
   int exchange_rows_async(const AgPiece* p, int np, int M, cudaStream_t s);    // P710
+  int all_to_all_async(const A2aPiece* p, int np, int M, cudaStream_t s);     // (bg: few CTAs beside compute)
+  int all_reduce_add_norm_async(const ArNorm& a, cudaStream_t s);             // a.part not null
   // P707 (above)
   void* zc_alloc(size_t bytes);
   bool zc_ok(const ZcPut* p, int np) const;
@@ -112,17 +136,25 @@ class Comm {
   void mark(const char* what, int i, cudaStream_t s);  // XX_COMM_TRACE (above); `what` a string literal
   bool rdma() const { return bool(rd_); }
   Transport* transport() const { return rd_.get(); }
+  int channels() const { return rd2_ ? 2 : 1; }  // P714
+  void route(int n);  // P714 tests (every rank alike, nothing outstanding): 1 = every call on channel 0 (as one ring), 2 = gathers on 1
   RdmaAR* rdma_ar() const { return dynamic_cast<RdmaAR*>(rd_.get()); }  // tests (tuning; world 2)
 
  private:
   static constexpr int kTickets = 64;
-  void issue(cudaStream_t s, const std::function<void(cudaStream_t)>& f, char kind = '?', size_t bytes = 0);  // plain: on s, or via the comm stream
-  int issue_async(cudaStream_t s, const std::function<void(cudaStream_t)>& f, char kind = '?', size_t bytes = 0);
+  // plain: on s, or via the channel's comm stream (ch: P714's channel, 0 = the reduces' and every call with one ring)
+  void issue(cudaStream_t s, const std::function<void(cudaStream_t)>& f, char kind = '?', size_t bytes = 0, int ch = 0);
+  int issue_async(cudaStream_t s, const std::function<void(cudaStream_t)>& f, char kind = '?', size_t bytes = 0,
+                  int ch = 0);
+  Transport* gx() const { return route_ == 2 && rd2_ ? rd2_.get() : rd_.get(); }  // the gathers' transport (P714)
+  int gch() const { return route_ == 2 && rd2_ ? 1 : 0; }                           // the gathers' channel
   void ar_bf16(bf16* buf, size_t n, cudaStream_t s);
   void ar_f32(float* buf, size_t n, cudaStream_t s);
   void rs_bf16(bf16* buf, size_t n, cudaStream_t s);
   void ag_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg = false);
   void xg_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg);  // P710: the ring's exchange, else ag_rows
+  void a2a(const A2aPiece* p, int np, int M, cudaStream_t s, bool bg);
+  void ar_norm(const ArNorm& a, cudaStream_t s);
   void ag_flat(const void* send, void* recv, size_t bytes, ncclDataType_t t, size_t n, cudaStream_t s);
   void ring_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg);  // world > 2 (comm.cc)
   void rendezvous(const std::string& head_ip, int port);                        // world > 2 bootstrap
@@ -130,10 +162,14 @@ class Comm {
   int rank_, world_ = 2;
   ncclComm_t nc_ = nullptr;
   std::unique_ptr<Transport> rd_;  // world 2: RdmaAR; world > 2: the ring
+  std::unique_ptr<Transport> rd2_;  // P714: the gathers' ring (channel 1; null: one ring)
   cudaStream_t cs_ = nullptr;
+  cudaStream_t cs2_ = nullptr;      // P714: channel 1's comm stream
+  int route_ = 1;                   // P714: 2 = gathers on channel 1
   cudaEvent_t ready_ = nullptr, done_[kTickets] = {};
   bool open_[kTickets] = {};
   int next_ = 0, n_open_ = 0;
+  int tch_[kTickets] = {}, n_ch_[2] = {};  // a ticket's channel, the tickets outstanding a channel (P714)
   void* scratch_ = nullptr;  // NCCL all_gather_rows: [world][M·W] packed rows (world > 2: ring_gather's)
   size_t scratch_bytes_ = 0;
   std::vector<void*> scratch_old_;  // outgrown scratch buffers, freed at close: a captured graph keeps its address

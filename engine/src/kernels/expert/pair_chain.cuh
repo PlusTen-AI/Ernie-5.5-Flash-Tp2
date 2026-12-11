@@ -2,14 +2,18 @@
 // pair tile's super-chunks (fmt_nvfp4 Pairs layout, two in flight) against NB n8 activation row tiles, every output an
 // fp32 MMA chain over all of K in k order, under a format policy:
 //   pair_chain     NVFP4 W4A16 (fmt_nvfp4 dq_pair → mma.m16n8k16 bf16); B = the rows in B-fragment order (bf16)
-//   pair_chain_a4  NVFP4 W4A4 (fmt_nvfp4_a4 mma kind::mxf4nvf4); B = the rows' e2m1 bytes + ue4m3 scales;
-//                  CS: the weight scales from the compressed (cs) layout, the same scale bytes reach the MMA
-//   quant_h16      the W4A4 gate/up epilogue's NVFP4 quantization of a 16-inter h block (the down input)
+//   pair_chain_a4  W4A4 (mma kind::mxf4nvf4), templated on the format Fm: FmNv4 = NVFP4 (fmt_nvfp4_a4, the default:
+//                  B = the rows' e2m1 bytes + ue4m3 scales; CS: the weight scales from the compressed (cs) layout, the
+//                  same scale bytes reach the MMA), FmMx4 = MXFP4 (fmt_mxfp4_a4: e8m0 per 32 k, 2176-B super-chunks,
+//                  each k64 step's MMA from C = 0 added with one fp32 add; CS: the compact scales, mxfp4a4::cs)
+//   quant_h16      the NVFP4 W4A4 gate/up epilogue's quantization of a 16-inter h block (the down input)
+//   quant_h32      the MXFP4 W4A4 one of a 32-inter h block (two pairs' tiles)
 // The engine's items around it pick the pair, the rows and the epilogue (SwiGLU, scales, combine).
 #pragma once
 #include "core/common.h"
 #include "kernels/expert/fmt_nvfp4.cuh"
 #include "kernels/expert/fmt_nvfp4_a4.cuh"
+#include "kernels/expert/fmt_mxfp4_a4.cuh"
 #include "kernels/moe_common/sync.cuh"
 
 namespace PLUS_NS::expert {
@@ -203,28 +207,130 @@ __device__ __forceinline__ void super_mma_a4(const Super& c, const BA4<NB>& b, f
     }
   }
 }
-template <int NB, int NSC, bool CS>
-__device__ __forceinline__ void pair_chain_a4(const uint8_t* W, PairCS& P, Super& c0, Super& c1,
+// ---- the A4 chain's format policies (pair_chain_a4's Fm): a super-chunk's size and load, its B operands, its MMAs -----
+// FmNv4  fmt_nvfp4_a4 (NVFP4 W4A4): the functions above — the chain's code and bits as before the template
+// FmMx4  fmt_mxfp4_a4 (MXFP4 W4A4): 2176-B super-chunks; the lane's 8-B scale load {step 0 word, step 1 word} of its
+//        scale row g + 8·(t & 1); B scales one word a super-chunk (K/32 a row: ssrc[n] + 4·sc), the step by BB = 2kk;
+//        each MMA from C = 0, added with __fadd_rn (fmt_mxfp4_a4.cuh mma_add: the documented fp32 order)
+struct FmNv4 {
+  static constexpr int kSuperB = nvfp4::kSuperB;
+  static __device__ __forceinline__ void load(Super& d, const uint8_t* p, int lane) { super_load(d, p, lane); }
+  static __device__ __forceinline__ void load_cs(Super& d, const PairCS& P, int sc, int lane) {
+    super_load_cs(d, P, sc, lane);
+  }
+  static __device__ __forceinline__ void scales_cs(Super& d, PairCS& P, int sc, int lane) {
+    super_scales_cs(d, P, sc, lane);
+  }
+  template <int NB>
+  static __device__ __forceinline__ void ldb(BA4<NB>& d, const uint8_t* const (&src)[NB],
+                                             const uint8_t* const (&ssrc)[NB], int sc, int lane) {
+    ldb_a4<NB>(d, src, ssrc, sc, lane);
+  }
+  template <int NB>
+  static __device__ __forceinline__ void mma(const Super& c, const BA4<NB>& b, float (&acc)[2][NB][4], int lane) {
+    super_mma_a4<NB>(c, b, acc, lane);
+  }
+};
+// fmt_mxfp4_a4 compact scales (mxfp4a4::cs): one pair's view — its code and nibble regions, this lane's scale row
+// (g + 8·(t & 1)); the header (the row's two bases, the pair's escape address) read at the first use
+struct PairMx4C {
+  const uint8_t *codes, *nib, *hdr, *esc;
+  uint32_t basew;
+  int row;
+  bool hv;
+};
+template <class F>  // F = mxfp4a4::Pairs
+__device__ __forceinline__ PairMx4C pair_mx4c(const uint8_t* blk, bool up, int pair, int lane) {
+  using C = mxfp4a4::cs::Layout<F>;
+  const int nsc = up ? F::kUpSC : F::kDnSC;
+  PairMx4C Q;
+  Q.codes = blk + (up ? C::kUC : C::kDC) + size_t(pair) * nsc * 2048;
+  Q.nib = blk + (up ? C::kUN : C::kDN) + size_t(pair) * nsc * 64;
+  Q.hdr = blk + (up ? C::kUH : C::kDH) + size_t(pair) * 48;
+  Q.esc = nullptr;
+  Q.basew = 0;
+  Q.row = (lane >> 2) + 8 * (lane & 1);
+  Q.hv = false;
+  return Q;
+}
+struct FmMx4 {
+  static constexpr int kSuperB = mxfp4a4::kSuperB;
+  static __device__ __forceinline__ void load(Super& d, const uint8_t* p, int lane) {
+#pragma unroll
+    for (int g = 0; g < 4; g++) d.w[g] = ld_stream(p + g * 512 + lane * 16);
+    d.s = ld_stream8(p + 2048 + 8 * ((lane >> 2) + 8 * (lane & 1)));
+  }
+  // compact scales: four 512-B code requests and the lane's 4-B nibble word (one 64-B request)
+  static __device__ __forceinline__ void load_cs(Super& d, const PairMx4C& P, int sc, int lane) {
+#pragma unroll
+    for (int g = 0; g < 4; g++) d.w[g] = ld_stream(P.codes + size_t(sc) * 2048 + g * 512 + lane * 16);
+    d.nw = ld_stream4(P.nib + size_t(sc) * 64 + 4 * P.row);
+  }
+  // the byte form's two scale words from the nibble word and the row's bases (an escaped pair: its bytes, dependent)
+  static __device__ __forceinline__ void scales_cs(Super& d, PairMx4C& P, int sc, int) {
+    if (!P.hv) {
+      P.basew = mxfp4a4::cs::base_word(__ldg(reinterpret_cast<const uint16_t*>(P.hdr) + P.row));
+      P.esc = reinterpret_cast<const uint8_t*>(__ldg(reinterpret_cast<const unsigned long long*>(P.hdr + 32)));
+      P.hv = true;
+    }
+    if (P.esc) {
+      d.s = ld_stream8(P.esc + size_t(sc) * 128 + 8 * P.row);
+      return;
+    }
+    d.s.x = mxfp4a4::cs::expand(d.nw, 0, P.basew);
+    d.s.y = mxfp4a4::cs::expand(d.nw, 1, P.basew);
+  }
+  template <int NB>
+  static __device__ __forceinline__ void ldb(BA4<NB>& d, const uint8_t* const (&src)[NB],
+                                             const uint8_t* const (&ssrc)[NB], int sc, int lane) {
+    const int t = lane & 3;
+#pragma unroll
+    for (int n = 0; n < NB; n++) {
+#pragma unroll
+      for (int kk = 0; kk < 2; kk++) {
+        const int j = 2 * sc + kk;
+        d.b[n][kk][0] = src[n] ? __ldcg(reinterpret_cast<const uint32_t*>(src[n] + 32 * j + 4 * t)) : 0u;
+        d.b[n][kk][1] = src[n] ? __ldcg(reinterpret_cast<const uint32_t*>(src[n] + 32 * j + 16 + 4 * t)) : 0u;
+      }
+      d.s[n][0] = d.s[n][1] = src[n] ? __ldcg(reinterpret_cast<const uint32_t*>(ssrc[n] + 4 * sc)) : 0u;
+    }
+  }
+  template <int NB>
+  static __device__ __forceinline__ void mma(const Super& c, const BA4<NB>& b, float (&acc)[2][NB][4], int) {
+#pragma unroll
+    for (int n = 0; n < NB; n++) {
+      mxfp4a4::mma_add<0, 0>(acc[0][n], c.w[0], b.b[n][0][0], b.b[n][0][1], c.s.x, b.s[n][0]);
+      mxfp4a4::mma_add<2, 0>(acc[1][n], c.w[1], b.b[n][0][0], b.b[n][0][1], c.s.x, b.s[n][0]);
+      mxfp4a4::mma_add<0, 2>(acc[0][n], c.w[2], b.b[n][1][0], b.b[n][1][1], c.s.y, b.s[n][1]);
+      mxfp4a4::mma_add<2, 2>(acc[1][n], c.w[3], b.b[n][1][0], b.b[n][1][1], c.s.y, b.s[n][1]);
+    }
+  }
+};
+// stream NSC super-chunks of a pair (two in flight, c0 / c1 loaded by the caller) against NB n8 rows of A4 activations
+// (src: codes, ssrc: scales) under format Fm; CS: the weight scales from the format's compact layout through the pair
+// view P (FmNv4: P1200's PairCS; FmMx4: PairMx4C) — the same scale bytes reach the MMAs
+template <int NB, int NSC, bool CS, class Fm = FmNv4, class PC>
+__device__ __forceinline__ void pair_chain_a4(const uint8_t* W, PC& P, Super& c0, Super& c1,
                                               const uint8_t* const (&src)[NB], const uint8_t* const (&ssrc)[NB], int lane,
                                               float (&acc)[2][NB][4]) {
   BA4<NB> b0, b1;
-  ldb_a4<NB>(b0, src, ssrc, 0, lane);
-  ldb_a4<NB>(b1, src, ssrc, 1, lane);
+  Fm::template ldb<NB>(b0, src, ssrc, 0, lane);
+  Fm::template ldb<NB>(b1, src, ssrc, 1, lane);
 #pragma unroll 1
   for (int sc = 0; sc < NSC; sc += 2) {
-    if constexpr (CS) super_scales_cs(c0, P, sc, lane);
-    super_mma_a4<NB>(c0, b0, acc, lane);
+    if constexpr (CS) Fm::scales_cs(c0, P, sc, lane);
+    Fm::template mma<NB>(c0, b0, acc, lane);
     if (sc + 2 < NSC) {
-      if constexpr (CS) super_load_cs(c0, P, sc + 2, lane);
-      else super_load(c0, W + size_t(sc + 2) * nvfp4::kSuperB, lane);
-      ldb_a4<NB>(b0, src, ssrc, sc + 2, lane);
+      if constexpr (CS) Fm::load_cs(c0, P, sc + 2, lane);
+      else Fm::load(c0, W + size_t(sc + 2) * Fm::kSuperB, lane);
+      Fm::template ldb<NB>(b0, src, ssrc, sc + 2, lane);
     }
-    if constexpr (CS) super_scales_cs(c1, P, sc + 1, lane);
-    super_mma_a4<NB>(c1, b1, acc, lane);
+    if constexpr (CS) Fm::scales_cs(c1, P, sc + 1, lane);
+    Fm::template mma<NB>(c1, b1, acc, lane);
     if (sc + 3 < NSC) {
-      if constexpr (CS) super_load_cs(c1, P, sc + 3, lane);
-      else super_load(c1, W + size_t(sc + 3) * nvfp4::kSuperB, lane);
-      ldb_a4<NB>(b1, src, ssrc, sc + 3, lane);
+      if constexpr (CS) Fm::load_cs(c1, P, sc + 3, lane);
+      else Fm::load(c1, W + size_t(sc + 3) * Fm::kSuperB, lane);
+      Fm::template ldb<NB>(b1, src, ssrc, sc + 3, lane);
     }
   }
 }
@@ -244,6 +350,30 @@ __device__ __forceinline__ void quant_h16(float v0, float v1, float gs, float rg
     hrow[8 * blk + (r >> 1)] = uint8_t(nvfp4a4::e2m1x2(v0, p0, os));
     hrow[8 * blk + 4 + (r >> 1)] = uint8_t(nvfp4a4::e2m1x2(v1, p1, os));
     if (r == 0) hsrow[blk] = uint8_t(sb);
+  }
+}
+// h of a 32-inter block (fmt_mxfp4_a4: one e8m0 group of the down input) from the two gate/up pair tiles that hold it:
+// lane (r, q) holds inter r (v0), r + 8 (v1) of the lower pair and r (w0), r + 8 (w1) of the upper one for one row —
+// group offsets r, 8 + r, 16 + r, 24 + r; the group maximum over the 8 r lanes, codes paired with lane r ^ 1 into bytes
+// (16 B a group: hrow + 16·grp, the scale hsrow[grp]); ok: the row exists (the shuffles run in every lane)
+__device__ __forceinline__ void quant_h32(float v0, float v1, float w0, float w1, int lane, bool ok, uint8_t* hrow,
+                                          uint8_t* hsrow, int grp) {
+  float am = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(w0), fabsf(w1)));
+  am = fmaxf(am, __shfl_xor_sync(~0u, am, 4));
+  am = fmaxf(am, __shfl_xor_sync(~0u, am, 8));
+  am = fmaxf(am, __shfl_xor_sync(~0u, am, 16));
+  float mul;
+  const uint32_t sb = mxfp4a4::scale_e8(am, mul);
+  const float p0 = __shfl_xor_sync(~0u, v0, 4), p1 = __shfl_xor_sync(~0u, v1, 4);
+  const float p2 = __shfl_xor_sync(~0u, w0, 4), p3 = __shfl_xor_sync(~0u, w1, 4);
+  const int r = lane >> 2;
+  if (ok && !(r & 1)) {
+    uint8_t* h = hrow + 16 * grp + (r >> 1);
+    h[0] = uint8_t(mxfp4a4::e2m1x2(v0, p0, mul));
+    h[4] = uint8_t(mxfp4a4::e2m1x2(v1, p1, mul));
+    h[8] = uint8_t(mxfp4a4::e2m1x2(w0, p2, mul));
+    h[12] = uint8_t(mxfp4a4::e2m1x2(w1, p3, mul));
+    if (r == 0) hsrow[grp] = uint8_t(sb);
   }
 }
 

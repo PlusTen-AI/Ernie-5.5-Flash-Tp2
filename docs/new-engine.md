@@ -101,6 +101,23 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   The group profile (`--steps / --verify / --prefill-at / --nsys` → `group_prof.py`): at each `--ctx 64,9400` plain decode
   steps through `run()` and B-sequence verify steps (`--verify 8 --vseqs 1,4`, `--ab-verify` patch sets), prefill chunks
   (`--prefill-at`, `--pf-rows`, `--lanes`, `--ab-pf`), wall and staged by stage group (`server/model.py` PROF_GROUPS).
+- `engine/tests/tpn_prof.py`: step_prof.py in the run's world (`tools/tpn.sh`: the ring; init with the world and
+  cables the launcher passes, each rank's tensor table `--world W`, `--pool G` the server's KV pool, `--prompts
+  FILE:KEY` one tree file's tokens on every rank, `--base-rows N`, `--dfl-check` with a second drafter, `--then <args>`
+  a second load in the same start): `tools/pair.sh ABCD tools/tpn.sh prof python3 engine/tests/tpn_prof.py --seqs 1,4`.
+- Timelines (where a step's wall goes; the engine's dev trace XX_COMM_TRACE / XX_OP_TRACE, nothing else changes; through
+  `tools/tpn.sh`, or `tools/tp2.sh`): `engine/tests/pf_timeline.py` — prefill chunks at `--pos` as served (KV pool,
+  drafter), host stamps, every RDMA port's tx sampled beside, patch / environment arms (`--ab-pf`, `--ab-env`) with a
+  hidden-row hash when the binding has `hidden_hash`, a longer-step arm (`--big-rows N --big-patch <the model's>`) →
+  `<out>/rank<R>.chunks.json`, `.link.tsv`, `comm.rank<R>`; `engine/tests/dec_timeline.py` — B×n verify steps graph /
+  eager / traced and the graph's node count → `rank<R>.steps.json`, `comm.rank<R>`. Read on any machine (no GPU):
+  `timeline_an.py <out>` (per rank and chunk: busy, idle by collective waited for, link overlap, per layer by kind —
+  `--kinds`, else the trace's op sets → `analysis.json`), `timeline_sum.py <out>` (medians per position and arm, each
+  arm's op ms against the defaults), `timeline_layer.py <out>/comm.rank<R> <window> <layer | kind>` (one layer's ops,
+  collectives and joins in time order).
+- `tools/sass_check.sh <objects | build folder>` (inside the build container, no GPU): `cuobjdump -sass` of every
+  kernel, lists the kernels with an `LDL.LU` reload (kernel and count; `--strict` fails on any) — look at a new or
+  changed kernel that shows up there before its first GPU start (`docs/ladder.md` day 1).
 - `tools/tune.py`: after the patch screen, the same-bit tile table of the model's shapes (synthetic data, no weights,
   one GPU): `models/<m>/engine/src/model/tune_table.h`, read by the build (P900); a shape without a row keeps the rule.
 - `engine/tests/lib_check.py`: the common kernel libraries vs a pinned common revision, bit for bit, no weights (one
@@ -170,3 +187,44 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   1 MP 60.1 → 53.0 ms) — the link floor stays above the FLOP floor.
 - Media: the common frame drops an item's payload after its last feed; a model whose feed reads earlier items again
   (Qwen: every picture's embeddings at the first chunk with image rows) keeps them with `media.release` (Qwen 1.5.0).
+- **Check what bounds speed before promising it (GLM-5.3 full, four nodes, 12-11).** For a large MoE model the
+  weight bytes bound both paths on GB10, not the MMA: prefill reads every expert once a chunk (a rank's 256 experts,
+  1.17 GiB a layer, ≈ 5.0 ms of the 8.4 ms call whatever the rows — loads-only 4.03 vs full 4.11 ms for gate‖up), and
+  decode reads a row's 8 experts in every layer (2.7 GiB a rank a row ≈ 9–11 ms a verify row). So a native 4-bit
+  format is not faster than a lower-bit coded one here, and a lower-bit one is not slower: the format buys precision
+  and memory, not speed. Before the plan: (bytes a rank a step) ÷ read bandwidth against (FLOPs a step) ÷ MMA peak,
+  for the prefill chunk and for one verify row; the share of the chunk that depends on the format at all (experts were
+  27 % of the chunk; attention, projections, indexer and the ring are the same work in any format); and the numbers an
+  existing engine already measured for the same model on the same nodes — say the expected ratio with its arithmetic.
+- **Estimates from counts were wrong five times in one day; knock out first.** A timing-only instance of the kernel
+  with the suspected cost removed (as separate compile-time instances) gives the most a change can win; build only
+  above a bar. Measured this way: the MoE combine's addressing could win 1.1–1.2 ms a layer (built: −0.78); the
+  FP8-block GEMMs are bound by cp.async staging into shared memory (staging alone = 88–93 % of the kernel; MMA-only
+  reaches the 203–206 TFLOPS peak; 96 B staged a QMMA caps them at 65–68 %), not by the promotion, barrier or store;
+  the prefill attention is 40 % MMA / 60 % the per-tile path, and on GB10 scalar work does not hide under MMAs
+  (taking turns on the tensor cores was slower).
+- **A wall-mode timeline before blind fixes.** The synchronized stage sums hide where the wall goes. Op marks
+  (`XX_OP_TRACE`) plus the collective trace (`XX_COMM_TRACE*`) give GPU busy / idle by cause without syncing; a
+  graph replay records nothing, so trace a decode step eagerly beside the graph-mode wall. nsys under the engine
+  container gave no report / lost its agent. Found with it: prefill idle = the whole-row MoE behind one FIFO comm
+  queue (fixed by a second ring channel + the wavefront order, not by splitting the MoE: a split reads the experts
+  again); a collective hidden under an op costs that op its grid's share of the SMs (0.33 of the overlap for a GEMM,
+  0.64 for the attention core) — a unit's gain does not arrive whole in the engine; decode's 256 byte-carrying
+  collectives a step are ≈ 26 µs each (≈ 14 µs local floor) and cannot be merged (a dependency chain).
+- **Ring at world 4:** a direction carries ≈ 11–12 GB/s whichever RDMA functions are used (the PCIe links bound it);
+  a second channel helps by ordering, not by bandwidth.
+- **Decode rounds need ≥ 96 rounds a variant.** The first ~30 rounds of a reply are easier text: 24 rounds right
+  after the prompt read 36–44 tok/s where 96 rounds read 26–34 on the same engine. Compare settings with `--turns`
+  in one run (`--variants th=…`, `dfl=…`).
+- **Toolchain:** on sm_121a ptxas can reload a spilled operand with `LDL.LU`; one kernel whose spilled MMA operand was
+  reloaded that way inside its K loop died on every SM with Xid 13. Not every `LDL.LU` is fatal (shipped builds have
+  them in 10 of 773 kernels and run), so it is a suspect to look at in a new or changed kernel, not a verdict: list
+  them with `tools/sass_check.sh` before a GPU start (variants as compile-time instances, not run-time arguments).
+  The build globs `kernels/*/*.cu`, `core/*.cc`, `model/*.cc`: an export from a tree where another agent's files are
+  half-written compiles them in — export from a commit (a worktree) for a run. A file added to a rank folder must
+  be skipped by the model's `tensor_table.py`. Launch long runs in the background: a foreground launcher was cut
+  when a message arrived.
+- **A merged run measures the one number its round was for.** The reference gate only when numerics changed (and
+  never with "stop on fail" while it has known-open checks), decode only when decode changed, one position, no
+  trace-off / trace-on pair; arms only where they decide a default, with an output hash a chunk (`hidden_hash`) as
+  the in-run bit check.

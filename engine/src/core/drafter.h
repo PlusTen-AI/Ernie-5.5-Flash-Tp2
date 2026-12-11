@@ -48,6 +48,7 @@
 #include "core/program.h"  // PComm
 #include "core/spec.h"
 #include "core/step.h"
+#include "kernels/dsk/dfl2.h"
 #include "kernels/dsk/dsk.h"
 #include "kernels/linear/linear.h"
 
@@ -55,7 +56,16 @@ namespace PLUS_NS {
 namespace dsk {
 
 enum class Backbone : int { kQwen3 = 0 };
-enum class Markov : int { kVanilla = 0 };
+// kSelector — DFlash2 (z-lab dflash/model.py DFlash2DraftModel; vLLM qwen3_dflash2.py, spec_decode/dflash2): no Markov
+// head. The target head on the block's draft rows → each rank's top candidates gathered and merged (kSelTop a row:
+// larger logit first, ties to the lower id; unary u = bf16 of the logit) → hp = hidden_projection(row) → scores
+// S[t][p][c] = bf16(u_c + bf16(Σ_r bf16(A[prev_p][r] · hp[r]) · B[c][r])) (A / B: the predecessor / successor codebook
+// rows, 4-bit tables) → one walk from the anchor: greedy — the largest S (ties: the lower token id); drawn —
+// softmax(S / T) over the candidates (temperature only), the q row (−inf off the candidates) kept for the accept.
+// With Config::conv_group the layers carry DFlash2's two-tap grouped dynamic convs (kernels/dsk/dfl2.h conv2): x =
+// norm(res) → coef = kernel_projection(x) → conv(x; side 0) → the sublayer → (its all-reduce) → conv(·; side 1) → the
+// residual add, around the attention and around the MLP; context rows pass no conv.
+enum class Markov : int { kVanilla = 0, kSelector = 1 };
 
 // the drafter's shape (the checkpoint's config.json; the model checks it)
 struct Config {
@@ -75,6 +85,12 @@ struct Config {
   // min_p too. The accept rule uses the q the drafts were drawn from either way (Spec::qd)
   bool draw_trunc = false;
   float eps = 1e-6f, theta = 1e6f;
+  // DFlash2 (all off: the drafter above)
+  int conv_group = 0;        // > 0: two-tap grouped dynamic convs around every layer's attention and MLP — channels a
+                             // group (kernel_projection: hidden → 4 · hidden / conv_group = [side][tap][group])
+  int sel_topk = 0;          // kSelector: candidates a draft position (kernels/dsk/dfl2.h kSelTop); mrank = its rank
+  bool row_window = false;   // non-causal + window: row j's first key is p + j − window + 1 (the maker's mask |kp −
+                             // (p + j)| < window), in place of the anchor's p − window + 1
 };
 
 // a checkpoint tensor (host bytes, whole): BF16 / F32 as stored, or NVFP4 — codes [n][k / 2] (OCP order: element 2j the
@@ -109,6 +125,8 @@ struct Switches {
   bool agree = false;    // P3110 draft_agree (world > 1): every rank takes rank 0's drafts / q probabilities / conf
   bool ctx_pin = false;  // P3109 dsp_ctx_pin: ctx()'s row metadata as one pinned copy, no host wait
   bool adapt = false;    // P684 spec_adapt: SpecRule cuts a sampled sequence's drafts (calls of ≤ rule.solo)
+  // P684's rule for this drafter (null: Spec::rule) — an engine with two drafters gives each its own thresholds
+  const SpecRule* rule = nullptr;
 };
 
 class Drafter {
@@ -121,6 +139,9 @@ class Drafter {
     int ctx_rows = 8192;    // rows a ctx call at most
     bool k_fp8 = true;      // cache K e4m3 unit scale (else bf16)
     bool v_fp8 = false;     // cache V e4m3 unit scale (else bf16) — only when V fits ±448 (kernels/dsk/dsk.h)
+    // the Source's rank-split tensors (q / k / v rows, o / down columns, gate / up rows, fc rows, markov_w2 rows) are
+    // this rank's cuts already — a rank part file; false: whole tensors, cut here
+    bool pre_cut = false;
   };
   Drafter() = default;
   ~Drafter();
@@ -160,11 +181,23 @@ class Drafter {
   const bf16* dbg_z(int i, int b) const { return zh_ + (size_t(i) * B_ + b) * Vp_; }
   const bf16* dbg_h() const { return h_; }
   const float* dbg_base() const { return base_; }
+  // tests (kSelector), the last draft call, by block row m = b · block + j (draft t of b: j = 1 + t): the merged
+  // candidates' ids / unary [block · B][kSelTop] · the hidden_projection rows [block · B][mrank] · the scores
+  // [B · drafts][kSelTop][kSelTop] (row p: the predecessor's slot among draft t − 1's candidates; t = 0: any p)
+  const int* dbg_ids() const { return ids_; }
+  const float* dbg_x() const { return ux_; }
+  const bf16* dbg_hp() const { return hpr_; }
+  const float* dbg_S() const { return S_; }
+  // the weights' bytes by part (the load line prints them): 0 linears + norms · 1 the convs (kernel_projection,
+  // base_kernel) · 2 the selector / Markov head
+  double part_gib(int part) const { return part >= 0 && part < 3 ? pbytes_[part] / 1073741824.0 : 0.0; }
 
  private:
   struct Layer {
     Lin q, k, v, o, gu, down;
     bf16 *in_ln = nullptr, *post_ln = nullptr, *qn = nullptr, *kn = nullptr;
+    Lin ca, cm;                            // conv_group: the attention / MLP conv's kernel_projection (whole)
+    bf16 *cab = nullptr, *cmb = nullptr;   // … and base_kernel [side 2][tap 2][hidden]
   };
   Config C_;
   Hooks hk_;
@@ -202,6 +235,18 @@ class Drafter {
   // P3110: a sequence's drafts ‖ q probabilities ‖ conf (64 B each: ≤ 16 drafts), this rank's rows then [slots][world]
   static constexpr int kAgreeRow = 192;
   uint8_t* agree_ = nullptr;
+  // DFlash2: conv rows / coefficients; the selector's projection, 4-bit codebooks and per-call buffers
+  bool pre_ = false;
+  double pbytes_[4] = {0, 0, 0, 0};
+  bf16 *cv_ = nullptr, *coef_ = nullptr, *hpr_ = nullptr, *prow_ = nullptr, *srow_ = nullptr;
+  Lin hp_;
+  uint8_t *pcc_ = nullptr, *pcs_ = nullptr, *scc_ = nullptr, *scs_ = nullptr;
+  float pcg_ = 1.f, scg_ = 1.f;
+  SparseCand* rec_ = nullptr;
+  Cand *cpk_ = nullptr, *call_ = nullptr;
+  int *ids_ = nullptr, *pidx_ = nullptr, *sidx_ = nullptr, *old_ = nullptr;
+  float *ux_ = nullptr, *S_ = nullptr;
+  void selector(int B, bool drawn, bool pdl, Spec* sp, cudaStream_t s);
   void ar(bf16* x, size_t n, cudaStream_t s);
   void lin(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);  // NVFP4 in ≤ 64-row passes
   void forward(int B, int hmax, bool drawn, bool pdl, bool agree, Spec* sp, cudaStream_t s);

@@ -134,7 +134,8 @@ class Run:
     """one engine (or rank 0 of a mirrored world) + KvGuard + Scheduler running on its own thread"""
 
     def __init__(self, slots=2, ctx=8192, chunk=256, block=0, copy=False, pool_gib=1.0, checkpoints=16, every=1024,
-                 reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0):
+                 reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
+                 align=1, big=0):
         self.eng = eng or FakeEngine("rank0")
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -148,7 +149,7 @@ class Run:
         self.kv.poll_s = poll_s
         self.s = Scheduler(m, [EOS], slots, ctx, chunk, think_end=THINK_END, loop_guard=True, block=block, kv=self.kv,
                            checkpoints=checkpoints, checkpoint_every=every, copy=copy, copy_rows=64, copy_match=8,
-                           decode_chunk=decode_chunk, msg_start=(MSG,))
+                           decode_chunk=decode_chunk, msg_start=(MSG,), ckpt_align=align, chunk_big=big)
         self.t = threading.Thread(target=self.s.run, daemon=True, name="sched")
         self.t.start()
 
@@ -937,7 +938,57 @@ def scene_noreclaim():
         R.stop()
 
 
-SCENES = {"same": scene_same, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
+def scene_align():
+    """server/model.py CKPT_ALIGN = 2 (GLM-5.3's prefill row pairs): every prompt cut — chunk ends, the prompt-end
+    checkpoint before the last rows, planned points — at an even position; the same tokens as without it"""
+    P1 = chat(1001, 41)                      # odd length: the prompt-end point is the even one below len − 1
+    P2 = chat(777, 42)
+    got = {}
+    for A in (1, 2):
+        R = Run(slots=2, chunk=256, every=256, checkpoints=16, align=A)
+        c1 = R.ask(P1, 30).wait()
+        c2 = R.ask(P2, 30).wait()
+        nxt = P1 + c1.out + chat(301, 43, 1)  # a next turn on the same slot, then an edited one (a checkpoint below)
+        c3 = R.ask(nxt, 20).wait()
+        c4 = R.ask(nxt[:len(nxt) - 150] + chat(91, 44, 1), 20).wait()
+        R.stop()
+        got[A] = [c.out for c in (c1, c2, c3, c4)]
+        if A == 2:
+            fills = [a for a in R.calls("fill") if a[0] == iface.PROMPT]  # (INJECT fills: decode-kind rows)
+            check(fills, "align: no prompt chunks ran")
+            for kind, ids, pos, slot, ss, nxt_ in fills:
+                check((pos[-1] + 1) % 2 == 0, f"align: a prompt chunk ends at odd {pos[-1] + 1} (start {pos[0]})")
+            lasts = [a for n, a in R.eng.log if n in ("step", "run") and a[0] == iface.LAST]
+            for a in lasts:
+                check(len(a[1]) <= 2, f"align: a prompt's last step of {len(a[1])} rows (at {a[2][0]})")
+            check(c3.r.reuse == "continued" and c4.r.reuse == "via checkpoint",
+                  f"align: reuse {c3.r.reuse} / {c4.r.reuse}")
+    for i in range(4):
+        check(got[1][i] == got[2][i], f"align: request {i} tokens differ from CKPT_ALIGN 1 at {diff(got[1][i], got[2][i])}")
+
+
+def scene_big():
+    """server/model.py CHUNK_BIG (an engine that takes bigger prompt steps when it can): prompt chunks of up to
+    CHUNK_BIG rows, cut at CKPT_ALIGN, the same tokens and reuse as server.chunk alone"""
+    P1 = chat(1501, 51)
+    got = {}
+    for big in (0, 512):
+        R = Run(slots=2, chunk=256, every=256, checkpoints=16, align=2, big=big)
+        c1 = R.ask(P1, 30).wait()
+        nxt = P1 + c1.out + chat(901, 52, 1)
+        c2 = R.ask(nxt, 20).wait()
+        R.stop()
+        got[big] = [c1.out, c2.out]
+        fills = [a for a in R.calls("fill") if a[0] == iface.PROMPT]
+        top = max(len(a[1]) for a in fills)
+        check(top == (big or 256), f"big {big}: the largest prompt chunk {top} rows")
+        check(all((a[2][-1] + 1) % 2 == 0 for a in fills), f"big {big}: a prompt chunk ends at an odd position")
+        check(c2.r.reuse == "continued", f"big {big}: reuse {c2.r.reuse}")
+    for i in range(2):
+        check(got[0][i] == got[512][i], f"big: request {i} tokens differ from CHUNK_BIG 0 at {diff(got[0][i], got[512][i])}")
+
+
+SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "sse": scene_sse, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim}

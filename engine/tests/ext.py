@@ -1,7 +1,8 @@
 """Build/load test bindings: one torch extension per kernel family (tests/bind/<family>.cpp + engine/src/kernels/<family>.cu
 [+ extra sources]). Built inside the dev container; cache in /work/cache/ext (project). Compiler noise goes to the build log.
 Rebuilds follow what each object's compile read (ninja's deps log: -MMD / nvcc -MD); a file whose content changed since
-the last build gets the current time first, since the copies keep the Mac's times (_changed)."""
+the last build gets the current time first, since the copies keep the Mac's times (_changed). A build holds an flock
+beside torch's lock file, so the lock a killed build left is removed by the next build (_build_lock)."""
 import contextlib
 import io
 import os
@@ -59,6 +60,41 @@ def after_init(E, M, draft=True):
     if draft and M.DRAFTS:
         return E.draft_init(M.DRAFTER, M.draft_args(None))
     return None
+
+
+def run_world():
+    """(world, links) of the run a test is started in: 1 + the workers' addresses its launcher passes (XX_PEER_IPS —
+    tools/tpn.sh, server/control.py pair) and this rank's cables (XX_LINKS, world > 2); else (2, "") — tools/tp2.sh
+    passes neither."""
+    peers = [x for x in os.environ.get(nm.env("PEER_IPS"), "").split(",") if x]
+    return (len(peers) + 1 if peers else 2), os.environ.get(nm.env("LINKS"), "")
+
+
+def rank_table(model, rank, world, tag="test"):
+    """This rank's tensor table of `model` as server/control.py makes it (tools/tensor_table.py, --world W when W > 2;
+    each rank from the checkpoint folder on its own node) → /tmp/<short>-<tag>-table-<rank>.tsv (its path)."""
+    import subprocess
+    out = f"/tmp/{nm.SHORT}-{tag}-table-{rank}.tsv"
+    subprocess.run([sys.executable, os.path.join(os.path.dirname(ROOT), "tools", "tensor_table.py"), model, out] +
+                   (["--world", str(world)] if world > 2 else []), check=True, stdout=subprocess.DEVNULL)
+    return out
+
+
+def doc_tokens(spec=""):
+    """doc_long's token ids: 'FILE:KEY' = that key's list in a json file (a path relative to the tree root, or absolute
+    — a tree file gives every rank the same tokens, e.g. a model's engine/tests/<prompts>.json:<key>), else
+    prompts(spec)'s doc_long (tools/ref's prompts.json, or a file with prompt_ids)."""
+    import json
+    path, _, key = spec.rpartition(":")
+    if path and key:
+        p = path if os.path.isabs(path) else os.path.join(os.path.dirname(ROOT), path)
+        if os.path.isfile(p):
+            with open(p) as f:
+                d = json.load(f)
+            if key not in d:
+                raise SystemExit(f"{path}: no key {key}")
+            return d[key]
+    return prompts(spec, ("doc_long",))[0]
 
 
 def ref_path(path="", name="prompts.json"):
@@ -157,6 +193,26 @@ def stale(family, sources=()):
     return "sources changed" if _changed(family, _inputs(family, sources))[0] else None
 
 
+@contextlib.contextmanager
+def _build_lock(family):
+    """torch's build lock is a plain file (<cache>/<family>/lock, its FileBaton: made by the builder, removed when the
+    build ends), so a builder killed in the middle (a stopped launcher) leaves it and every later build of the module
+    waits for it forever. Every build here holds an flock on <cache>/<family>/build.flock around torch's (the kernel
+    drops an flock with its process, a killed one too; the containers of one node share the cache folder): a torch
+    lock found under this flock has no living builder — it is removed with one line and the build goes on. Two builds
+    of one cache still run one after the other, as with torch's lock alone."""
+    import fcntl
+    d = os.path.join(CACHE, family)
+    with open(os.path.join(d, "build.flock"), "a") as fl:
+        fcntl.flock(fl, fcntl.LOCK_EX)
+        lk = os.path.join(d, "lock")
+        if os.path.exists(lk):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(lk)
+            print(f"[build] {family}: the lock of an interrupted build removed ({lk})", flush=True)
+        yield
+
+
 def load(family, sources=(), log=None, ldflags=()):
     """family: name of tests/bind/<family>.cpp; sources: engine-relative paths (e.g. 'src/kernels/hc.cu')."""
     if family in _mods:
@@ -168,7 +224,7 @@ def load(family, sources=(), log=None, ldflags=()):
         os.utime(f, None)
     buf = io.StringIO()
     try:
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        with _build_lock(family), contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
             m = cpp_extension.load(name=f"{nm.SHORT}_{family}", sources=srcs,
                                    extra_include_paths=[os.path.join(ROOT, "src")],
                                    extra_cflags=["-O3", "-std=c++17"] + NAMES, extra_cuda_cflags=FLAGS,

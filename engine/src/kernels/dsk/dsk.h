@@ -81,8 +81,10 @@ void qk_block(bf16* q, const bf16* k, const bf16* v, const Seq* seq, int B, int 
 // own key count
 size_t attn_ws(int B, int kvh, int rows);
 int attn_chunks(int hmax, int block, int window);
+// row_window (non-causal with a window only; DFlash2 — z-lab's mask |kp − (p + j)| < window): row j's lo is
+// max(0, p + j − window + 1), its own window bound, in place of the anchor's
 void attn(const bf16* q, int ldq, const Seq* seq, int B, int block, int grp, Caches c, int layer, bool causal,
-          int window, int hmax, void* ws, bf16* o, cudaStream_t s, bool pdl = false);
+          int window, int hmax, void* ws, bf16* o, cudaStream_t s, bool pdl = false, bool row_window = false);
 // out[m][i] = bf16(silu(gu[m][i]) · gu[m][n + i]) in fp32 (silu = x / (1 + expf(−x)), IEEE division), rows M
 void silu_mul(const bf16* gu, int M, int n, bf16* out, cudaStream_t s, bool pdl = false);
 

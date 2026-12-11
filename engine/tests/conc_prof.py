@@ -1,7 +1,8 @@
 """conc_prof.py — step_prof.py --seqs: draft rounds of B sequences at once, ms per round, per phase and per stage, and
 the verify step by width. Called from step_prof.py (its arguments):
   XX_TREE=<t> XX_GPU_LOCK=1 tools/tp2.sh conc python3 engine/tests/step_prof.py --seqs 1,4 [--ctx 8192] [--reps 8]
-      [--variants 'base=;x=-name'] [--staged-variant x]
+      [--variants 'base=;x=-name;d3@4,prose=fixed=3'] [--staged-variant x] [--content prose=<file.json>,code]
+      [--turns 4]
 max(seqs) slots, each prefilled to --ctx (a filler rotated per slot — --prompts' doc_long — + one thinking + code
 request rendered by the server's own template path, server/chat.py), the first token and drafts drawn with the serving
 sampling (generation_config.json, as the server's defaults); then for each B:
@@ -18,11 +19,31 @@ then, for each B, after all rounds (the slots rewound to their histories, nothin
   [table]  one line per (B, variant)
 Content matters: a repeated prompt drafts far better than real text — the filler only sets the context, the request
 decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
+--content C,…   the contents, each in turn in one run (every line of a content labelled <name>/…; without it: the one
+                unlabelled code content above): 'code' = the code request on doc_long; 'name=FILE' = FILE's json (a
+                path relative to the tree root, or absolute): "request" (the user message; none: the code request) and
+                "filler" (text, or a list of paragraphs joined by blank lines; tokenized here by the server's tokenizer;
+                none: doc_long). Each content: the slots reset and prefilled again, then its rounds and parts; the width
+                steps and [vcost] on the first content only.
+--variants      'name[@scope]=toggles;…', each on top of the defaults: toggles '+patch,-patch', 'th=a,b,…' (the stopping
+                thresholds of drafts 2, 3, … — the binding's spec_rule th, the built ones restored after) and 'fixed=N' (the
+                binding's spec_rule: core/spec.h SpecRule.fixed, the drafts a sequence in rounds of more than rule.solo
+                sequences and in greedy ones — P684); 'dfl=auto|mtp|dflash' (an engine with a second drafter: the
+                binding's dfl_force — its chooser, or every sequence on one drafter; with any dfl= variant the others
+                run auto; a [pick] line follows each [round] line: sequence-rounds, rows and tokens by drafter);
+                scope 'B,…,content,…' (numbers: B values, names: contents) — the
+                variant runs only there (e.g. 'base=;d3@4,prose=fixed=3': d3 only in prose's B 4 rounds).
+--reps-at B=N,… the timed rounds of those B values (others: --reps), e.g. '1=96' — one sequence's rounds vary more
+                (default: none)
+--turns K       a B's variants measured in turns of K rounds each, round robin until each has --reps (every turn after
+                one uncounted round: the drafts in hand were made under the variant before), so the variants read the
+                same stretch of the generation; 0 (default): one variant after the other.
 MODEL: server/model.py DRAFT_PREFIXES (the drafter's stage names), CHAT_THINKING (the request's thinking switch), the
 verify-kind step (the binding's verify(ids, pos, slot, seq_start) when it has one, else step(VERIFY, …): a step the
-engine schedules as a verify — P530). Engine calls: iface 1 (docs/iface.md)."""
+engine schedules as a verify — P530), spec_rule (fixed=N variants only). Engine calls: iface 1 (docs/iface.md)."""
 import collections
 import importlib.util
+import json
 import os
 import statistics
 import time
@@ -55,12 +76,40 @@ def floor_block():
     return m
 
 
-def request(model_dir):
-    """the thinking + code request as the server renders it (server/chat.py), and the serving sampling"""
+def request(model_dir, text=None, ch=None):
+    """a thinking request (default: the code one) as the server renders it (server/chat.py), and the serving sampling"""
+    if ch is None:
+        from chat import Chat
+        ch = Chat(model_dir)
+    ids = ch.encode_chat(ch.render([{"role": "user", "content": text or CODE}], thinking=CHAT_THINKING))
+    return ids, ch.defaults
+
+
+def contents(spec, model_dir, doc_long):
+    """--content → [(name, request ids, filler ids)] and the serving sampling; '' → one unlabelled content: the code
+    request on doc_long (the default)"""
     from chat import Chat
     ch = Chat(model_dir)
-    ids = ch.encode_chat(ch.render([{"role": "user", "content": CODE}], thinking=CHAT_THINKING))
-    return ids, ch.defaults
+    if not spec:
+        return [("", request(model_dir, ch=ch)[0], doc_long)], ch.defaults
+    out = []
+    for it in [x.strip() for x in spec.split(",") if x.strip()]:
+        name, _, path = it.partition("=")
+        name = name.strip()
+        if not name or any(c in name for c in "/@ ") or name.isdigit() or name in [x[0] for x in out]:
+            raise SystemExit(f"--content {it}: a name of its own (no '/', '@', space; not a number), then =FILE")
+        if not path:
+            if name != "code":
+                raise SystemExit(f"--content {it}: 'code' (the built-in request on doc_long) or {name}=FILE")
+            out.append((name, request(model_dir, ch=ch)[0], doc_long))
+            continue
+        with open(path if os.path.isabs(path) else os.path.join(ROOT, path)) as f:
+            j = json.load(f)
+        fl = j.get("filler")
+        if isinstance(fl, list):
+            fl = "\n\n".join(fl)
+        out.append((name, request(model_dir, j.get("request"), ch)[0], ch.encode(fl) if fl else doc_long))
+    return out, ch.defaults
 
 
 def toggles(spec):
@@ -71,6 +120,48 @@ def toggles(spec):
         if t:
             out.append((t.lstrip("+-"), not t.startswith("-")))
     return out
+
+
+DFL = {"auto": -1, "mtp": 0, "dflash": 1}  # 'dfl=': the binding's dfl_force (a second drafter's chooser / one drafter)
+
+
+def variants_of(spec):
+    """--variants 'name[@scope]=toggles;…' → [(name, scope set or None, patch toggles, fixed drafts or None, thresholds
+    or None, dfl_force value or None)] — 'th=a,b,…' takes the numbers after it (drafts 2, 3, …); 'dfl=auto|mtp|dflash'"""
+    out = []
+    for v in spec.split(";"):
+        if v.strip():
+            head, _, body = v.partition("=")
+            name, _, sc = head.strip().partition("@")
+            ts, th, in_th = [], None, False
+            for t in (x.strip() for x in body.split(",")):
+                if t.startswith("th="):
+                    th, in_th, t = [], True, t[len("th="):]
+                if in_th:
+                    try:
+                        th.append(float(t))
+                        continue
+                    except ValueError:
+                        in_th = False
+                ts.append(t)
+            fx = [int(t[len("fixed="):]) for t in ts if t.startswith("fixed=")]
+            df = [t[len("dfl="):] for t in ts if t.startswith("dfl=")]
+            if df and df[-1] not in DFL:
+                raise SystemExit(f"--variants {name.strip()}: dfl={df[-1]} (auto | mtp | dflash)")
+            out.append((name.strip(), {x.strip() for x in sc.split(",") if x.strip()} or None,
+                        toggles(",".join(t for t in ts if not t.startswith(("fixed=", "dfl=")))), fx[-1] if fx else None,
+                        th, DFL[df[-1]] if df else None))
+    return out
+
+
+def runs_at(var, B, lab):
+    """a variant's scope: the B values (numbers) and the contents (names) it runs at (none named: all)"""
+    sc = var[1]
+    if not sc:
+        return True
+    bs = {x for x in sc if x.isdigit()}
+    cs = sc - bs
+    return (not bs or str(B) in bs) and (not cs or lab in cs)
 
 
 def main(a, say):
@@ -89,45 +180,77 @@ def main(a, say):
     m1 = E.mem_free()
     say(f"[mem] {S} slots, ctx {a.ctx + CH}, logit_rows {LR} · MemFree GiB rank0/rank1 after load "
         f"{m0[0]:.1f}/{m0[1]:.1f} · after the init calls and draft_init {m1[0]:.1f}/{m1[1]:.1f}")
-    code, dflt = request(a.model)
+    d, = ext.prompts(a.prompts, ("doc_long",))
+    cont, dflt = contents(a.content, a.model, d)  # [(name, request ids, filler ids)]
     T = float(dflt.get("temperature", 1.0))
     tk = int(dflt.get("top_k", -1) or 0)
     tk = tk if tk > 0 else 0
     tp = float(dflt.get("top_p", 1.0))
-    d, = ext.prompts(a.prompts, ("doc_long",))
-    t0 = time.perf_counter()
-    for b in range(S):  # each slot its own filler (doc_long rotated) + the thinking + code request
-        r = (997 * b) % len(d)
-        fill = (d[r:] + d[:r]) * (a.ctx // len(d) + 2)
-        ids = fill[:max(0, a.ctx - len(code))] + code
-        n_all = len(ids)
-        E.reset(b)
-        for c0 in range(0, n_all, CH):
-            n = min(CH, n_all - c0)
-            if c0 + n < n_all:  # (as the server's prompt chunks: the token after it goes along)
-                E.fill(iface.PROMPT, ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], [ids[c0 + n]])
-            else:
-                E.step(iface.LAST, ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], False, [])
-        E.spec_begin(b, T, 1000 + b, 0, tk, tp, 0.0, 1.0, 0.0, 0.0, True)
-    E.sync()
-    m3 = E.mem_free()
-    say(f"[mem] after {S} × {a.ctx}-token prefills ({time.perf_counter() - t0:.0f} s; request {len(code)} tokens) "
-        f"{m3[0]:.1f}/{m3[1]:.1f} GiB · sampling T {T} top_k {tk} top_p {tp}")
-    variants = []
-    for v in a.variants.split(";"):
-        if v.strip():
-            name, _, spec = v.partition("=")
-            variants.append((name.strip(), toggles(spec)))
-    defaults = {}
-    for _, tg in variants:
-        for p, _on in tg:
-            defaults.setdefault(p, E.patch_on(p))
+    variants = variants_of(a.variants)
+    names_c = {x[0] for x in cont}
+    for var in variants:
+        bad = sorted(x for x in (var[1] or ()) if not x.isdigit() and x not in names_c)
+        if bad:
+            raise SystemExit(f"--variants {var[0]}: scope {','.join(bad)} names no --content")
+        if var[3] is not None and not 1 <= var[3] <= M.DRAFTS:
+            raise SystemExit(f"--variants {var[0]}: fixed={var[3]} (1 … {M.DRAFTS}: server/model.py DRAFTS)")
+    if a.staged_variant and a.staged_variant not in [v[0] for v in variants]:
+        raise SystemExit(f"--staged-variant {a.staged_variant}: not a --variants name")
+    if any(v[3] is not None or v[4] is not None for v in variants) and not hasattr(E, "spec_rule"):
+        raise SystemExit("--variants fixed=N / th=…: this engine's binding has no spec_rule (core/spec.h SpecRule)")
+    # the thresholds as built (drafts 2 …; only read when a variant sets them), restored before every variant
+    th0 = list(E.spec_rule([], 0, 0)[2:]) if any(v[4] is not None for v in variants) else None
+    # the drafts rule's fixed count as built (only read when a variant sets it: spec_rule → [fixed, solo, th …])
+    fixed0 = int(E.spec_rule([], 0, 0)[0]) if any(v[3] is not None for v in variants) else None
+    # dfl=: only when a variant names it (the binding's dfl_force; a variant without it runs the chooser, auto)
+    dfl_on = any(v[5] is not None for v in variants)
+    if dfl_on and not hasattr(E, "dfl_force"):
+        raise SystemExit("--variants dfl=…: this engine's binding has no dfl_force (no second drafter)")
+    BASE = ("", None, [], None, None, None)
 
-    def apply(tg):
+    def prefill(lab, code, d):
+        t0 = time.perf_counter()
+        for b in range(S):  # each slot its own filler (rotated) + the thinking request
+            r = (997 * b) % len(d)
+            fill = (d[r:] + d[:r]) * (a.ctx // len(d) + 2)
+            ids = fill[:max(0, a.ctx - len(code))] + code
+            n_all = len(ids)
+            E.reset(b)
+            for c0 in range(0, n_all, CH):
+                n = min(CH, n_all - c0)
+                if c0 + n < n_all:  # (as the server's prompt chunks: the token after it goes along)
+                    E.fill(iface.PROMPT, ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], [ids[c0 + n]])
+                else:
+                    E.step(iface.LAST, ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], False, [])
+            E.spec_begin(b, T, 1000 + b, 0, tk, tp, 0.0, 1.0, 0.0, 0.0, True)
+        fx["drafted"] = fx["now"]
+        E.sync()
+        m3 = E.mem_free()
+        say(f"[mem] after {S} × {a.ctx}-token prefills ({time.perf_counter() - t0:.0f} s; request {len(code)} tokens) "
+            f"{m3[0]:.1f}/{m3[1]:.1f} GiB · sampling T {T} top_k {tk} top_p {tp}" +
+            (f" · content {lab} (filler {len(d)} tokens)" if lab else ""))
+
+    defaults = {}
+    for var in variants:
+        for p, _on in var[2]:
+            defaults.setdefault(p, E.patch_on(p))
+    fx = {"now": fixed0, "drafted": fixed0}  # the fixed count in effect / the one the drafts in hand were made under
+
+    def apply(var):
         for p, w in defaults.items():
             E.patch(p, w)
-        for p, w in tg:
+        for p, w in var[2]:
             E.patch(p, w)
+        want = var[3] if var[3] is not None else fixed0
+        if want != fx["now"]:
+            E.spec_rule([], want, 0)
+            fx["now"] = want
+        if th0 is not None:  # (th=: the built thresholds, then the variant's)
+            E.spec_rule(th0, 0, 0)
+            if var[4]:
+                E.spec_rule(var[4], 0, 0)
+        if dfl_on:  # (dfl=: the variant's drafter mode, auto without one)
+            E.dfl_force(var[5] if var[5] is not None else -1)
 
     gen_toks = collections.defaultdict(list)  # slot → its emitted tokens (the width steps' tokens)
 
@@ -141,7 +264,42 @@ def main(a, say):
                 gen_toks[b].extend(toks)
                 if hist is not None:
                     hist[min(len(toks), NR)] += 1
+            fx["drafted"] = fx["now"]
         return ws
+
+    reps_at = {int(k): int(v) for k, v in (x.split("=") for x in getattr(a, "reps_at", "").split(",") if x.strip())}
+
+    def reps(B):  # the timed rounds of B sequences (--reps-at, else --reps)
+        return reps_at.get(B, a.reps)
+
+    def measure(sl, vs):
+        """the rounds of the slots sl under each variant of vs → [(name, walls, histogram, stats)]"""
+        if a.turns <= 0 or len(vs) < 2:  # one after the other
+            out = []
+            for var in vs:
+                apply(var)
+                rounds(sl, 6)  # warm (graphs captured)
+                E.spec_stats(True)
+                hist = [0] * (NR + 1)
+                ws = rounds(sl, reps(len(sl)), hist)
+                out.append((var[0], ws, hist, E.spec_stats(True)))
+            return out
+        acc = [(var, [], [0] * (NR + 1), {}, [reps(len(sl))]) for var in vs]
+        for var in vs:  # warm each (its graphs captured)
+            apply(var)
+            rounds(sl, 6)
+        while any(x[4][0] for x in acc):
+            for var, ws, hist, st, left in acc:
+                k = min(a.turns, left[0])
+                if k:
+                    apply(var)
+                    rounds(sl, 1)  # (its drafts were made under the variant before: not counted)
+                    E.spec_stats(True)
+                    ws += rounds(sl, k, hist)
+                    for key, x in E.spec_stats(True).items():
+                        st[key] = st.get(key, 0.0) + x
+                    left[0] -= k
+        return [(var[0], ws, hist, st) for var, ws, hist, st, _ in acc]
 
     def split(pr, n):
         """prof rows → (verify parts, drafting parts) by name, ms per call"""
@@ -164,6 +322,8 @@ def main(a, say):
                 " · ".join(f"{k} {x:.3f}" for k, x in v.items()))
 
     def staged(sl, n):
+        if fx["drafted"] != fx["now"]:  # the drafts in hand were made under another fixed count: one round first
+            rounds(sl, 1)
         E.sync_mode(2)
         E.prof()
         E.spec_stats(True)
@@ -175,55 +335,6 @@ def main(a, say):
         v, dr = split(pr, n)
         return v, dr, st["rows"] / n
 
-    table, phases = [], {}
-    for B in seqs:
-        sl = list(range(B))
-        for name, tg in variants:
-            apply(tg)
-            rounds(sl, 6)  # warm (graphs captured)
-            E.spec_stats(True)
-            hist = [0] * (NR + 1)
-            ws = rounds(sl, a.reps, hist)
-            st = E.spec_stats(True)
-            R = st["rounds"]
-            tok = st["emitted"] / st["seqs"]
-            rm, mean = statistics.median(ws), statistics.mean(ws)
-            row = dict(B=B, var=name, rows=st["rows"] / R, wall=rm, mean=mean, verify=st["ms_verify"] / R,
-                       accept=st["ms_accept"] / R, commit=st["ms_commit"] / R, draft=st["ms_draft"] / R, tok=tok,
-                       tps=B * tok / mean * 1e3, acc=st["accepted"] / max(1, st["verified"]))
-            table.append(row)
-            if name == variants[0][0]:
-                phases[B] = row
-            say(f"[round] B {B} {name}: rows/round {row['rows']:.1f} · round wall median {rm:.2f} mean {mean:.2f} ms "
-                f"(verify {row['verify']:.2f} · accept {row['accept']:.2f} · commit {row['commit']:.2f} · draft "
-                f"{row['draft']:.2f}) · tokens/round/seq {tok:.2f} (drafts accepted {row['acc']:.3f}; emitted 1…{NR}: "
-                f"{'/'.join(str(x) for x in hist[1:])}) · {row['tps']:.1f} tok/s (all {B}) · walls "
-                f"{'/'.join(f'{x:.0f}' for x in ws)}")
-        apply([])
-        for lbl, tg in [("defaults", [])] + ([(a.staged_variant, dict(variants)[a.staged_variant])]
-                                              if a.staged_variant and B == S else []):
-            apply(tg)
-            v, dr, rows = staged(sl, 3)
-            say(parts_line(B, lbl, rows, v))
-            say(f"[parts] B {B} {lbl} drafting (synchronized, sum {sum(dr.values()):.2f} ms): " +
-                " · ".join(f"{k} {x:.3f}" for k, x in dr.items()))
-            apply([])
-    # verify-kind steps by width (after every round: the slots stay at their histories, nothing is committed)
-    hs = [E.history(b) for b in range(S)]
-    # (the binding's verify(ids, pos, slot, seq_start) when it has one, else step(VERIFY): a step the engine schedules
-    # as a verify — P530)
-    vstep = E.verify if hasattr(E, "verify") else (lambda i, p, s, ss: E.step(iface.VERIFY, i, p, s, ss, True, []))
-
-    def verify(slots, n):
-        toks = [gen_toks[b][-NR:] if len(gen_toks[b]) >= NR else [1000 + 37 * b + j for j in range(NR)] for b in slots]
-
-        def f():
-            for b in slots:
-                E.set_history(b, hs[b])
-            vstep(sum((toks[i][:n] for i in range(len(slots))), []),
-                  sum((list(range(hs[b], hs[b] + n)) for b in slots), []), slots, [n * i for i in range(len(slots) + 1)])
-        return f
-
     def wall(f, n):
         ws = []
         for _ in range(n):
@@ -234,27 +345,89 @@ def main(a, say):
             ws.append((time.perf_counter() - t) * 1e3)
         return statistics.median(ws)
 
-    vms = {}  # B → {total rows R: ms}
-    for B in seqs:
-        sl = list(range(B))
-        line = []
-        for n in range(1, NR + 1):
-            f = verify(sl, n)
-            f()
-            f()  # (a new shape: eager, captured, replayed)
-            w = wall(f, a.reps)
-            E.sync_mode(2)
-            E.prof()
-            for _ in range(2):
+    def widths(lab, L):
+        """verify-kind steps by width (after every round of the content: the slots stay at their histories, nothing
+        is committed) → vms"""
+        hs = [E.history(b) for b in range(S)]
+        # (the binding's verify(ids, pos, slot, seq_start) when it has one, else step(VERIFY): a step the engine
+        # schedules as a verify — P530)
+        vstep = E.verify if hasattr(E, "verify") else (lambda i, p, s, ss: E.step(iface.VERIFY, i, p, s, ss, True, []))
+
+        def verify(slots, n):
+            toks = [gen_toks[b][-NR:] if len(gen_toks[b]) >= NR else [1000 + 37 * b + j for j in range(NR)]
+                    for b in slots]
+
+            def f():
+                for b in slots:
+                    E.set_history(b, hs[b])
+                vstep(sum((toks[i][:n] for i in range(len(slots))), []),
+                      sum((list(range(hs[b], hs[b] + n)) for b in slots), []), slots,
+                      [n * i for i in range(len(slots) + 1)])
+            return f
+
+        for B in seqs:
+            sl = list(range(B))
+            line = []
+            for n in range(1, NR + 1):
+                f = verify(sl, n)
                 f()
-            E.sync()
-            v, _ = split(E.prof(), 2)
-            E.sync_mode(0)
-            vms.setdefault(B, {})[B * n] = w
-            line.append(f"{n}: {w:.2f}")
-            say(f"[width] B {B} × {n} rows (R {B * n}): wall {w:.2f} ms")
-            say(parts_line(B, f"w{n}", B * n, v))
-        say(f"[width] B {B} verify ms by rows a sequence — " + " · ".join(line))
+                f()  # (a new shape: eager, captured, replayed)
+                w = wall(f, a.reps)
+                E.sync_mode(2)
+                E.prof()
+                for _ in range(2):
+                    f()
+                E.sync()
+                v, _ = split(E.prof(), 2)
+                E.sync_mode(0)
+                vms.setdefault(B, {})[B * n] = w
+                line.append(f"{n}: {w:.2f}")
+                say(f"[width] B {B} × {n} rows (R {B * n}){' ' + lab if lab else ''}: wall {w:.2f} ms")
+                say(parts_line(B, L(f"w{n}"), B * n, v))
+            say(f"[width] B {B} verify ms by rows a sequence{' (' + lab + ')' if lab else ''} — " + " · ".join(line))
+
+    table, phases, vms = [], {}, {}  # vms: B → {total rows R: ms} (the width steps, first content)
+    vmap = {v[0]: v for v in variants}
+    for ci, (lab, code, dl) in enumerate(cont):
+        def L(x, lab=lab):  # a line's label: <content>/<x> (no --content: x)
+            return f"{lab}/{x}" if lab else x
+        gen_toks.clear()
+        prefill(lab, code, dl)
+        for B in seqs:
+            sl = list(range(B))
+            for name, ws, hist, st in measure(sl, [v for v in variants if runs_at(v, B, lab)]):
+                R = st["rounds"]
+                tok = st["emitted"] / st["seqs"]
+                rm, mean = statistics.median(ws), statistics.mean(ws)
+                row = dict(B=B, var=L(name), rows=st["rows"] / R, wall=rm, mean=mean, verify=st["ms_verify"] / R,
+                           accept=st["ms_accept"] / R, commit=st["ms_commit"] / R, draft=st["ms_draft"] / R, tok=tok,
+                           tps=B * tok / mean * 1e3, acc=st["accepted"] / max(1, st["verified"]))
+                table.append(row)
+                if ci == 0 and B not in phases:
+                    phases[B] = row
+                say(f"[round] B {B} {L(name)}: rows/round {row['rows']:.1f} · round wall median {rm:.2f} mean "
+                    f"{mean:.2f} ms (verify {row['verify']:.2f} · accept {row['accept']:.2f} · commit "
+                    f"{row['commit']:.2f} · draft {row['draft']:.2f}) · tokens/round/seq {tok:.2f} (drafts accepted "
+                    f"{row['acc']:.3f}; emitted 1…{NR}: {'/'.join(str(x) for x in hist[1:])}) · {row['tps']:.1f} tok/s "
+                    f"(all {B}) · walls {'/'.join(f'{x:.0f}' for x in ws)}")
+                if "pick_rounds_mtp" in st:  # a second drafter (the binding's keys): the sequence-rounds by drafter
+                    pm, pd = st["pick_rounds_mtp"], st["pick_rounds_dflash"]
+                    say(f"[pick] B {B} {L(name)}: sequence-rounds MTP {pm:.0f} (rows {st['pick_rows_mtp'] / max(1, pm):.2f}"
+                        f" · tokens {st['pick_tokens_mtp'] / max(1, pm):.2f} a round) · DFlash2 {pd:.0f} (rows "
+                        f"{st['pick_rows_dflash'] / max(1, pd):.2f} · tokens {st['pick_tokens_dflash'] / max(1, pd):.2f} a "
+                        f"round) · probes {st['pick_probes']:.0f} · takeovers {st['pick_takeovers']:.0f}")
+            apply(BASE)
+            sv = vmap.get(a.staged_variant)
+            for lbl, var in [("defaults", BASE)] + ([(a.staged_variant, sv)]
+                                                    if sv and B == S and runs_at(sv, B, lab) else []):
+                apply(var)
+                v, dr, rows = staged(sl, 3)
+                say(parts_line(B, L(lbl), rows, v))
+                say(f"[parts] B {B} {L(lbl)} drafting (synchronized, sum {sum(dr.values()):.2f} ms): " +
+                    " · ".join(f"{k} {x:.3f}" for k, x in dr.items()))
+                apply(BASE)
+        if ci == 0:
+            widths(lab, L)
     # the table: from R = S (every slot in the round) on the B = S points, below it the smaller B's
     pts = dict(vms[S])
     for B in sorted(vms):
@@ -269,8 +442,10 @@ def main(a, say):
         tab.append(pts[lo] if hi == lo else pts[lo] + (pts[hi] - pts[lo]) * (R - lo) / (hi - lo))
     say(f"[vcost] decode.verify_ms (R = 1 … {len(tab)}; measured R {','.join(str(x) for x in Rs)}, linear between) = "
         f"[{', '.join(f'{x:.1f}' for x in tab)}] · draft_ms by B: " +
-        " · ".join(f"B {B} {phases[B]['draft']:.2f}" for B in seqs))
-    say("[table] B · variant · rows · round ms (mean) · verify · draft · accept+commit · tok/round/seq · tok/s")
+        " · ".join(f"B {B} {phases[B]['draft']:.2f}" for B in seqs if B in phases) +
+        (f" (content {cont[0][0]})" if cont[0][0] else ""))
+    say(f"[table] B · {'content/' if cont[0][0] else ''}variant · rows · round ms (mean) · verify · draft · "
+        f"accept+commit · tok/round/seq · tok/s")
     for r in table:
         say(f"[table] {r['B']} · {r['var']} · {r['rows']:.1f} · {r['mean']:.2f} · {r['verify']:.2f} · {r['draft']:.2f} · "
             f"{r['accept'] + r['commit']:.2f} · {r['tok']:.2f} · {r['tps']:.1f}")

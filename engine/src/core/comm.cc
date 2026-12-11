@@ -17,6 +17,7 @@
 #include "core/log.h"
 #include "core/names.h"
 #include "kernels/comm/rdma_ar.h"
+#include "kernels/comm/ring.h"  // add_rmsnorm (all_reduce_add_norm's world-2 form)
 #include "model/patches.h"
 
 #define NCCL_CHECK(x)                                                                       \
@@ -70,10 +71,15 @@ bool parse_links(const std::string& s, Topo& t, std::string* err) {
   return true;
 }
 // the ring (world > 2) is kernels/comm/ring*.cu; this stand-in links the common layer before it exists
-__attribute__((weak)) std::unique_ptr<Transport> make_ring_transport(const Topo& t, size_t max_elems) {
-  (void)max_elems;
+__attribute__((weak)) std::unique_ptr<Transport> make_ring_transport(const Topo& t, size_t max_elems, int channel,
+                                                                     int channels) {
+  (void)max_elems, (void)channel, (void)channels;
   qlog::fail("comm", "world %d: no ring transport in this build (kernels/comm/ring*.cu)", t.world);
   return nullptr;
+}
+__attribute__((weak)) void add_rmsnorm(const ArNorm& a, cudaStream_t s) {  // (kernels/comm/ring.cu's)
+  (void)a, (void)s;
+  qlog::fail("comm", "add_rmsnorm: not in this build (kernels/comm/ring.cu)");
 }
 
 static size_t ag_bytes(const AgPiece* p, int np, int M) {  // (XX_COMM_TRACE: what a gather sends)
@@ -163,7 +169,7 @@ static Topo topo2(int rank, const std::string& head_ip, int port) {
 Comm::Comm(int rank, const std::string& head_ip, int port, size_t staging)
     : Comm(topo2(rank, head_ip, port), staging) {}
 
-Comm::Comm(const Topo& t, size_t staging) : rank_(t.rank), world_(t.world) {
+Comm::Comm(const Topo& t, size_t staging, int channels) : rank_(t.rank), world_(t.world) {
   const int rank = t.rank, port = t.port;
   const std::string& head_ip = t.head_ip;
   if (world_ < 2 || rank < 0 || rank >= world_) qlog::fail("comm", "rank %d of world %d", rank, world_);
@@ -234,6 +240,7 @@ Comm::Comm(const Topo& t, size_t staging) : rank_(t.rank), world_(t.world) {
     int lo = 0, hi = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
     CUDA_CHECK(cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi));
+    if (world_ > 2 && channels >= 2) CUDA_CHECK(cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, hi));  // P714
     CUDA_CHECK(cudaEventCreateWithFlags(&ready_, cudaEventDisableTiming));
     for (auto& e : done_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   }
@@ -270,7 +277,16 @@ Comm::Comm(const Topo& t, size_t staging) : rank_(t.rank), world_(t.world) {
       const char* lk = std::getenv(PLUS_ENV("LINKS"));  // tests: the rails when the binding had none (cfg.links)
       std::string err;
       if (tt.next.rails.empty() && lk && !parse_links(lk, tt, &err)) qlog::fail("comm", "%s", err.c_str());
-      rd_ = make_ring_transport(tt, elems);
+      const int nch = cs2_ ? 2 : 1;
+      rd_ = make_ring_transport(tt, elems, 0, nch);
+      if (nch == 2) {  // P714: the gathers' ring — its own region, QPs and proxy; bootstrap on port + 17 (+ 1 its own)
+        const char* s2 = std::getenv(PLUS_ENV("RING2_STAGING_MB"));
+        const size_t e2 = s2 ? size_t(std::max(1, std::atoi(s2))) << 19 : std::min(elems, size_t(8) << 19);
+        Topo t2 = tt;
+        t2.port += 16;
+        rd2_ = make_ring_transport(t2, e2, 1, nch);
+        route_ = 2;
+      }
     }
     ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     qlog::ok("rdma", "rank%d · %s · all-reduce over %d rail%s · %.0f ms", rank, rd_->name(), rd_->rails(),
@@ -280,16 +296,19 @@ Comm::Comm(const Topo& t, size_t staging) : rank_(t.rank), world_(t.world) {
 
 Comm::~Comm() {
   if (cs_) cudaStreamSynchronize(cs_);
+  if (cs2_) cudaStreamSynchronize(cs2_);
   if (ct_) std::fclose(ct_);
   trace_write();
   for (auto& e : tr_pool_) cudaEventDestroy(e);
   if (world_ == 2 && rd_) graph_calls() = GraphCalls{};  // (P708)
+  rd2_.reset();  // (P714: every rank in this order — each ring's destructor meets its neighbours)
   rd_.reset();
   if (nc_) ncclCommDestroy(nc_);
   for (auto& e : done_)
     if (e) cudaEventDestroy(e);
   if (ready_) cudaEventDestroy(ready_);
   if (cs_) cudaStreamDestroy(cs_);
+  if (cs2_) cudaStreamDestroy(cs2_);
   cudaFree(scratch_);
   for (void* p : scratch_old_) cudaFree(p);
 }
@@ -363,8 +382,9 @@ void Comm::ring_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg)
             uint64_t(q.dst_ld) | uint64_t(q.off) | uint64_t(q.stride) | uint64_t(q.width);
     W += size_t(p[j].width);
   }
-  const size_t cap = rd_->max_elems() * 2;  // bytes of one call's contribution
-  if (!(bits & 15) && W <= cap) return rd_->all_gather(p, np, M, s, bg);
+  Transport* tx = gx();  // (P714: the gathers' ring when there is one)
+  const size_t cap = tx->max_elems() * 2;  // bytes of one call's contribution
+  if (!(bits & 15) && W <= cap) return tx->all_gather(p, np, M, s, bg);
   const size_t Wp = (W + 15) & ~size_t(15), part = Wp * size_t(M);
   char* own = static_cast<char*>(scratch(part * size_t(world_ + 1)));  // [own rows][world × rows of world · Wp]
   char* all = own + part;  // row m: rank r's Wp bytes at m · world · Wp + r · Wp
@@ -377,7 +397,7 @@ void Comm::ring_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg)
   for (size_t c0 = 0; c0 < Wp; c0 += cw) {
     const AgPiece g{own + c0, all + c0, (long long)Wp, (long long)(size_t(world_) * Wp), 0, (long long)Wp,
                     int(std::min(cw, Wp - c0))};
-    rd_->all_gather(&g, 1, M, s, bg);
+    tx->all_gather(&g, 1, M, s, bg);
   }
   for (int j = 0, pre = 0; j < np; j++) {
     const AgPiece& q = p[j];
@@ -401,9 +421,55 @@ void Comm::xg_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
               uint64_t(q.dst_ld) | uint64_t(q.off) | uint64_t(q.stride) | uint64_t(q.width);
       W += size_t(q.width);
     }
-    if (!(bits & 15) && W <= rd_->max_elems() * 2) return rd_->exchange_rows(p, np, M, s, bg);
+    if (!(bits & 15) && W <= gx()->max_elems() * 2) return gx()->exchange_rows(p, np, M, s, bg);
   }
   ag_rows(p, np, M, s, bg);
+}
+// all_to_all (comm.h): world > 2 the transport's (the ring); world 2 — the peer's part of every row gathered (each rank
+// sends its part for the other, which lands at dst + r·dst_k on both ranks: the own slot then holds the part sent),
+// then this rank's own part copied into its slot (not in place: its own part must not be in its slot already)
+void Comm::a2a(const A2aPiece* p, int np, int M, cudaStream_t s, bool bg) {
+  if (M <= 0) return;
+  if (np < 1 || np > kA2aMaxPieces) qlog::fail("comm", "all_to_all: %d pieces", np);
+  if (world_ > 2) {
+    if (!rd_ || !gx()->has_all_to_all()) qlog::fail("comm", "all_to_all: world %d without a transport that has it", world_);
+    return gx()->all_to_all(p, np, M, s, bg);
+  }
+  const int pr = 1 - rank_;
+  AgPiece g[kA2aMaxPieces];
+  for (int j = 0; j < np; j++) {
+    const A2aPiece& q = p[j];
+    if (q.src_ld == q.dst_ld &&
+        static_cast<const char*>(q.src) + rank_ * q.src_k == static_cast<const char*>(q.dst) + rank_ * q.dst_k)
+      qlog::fail("comm", "all_to_all at world 2: piece %d's own part in place (not supported)", j);
+    g[j] = AgPiece{static_cast<const char*>(q.src) + pr * q.src_k, q.dst, q.src_ld, q.dst_ld, 0, q.dst_k, q.width};
+  }
+  ag_rows(g, np, M, s, bg);
+  for (int j = 0; j < np; j++) {
+    const A2aPiece& q = p[j];
+    CUDA_CHECK(cudaMemcpy2DAsync(static_cast<char*>(q.dst) + rank_ * q.dst_k, q.dst_ld,
+                                 static_cast<const char*>(q.src) + rank_ * q.src_k, q.src_ld, q.width, M,
+                                 cudaMemcpyDeviceToDevice, s));
+  }
+}
+// all_reduce_add_norm (comm.h): world > 2 the ring's kernel; world 2 — the partial rows copied, all-reduced there, then
+// add_rmsnorm on the sum (the same bits: the sum's rounding is the all-reduce's)
+void Comm::ar_norm(const ArNorm& a, cudaStream_t s) {
+  if (a.M <= 0) return;
+  if (world_ > 2) {
+    if (!rd_ || !rd_->has_add_norm())
+      qlog::fail("comm", "all_reduce_add_norm: world %d without a transport that has it", world_);
+    return rd_->all_reduce_add_norm(a, s);
+  }
+  if (!a.part) qlog::fail("comm", "all_reduce_add_norm: no posted partials at world 2");
+  const size_t E = a.f32 ? 4 : 2, rowb = size_t(a.H) * E, n = size_t(a.M) * size_t(a.H);
+  char* buf = static_cast<char*>(scratch(size_t(a.M) * rowb));
+  CUDA_CHECK(cudaMemcpy2DAsync(buf, rowb, a.part, size_t(a.ld_part) * E, rowb, a.M, cudaMemcpyDeviceToDevice, s));
+  if (a.f32) ar_f32(reinterpret_cast<float*>(buf), n, s);
+  else ar_bf16(reinterpret_cast<bf16*>(buf), n, s);
+  ArNorm b = a;
+  b.part = buf, b.ld_part = a.H;
+  add_rmsnorm(b, s);
 }
 // recv = [rank0 | … | rank world − 1] of `bytes` each: over RDMA as rows (≤ 1 MiB each when it divides evenly; 16-byte aligned, or
 // 8 for ≤ 16 KiB), else NCCL
@@ -413,7 +479,7 @@ void Comm::ag_flat(const void* send, void* recv, size_t bytes, ncclDataType_t t,
     size_t w = bytes;
     int M = 1;
     while (w > (size_t(1) << 20) && w % 32 == 0) w /= 2, M *= 2;
-    if (w <= rd_->max_elems() * 2 && w < (size_t(1) << 31)) {
+    if (w <= gx()->max_elems() * 2 && w < (size_t(1) << 31)) {
       AgPiece q{send, recv, (long long)w, (long long)w, 0, (long long)bytes, int(w)};
       return world_ > 2 ? ring_gather(&q, 1, M, s, false) : rd_->all_gather(&q, 1, M, s, false);
     }
@@ -426,12 +492,13 @@ void Comm::ag_flat(const void* send, void* recv, size_t bytes, ncclDataType_t t,
   NCCL_CHECK(ncclAllGather(send, recv, n, t, nc_, s));
 }
 
-// P075: a plain collective runs on s unless asynchronous ones are outstanding (then through the comm stream, s waits)
-void Comm::issue(cudaStream_t s, const std::function<void(cudaStream_t)>& f, char kind, size_t bytes) {
-  if (!n_open_) return f(s);
-  join(issue_async(s, f, kind, bytes), s);
+// P075: a plain collective runs on s unless asynchronous ones of its channel are outstanding (then through that
+// channel's comm stream, s waits). One channel (the default): the channel is 0 for every call — as before
+void Comm::issue(cudaStream_t s, const std::function<void(cudaStream_t)>& f, char kind, size_t bytes, int ch) {
+  if (!n_ch_[ch]) return f(s);
+  join(issue_async(s, f, kind, bytes, ch), s);
 }
-int Comm::issue_async(cudaStream_t s, const std::function<void(cudaStream_t)>& f, char kind, size_t bytes) {
+int Comm::issue_async(cudaStream_t s, const std::function<void(cudaStream_t)>& f, char kind, size_t bytes, int ch) {
   if (!n_open_ && !patch::on(patch::ar_lanes)) {  // patch off: the plain collective on s
     f(s);
     return -1;
@@ -448,13 +515,14 @@ int Comm::issue_async(cudaStream_t s, const std::function<void(cudaStream_t)>& f
     if (tr_labels_.empty() || tr_labels_.back() != tl) tr_labels_.push_back(tl);
     r.label = int(tr_labels_.size()) - 1, r.e[0] = tr_ev(s);
   }
+  cudaStream_t cs = ch ? cs2_ : cs_;
   CUDA_CHECK(cudaEventRecord(ready_, s));
-  CUDA_CHECK(cudaStreamWaitEvent(cs_, ready_, 0));
-  if (r.e[0] >= 0) r.e[1] = tr_ev(cs_);
-  f(cs_);
-  CUDA_CHECK(cudaEventRecord(done_[t], cs_));
-  if (r.e[0] >= 0) r.e[2] = tr_ev(cs_), tr_rec_[t] = int(tr_.size()), tr_.push_back(r);
-  open_[t] = true, n_open_++;
+  CUDA_CHECK(cudaStreamWaitEvent(cs, ready_, 0));
+  if (r.e[0] >= 0) r.e[1] = tr_ev(cs);
+  f(cs);
+  CUDA_CHECK(cudaEventRecord(done_[t], cs));
+  if (r.e[0] >= 0) r.e[2] = tr_ev(cs), tr_rec_[t] = int(tr_.size()), tr_.push_back(r);
+  open_[t] = true, n_open_++, tch_[t] = ch, n_ch_[ch]++;
   return t;
 }
 void Comm::join(int t, cudaStream_t s) {
@@ -466,7 +534,12 @@ void Comm::join(int t, cudaStream_t s) {
   CUDA_CHECK(cudaStreamWaitEvent(s, done_[t], 0));
   if (j.e[0] >= 0) j.e[1] = tr_ev(s), tr_.push_back(j);
   tr_rec_[t] = -1;
-  open_[t] = false, n_open_--;
+  open_[t] = false, n_open_--, n_ch_[tch_[t]]--;
+}
+// P714 (comm.h)
+void Comm::route(int n) {
+  if (n_open_) qlog::fail("comm", "route: %d collectives outstanding (join them first)", n_open_);
+  route_ = n == 2 && rd2_ ? 2 : 1;
 }
 
 // ---- XX_COMM_TRACE (comm.h) --------------------------------------------------------------------------------------
@@ -540,16 +613,16 @@ void Comm::reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) {
 }
 void Comm::all_gather_bf16(const bf16* send, bf16* recv, size_t n, cudaStream_t s) {
   CT('H', 2 * n);
-  issue(s, [=](cudaStream_t x) { ag_flat(send, recv, n * 2, ncclBfloat16, n, x); });
+  issue(s, [=](cudaStream_t x) { ag_flat(send, recv, n * 2, ncclBfloat16, n, x); }, '?', 0, gch());
 }
 void Comm::all_gather_f32(const float* send, float* recv, size_t n, cudaStream_t s) {
   CT('X', 4 * n);
-  issue(s, [=](cudaStream_t x) { ag_flat(send, recv, n * 4, ncclFloat32, n, x); });
+  issue(s, [=](cudaStream_t x) { ag_flat(send, recv, n * 4, ncclFloat32, n, x); }, '?', 0, gch());
 }
 void Comm::all_gather_rows(const AgPiece* p, int np, int M, cudaStream_t s) {
   CT('G', ag_bytes(p, np, M));
   std::vector<AgPiece> v(p, p + np);
-  issue(s, [=](cudaStream_t x) { ag_rows(v.data(), np, M, x); }, 'G', ag_bytes(p, np, M));
+  issue(s, [=](cudaStream_t x) { ag_rows(v.data(), np, M, x); }, 'G', ag_bytes(p, np, M), gch());
 }
 int Comm::all_reduce_bf16_async(bf16* buf, size_t n, cudaStream_t s) {
   CT('a', 2 * n);
@@ -566,19 +639,52 @@ int Comm::reduce_scatter_bf16_async(bf16* buf, size_t n, cudaStream_t s) {
 int Comm::all_gather_rows_async(const AgPiece* p, int np, int M, cudaStream_t s) {
   CT('g', ag_bytes(p, np, M));
   std::vector<AgPiece> v(p, p + np);
-  return issue_async(s, [=](cudaStream_t x) { ag_rows(v.data(), np, M, x, true); }, 'G', ag_bytes(p, np, M));
+  return issue_async(s, [=](cudaStream_t x) { ag_rows(v.data(), np, M, x, true); }, 'G', ag_bytes(p, np, M), gch());
 }
 // P710 (comm.h); the trace's and the call list's bytes: those of the gather it stands for
 void Comm::exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s) {
   CT('E', ag_bytes(p, np, M));
   std::vector<AgPiece> v(p, p + np);
-  issue(s, [=](cudaStream_t x) { xg_rows(v.data(), np, M, x, false); }, 'E', ag_bytes(p, np, M));
+  issue(s, [=](cudaStream_t x) { xg_rows(v.data(), np, M, x, false); }, 'E', ag_bytes(p, np, M), gch());
 }
 int Comm::exchange_rows_async(const AgPiece* p, int np, int M, cudaStream_t s) {
   CT('e', ag_bytes(p, np, M));
   std::vector<AgPiece> v(p, p + np);
-  return issue_async(s, [=](cudaStream_t x) { xg_rows(v.data(), np, M, x, true); }, 'E', ag_bytes(p, np, M));
+  return issue_async(s, [=](cudaStream_t x) { xg_rows(v.data(), np, M, x, true); }, 'E', ag_bytes(p, np, M), gch());
 }
+// all_to_all / all_reduce_add_norm (comm.h); the trace's and the call list's bytes: this rank's contribution
+static size_t a2a_bytes(const A2aPiece* p, int np, int M, int world) {
+  size_t w = 0;
+  for (int j = 0; j < np; j++) w += size_t(p[j].width);
+  return w * size_t(std::max(M, 0)) * size_t(world);
+}
+static size_t arn_bytes(const ArNorm& a) { return size_t(std::max(a.M, 0)) * size_t(a.H) * (a.f32 ? 4 : 2); }
+void Comm::all_to_all(const A2aPiece* p, int np, int M, cudaStream_t s) {
+  CT('T', a2a_bytes(p, np, M, world_));
+  std::vector<A2aPiece> v(p, p + np);
+  issue(s, [=](cudaStream_t x) { a2a(v.data(), np, M, x, false); }, 'T', a2a_bytes(p, np, M, world_), gch());
+}
+int Comm::all_to_all_async(const A2aPiece* p, int np, int M, cudaStream_t s) {
+  CT('t', a2a_bytes(p, np, M, world_));
+  std::vector<A2aPiece> v(p, p + np);
+  return issue_async(s, [=](cudaStream_t x) { a2a(v.data(), np, M, x, true); }, 'T', a2a_bytes(p, np, M, world_),
+                     gch());
+}
+void Comm::all_reduce_add_norm(const ArNorm& a, cudaStream_t s) {
+  CT('N', arn_bytes(a));
+  // posted: the producer computed the send buffer from the transport's call count on s — nothing may run between
+  if (!a.part && n_ch_[0])  // (P714: the gathers' channel's tickets do not move this channel's count)
+    qlog::fail("comm", "all_reduce_add_norm posted while %d asynchronous collectives are outstanding (join them first)",
+               n_ch_[0]);
+  issue(s, [=](cudaStream_t x) { ar_norm(a, x); }, 'N', arn_bytes(a));
+}
+int Comm::all_reduce_add_norm_async(const ArNorm& a, cudaStream_t s) {
+  CT('n', arn_bytes(a));
+  if (!a.part) qlog::fail("comm", "all_reduce_add_norm_async: posted partials go stream-ordered (the plain call)");
+  return issue_async(s, [=](cudaStream_t x) { ar_norm(a, x); }, 'N', arn_bytes(a));
+}
+bool Comm::post_dst(PostDst* d) const { return world_ > 2 && rd_ && rd_->post_dst(d); }
+
 // P707 (comm.h)
 void* Comm::zc_alloc(size_t bytes) { return rd_ ? rd_->zc_alloc(bytes) : nullptr; }
 bool Comm::zc_ok(const ZcPut* p, int np) const { return use_rdma() && rd_->put_ok(p, np); }
@@ -604,6 +710,7 @@ void Comm::barrier(cudaStream_t s) {
   if (!d) CUDA_CHECK(cudaMalloc(&d, sizeof(float)));
   all_reduce_f32(d, 1, s);
   CUDA_CHECK(cudaStreamSynchronize(s));
+  if (cs2_) CUDA_CHECK(cudaStreamSynchronize(cs2_));  // (P714: the gathers' channel too — as one FIFO did)
 }
 
 }  // namespace PLUS_NS

@@ -65,6 +65,19 @@
 // other origin, the bytes of its own slice at the all-gather's places of its own rows — bytes moved, no sums. The
 // post, its relays, flags and flow control are the reduce-scatter's (nothing new on the wire).
 //
+// P715 ring_nap (ring_nap() below; off unless a model turns it on — common code reads no patch name for it): the
+// large calls without a grid parked on SMs while the NIC moves the bytes. The one-kernel forms (k_rsbulk, k_gather)
+// keep every block resident through the transfer — 16 blocks × 1024 threads for a reduce-scatter, 4 for a gather
+// issued under compute — and an op running beside them loses that share of the SMs (GLM-5.3 prefill, 12-11: o_proj
+// under a lane's reduce-scatter 0.44 → 0.62 ms, a third of the SMs). From ring_nap's bytes a post (reduce_scatter_bf16
+// with P709's reduce-scatter post, all_gather) the same call is the pair transport's large path (rdma_ar.cu k_copy →
+// k_wait → k_add): a copy + post kernel, a one-warp wait kernel (k_nap: polls the arrival flags, sleeping between
+// polls, and rings the next piece's doorbell), a sum / placement kernel — the same posts, pieces, flags, sequence
+// numbers, flow-control order and sum16, so the same bytes and sums. Its copy and sum kernels wait for no other block
+// (a grid need not be resident at once): XX_RING_NAP_BLOCKS (16, in 1024-thread units) × XX_RING_NAP_THREADS (1024 a
+// block; e.g. 256: four times the blocks, each fitting beside a compute CTA sooner). all_to_all, exchange_rows, the
+// all-reduces and all_reduce_add_norm keep their one-kernel forms.
+//
 // Measured on the four-node ring A–D (test_comm --bench, graph replays; test_ring --large, eager): all-reduce bf16
 // [1 / 8 / 32, 8192] 15.3 / 39.8 / 113 → 14.9 / 32.4 / 69.2 µs, [1 / 8 / 32, 16384] 20.8 / 66.2 / 203 → 19.6 / 48.3 /
 // 110.4 µs, [4096, 8192] 64 MiB 12.71 → 5.32 ms (12.6 GB/s; the transfer alone 4.65 ms), [4096, 16384] 128 MiB 25.35
@@ -76,7 +89,9 @@
 // (default 0: wait forever, as NCCL); XX_RING_BOOT_S (300) — the bootstrap's limit (a neighbour that never connects
 // stops the rank, never an endless wait); XX_RING_CPU=n — the proxy's CPU (default: the highest-capacity CPU; −1 =
 // unpinned); XX_RING_BLOCKS (32) — a call's grid cap (≤ 48: every block of a waiting kernel must be resident);
-// XX_RDMA_GID_INDEX overrides the GID search of a rail with gid_index −1.
+// XX_RING_BULK_BLOCKS (16) — P709's large calls' blocks; a pipelined reduce-scatter reads it again at each call (a
+// measurement arm switches it between steps, every rank alike); XX_RDMA_GID_INDEX overrides the GID search of a rail
+// with gid_index −1.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -91,7 +106,11 @@ class RingRdma final : public Transport {
   // TCP bootstrap with the neighbours on the ring links: this rank listens on prev rail 0's address, port + 1 (port +
   // 1 + rank when both sides use one address — a one-node loopback test), and connects to next's. max_elems: bf16
   // elements of one call's contribution (the staging per origin and slot is twice that many bytes).
-  RingRdma(const Topo& t, size_t max_elems);
+  // P714 (core/comm.h: Comm's second channel): channel 1 of `channels` — an independent ring (its own region, QPs,
+  // sequence numbers, proxy on another core; the caller gives it its own port) whose P709 rails are mirrored: toward
+  // next the last rail, toward prev rail 0 — the two RDMA functions channel 0 leaves idle. With channels 2 every
+  // channel's grids take at most 24 blocks (both channels' waiting grids resident at once). Channel 0 of 1: as before.
+  RingRdma(const Topo& t, size_t max_elems, int channel = 0, int channels = 1);
   ~RingRdma() override;  // a barrier with every rank first: call after the GPU work that uses it has finished
   RingRdma(const RingRdma&) = delete;
   RingRdma& operator=(const RingRdma&) = delete;
@@ -107,6 +126,13 @@ class RingRdma final : public Transport {
   void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) override;
   void all_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) override;
   void exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) override;  // P710 (above)
+  // all-to-all (above): every call, any M
+  bool has_all_to_all() const override { return true; }
+  void all_to_all(const A2aPiece* p, int np, int M, cudaStream_t s, bool bg) override;
+  // all-reduce + residual add + RMSNorm (above)
+  bool has_add_norm() const override { return true; }
+  void all_reduce_add_norm(const ArNorm& a, cudaStream_t s) override;
+  bool post_dst(PostDst* d) const override;
 
   // tests: a host barrier over the bootstrap sockets (every rank), the proxy's counters {posted, relayed to next,
   // relayed to prev, relays held for the other direction, send-queue retries}
@@ -124,5 +150,17 @@ class RingRdma final : public Transport {
  private:
   std::unique_ptr<Impl> d_;
 };
+
+// The residual add + RMSNorm of all_reduce_add_norm without a collective (core/transport.h ArNorm: a.part = the sum S
+// itself — fp32, or bf16 with f32 false; null: h = res): the same bits a row as the fused call, any M (one block a
+// row, H / 8 threads). E.g. after a reduce-scatter (prefill SP: this rank's rows), layer 0's norm of the embedding,
+// the MTP's enorm / hnorm. Optional y8 / ys: the FP8-block operand of the next GEMM (ActF32), e.g. for a gather that
+// carries it instead of bf16 rows.
+void add_rmsnorm(const ArNorm& a, cudaStream_t s);
+
+// P715 ring_nap (above): every ring of this process takes the three-kernel form for reduce-scatters and all-gathers
+// whose post is at least from_bytes (0: off — the default; a model's patch calls it with its threshold, e.g. 1 MiB).
+// Every rank the same value, changed only with no collective in flight (as a patch switch). Bits unchanged.
+void ring_nap(long long from_bytes);
 
 }  // namespace PLUS_NS

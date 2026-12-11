@@ -3,7 +3,10 @@
 // everything here has internal linkage. Moved unchanged in arithmetic from GLM-5.3-Flash kernels/indexer (base dense
 // path and merge, P2109 / P2112 k_dsel, P2111 k_merge2, the sampled path's k_t0 / k_csel, P2113 k_t0s / k_csels) and Hy4
 // kernels/indexpool (the same base, P2114's k_t0g / k_cselg = k_t0 / k_csel) — integer selection only: every list is
-// the exact set of the rule, so its bits do not depend on the kernel that produced it.
+// the exact set of the rule, so its bits do not depend on the kernel that produced it. Rules with longer lists
+// (kList ≤ 2048), single-token pools or wider pages (GLM-5.3: 2048 / 1 / 256) take the same kernels with L entries a
+// list (k_dsel / k_csels L / 512 a thread) and k_mergew for the merges; a rule without those members compiles to the
+// kernels as they were (512 entries, 64-pool pages).
 #pragma once
 #include <algorithm>
 #include <climits>
@@ -125,22 +128,23 @@ __device__ int block_excl(int v, int* wsum, int* total) {
 }
 
 // ---- lists -----------------------------------------------------------------------------------------------------------
-// the unused entries [cnt, kList) (and the count, kCountLast)
+// the unused entries [cnt, L) (and the count, kCountLast) — L = list_len<R>() (kList unless the rule sets it)
 template <class R>
 __device__ __forceinline__ Cand unused(int i, int cnt) {
-  return {R::kCountLast && i == kList - 1 ? uint32_t(cnt) : 0u, INT_MAX};
+  return {R::kCountLast && i == list_len<R>() - 1 ? uint32_t(cnt) : 0u, INT_MAX};
 }
 template <class R>
 __device__ __forceinline__ void list_tail(Cand* o, int cnt) {
-  for (int i = cnt + threadIdx.x; i < kList; i += blockDim.x) o[i] = unused<R>(i, cnt);
+  for (int i = cnt + threadIdx.x; i < list_len<R>(); i += blockDim.x) o[i] = unused<R>(i, cnt);
 }
 // entries of a list
 template <class R>
 __device__ __forceinline__ int list_count(const Cand* a) {
+  constexpr int L = list_len<R>();
   if constexpr (R::kCountLast) {
-    return int(a[kList - 1].key);
+    return int(a[L - 1].key);
   } else {  // before the first unused one (binary search)
-    int lo = 0, hi = kList;
+    int lo = 0, hi = L;
     while (lo < hi) {
       const int mid = (lo + hi) >> 1;
       if (a[mid].g != INT_MAX) lo = mid + 1;
@@ -151,9 +155,18 @@ __device__ __forceinline__ int list_count(const Cand* a) {
 }
 template <class R>
 __device__ __forceinline__ void check_rule() {
-  static_assert(R::kTop <= kList && (!R::kCountLast || R::kTop < kList), "kTop: ≤ kList entries (count: one spare)");
-  static_assert(R::kPool == 4, "token lists are written as int4 (4-token pools)");
-  static_assert(R::kLd >= 4 * R::kTop && R::kLd % 4 == 0, "kLd: the selected pools' tokens fit, 16-byte rows");
+  constexpr int L = list_len<R>(), PG = page_len<R>();
+  static_assert(L >= kList && L <= kListMax && (L & (L - 1)) == 0, "kList: a power of two, 512 … 2048");
+  static_assert(PG >= 64 && (PG & (PG - 1)) == 0, "kPage: a power of two ≥ 64 (the 64-entry local blocks)");
+  static_assert(R::kTop <= L && (!R::kCountLast || R::kTop < L), "kTop: ≤ kList entries (count: one spare)");
+  static_assert(R::kPool == 4 || R::kPool == 1, "token lists: int4 rows (4-token pools) or single tokens");
+  static_assert(R::kLd >= R::kPool * R::kTop && R::kLd % 4 == 0, "kLd: the selected pools' tokens fit, 16-byte rows");
+}
+// the 512-entry kernels' rules (k_merge, k_merge2: static shared memory for 512-entry lists, int4 token rows)
+template <class R>
+__device__ __forceinline__ void check_rule512() {
+  check_rule<R>();
+  static_assert(list_len<R>() == kList && R::kPool == 4, "k_merge / k_merge2: 512-entry lists of 4-token pools");
 }
 // final list of a row with no scores (kDense, U ≤ kTop): every token 0 … p (none when the row is padding)
 template <class R, int NT>
@@ -168,19 +181,19 @@ __device__ __forceinline__ bool dense_row(int p, int row, int* idx, int* cntout)
   }
   return false;
 }
-// final list after its K selected pools' tokens: the tail 4U … p, then −1 (and the count)
+// final list after its K selected pools' tokens: the tail kPool·U … p, then −1 (and the count)
 template <class R, int NT>
 __device__ __forceinline__ void final_tail(int* orow, int K, int p, int row, int* cntout) {
   const int U = pools<R>(p);
-  for (int i = 4 * K + threadIdx.x; i < R::kLd; i += NT) {
-    const int tk = 4 * U + i - 4 * K;
+  for (int i = R::kPool * K + threadIdx.x; i < R::kLd; i += NT) {
+    const int tk = R::kPool * U + i - R::kPool * K;
     orow[i] = tk <= p ? tk : -1;
   }
-  if (R::kCount && threadIdx.x == 0) cntout[row] = 4 * K + (p + 1 - 4 * U);
+  if (R::kCount && threadIdx.x == 0) cntout[row] = R::kPool * K + (p + 1 - R::kPool * U);
 }
 
 // ---- dense path ------------------------------------------------------------------------------------------------------
-// level 0: grid (chunks of kC0 local pools, rows) → lists [row][chunk][kList], g ascending
+// level 0: grid (chunks of kC0 local pools, rows) → lists [row][chunk][L], g ascending
 template <class R, bool PDL = false>
 __global__ void __launch_bounds__(512) k_sel0(const float* __restrict__ L, int ldl, const Seq* __restrict__ seqs, int B,
                                               int r0, int rank, int nrank, Cand* __restrict__ out, int nch) {
@@ -190,13 +203,13 @@ __global__ void __launch_bounds__(512) k_sel0(const float* __restrict__ L, int l
   __shared__ RadixSh sh;
   __shared__ int wsum[16];
   const int r = r0 + blockIdx.y, ch = blockIdx.x, tid = threadIdx.x;
-  Cand* o = out + ((size_t)blockIdx.y * nch + ch) * kList;
+  Cand* o = out + ((size_t)blockIdx.y * nch + ch) * list_len<R>();
   const int ul = row_ul<R>(seqs, B, r, rank, nrank);
   const int lo = ch * kC0, n = max(0, min(kC0, ul - lo)), K = min(R::kTop, n);
   const float* Lr = L + (size_t)blockIdx.y * ldl + lo;
   for (int i = tid; i < n; i += 512) sk[i] = okey(Lr[i]);
   __syncthreads();
-  auto gof = [=](int i) { return global(lo + i, rank, nrank); };
+  auto gof = [=](int i) { return global<R>(lo + i, rank, nrank); };
   auto kof = [&](int i) { return sk[i]; };
   const uint64_t T = n > K ? radix_kth(kof, n, gof, K, sh) : 0;
   constexpr int kPer = kC0 / 512;
@@ -222,7 +235,7 @@ template <class R, bool kFinal, bool PDL = false>
 __global__ void __launch_bounds__(512) k_merge(const Cand* __restrict__ in, long rs, long ls, int nin,
                                                Cand* __restrict__ out, int nout, const Seq* __restrict__ seqs, int B,
                                                int* __restrict__ idx, int* __restrict__ cntout) {
-  check_rule<R>();
+  check_rule512<R>();
   enter<PDL>();
   __shared__ uint32_t sk[kFan * kList];
   __shared__ int sg[kFan * kList];
@@ -312,7 +325,7 @@ template <class R, bool PDL = false>
 __global__ void __launch_bounds__(kM2Threads) k_merge2(const Cand* __restrict__ in, long ls, int nin,
                                                        const Seq* __restrict__ seqs, int B, int* __restrict__ idx,
                                                        int* __restrict__ cntout) {
-  check_rule<R>();
+  check_rule512<R>();
   enter<PDL>();
   constexpr int NT = kM2Threads;
   __shared__ uint32_t sk[2 * kList];
@@ -397,6 +410,118 @@ __global__ void __launch_bounds__(kM2Threads) k_merge2(const Cand* __restrict__ 
   final_tail<R, NT>(orow, K, p, row, cntout);
 }
 
+// ---- wide lists (rules with kList > 512, or single-token pools) -------------------------------------------------------
+// k_mergew: k_merge's algorithm (the same radix threshold on key64 over the union, per-list prefixes, lower-bound
+// positions → the same lists) on ≤ kFanW lists of L entries a block, held in dynamic shared memory: sk / sg [F·L],
+// prefixes [F][L + 1] (81,936 B at L 2048, F 4: one block an SM; mergew_init sets the limit). 16 warps: 16 / F warps a
+// list, each a segment of L·F / 16 entries (16 a lane at L 2048), the segments' totals added in warp order. Final: the
+// token list (single tokens for kPool 1, int4 rows for kPool 4), the tail and the count — GLM-5.3's merge of its 4 rank
+// lists of 2048 in one block a row. Grid (cdiv(lists, F), rows).
+template <class R>
+__host__ __device__ constexpr size_t mergew_smem() {
+  return size_t(kFanW) * list_len<R>() * 8 + ((size_t(kFanW) * (list_len<R>() + 1) * 2 + 15) & ~size_t(15));
+}
+template <class R, bool kFinal, bool PDL = false>
+__global__ void __launch_bounds__(512) k_mergew(const Cand* __restrict__ in, long rs, long ls, int nin,
+                                                Cand* __restrict__ out, int nout, const Seq* __restrict__ seqs, int B,
+                                                int* __restrict__ idx, int* __restrict__ cntout) {
+  check_rule<R>();
+  enter<PDL>();
+  constexpr int L = list_len<R>(), F = kFanW, WPL = 16 / F, SEG = L / WPL, EL = SEG / 32;
+  static_assert(16 % F == 0 && SEG % 32 == 0 && EL <= 64, "k_mergew: whole warp segments of ≤ 64 entries a lane");
+  extern __shared__ __align__(16) uint8_t smw[];
+  uint32_t* const sk = reinterpret_cast<uint32_t*>(smw);
+  int* const sg = reinterpret_cast<int*>(smw + size_t(F) * L * 4);
+  short* const pre = reinterpret_cast<short*>(smw + size_t(F) * L * 8);  // [F][L + 1]
+  __shared__ int cnt[F];
+  __shared__ int wt[16];
+  __shared__ RadixSh sh;
+  const int row = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  int p = -1;
+  if (kFinal) {
+    p = row_pos(seqs, B, row);
+    if (dense_row<R, 512>(p, row, idx, cntout)) return;
+  }
+  const int l0 = F * blockIdx.x, nl = min(F, nin - l0);
+  if (tid < F) cnt[tid] = tid < nl ? list_count<R>(in + row * rs + (l0 + tid) * ls) : 0;
+  __syncthreads();
+  for (int i = tid; i < F * L; i += 512) {
+    const int li = i / L, j = i % L;
+    if (li < nl && j < cnt[li]) {
+      const Cand e = in[row * rs + (l0 + li) * ls + j];
+      sk[i] = e.key, sg[i] = e.g;
+    } else {
+      sk[i] = 0, sg[i] = INT_MAX;
+    }
+  }
+  __syncthreads();
+  int total = 0;
+  for (int j = 0; j < F; j++) total += cnt[j];
+  const int K = min(R::kTop, total);
+  auto gof = [&](int i) { return sg[i] == INT_MAX ? -1 : sg[i]; };
+  auto kof = [&](int i) { return sk[i]; };
+  const uint64_t T = total > K ? radix_kth(kof, nl * L, gof, K, sh) : 0;
+  {  // per-list exclusive prefix of the selected
+    const int li = w / WPL, wsg = w % WPL, i0 = li * L + wsg * SEG + EL * lane;
+    uint64_t f = 0;
+    int cn = 0;
+    if (li < nl) {
+#pragma unroll
+      for (int j = 0; j < EL; j++) {
+        const int i = i0 + j;
+        const bool s = sg[i] != INT_MAX && key64(sk[i], sg[i]) >= T;
+        f |= uint64_t(s) << j, cn += s;
+      }
+    }
+    int x = cn;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int u = __shfl_up_sync(kFull, x, o);
+      if (lane >= o) x += u;
+    }
+    if (lane == 31) wt[w] = x;
+    __syncthreads();
+    if (li < nl) {
+      int e = x - cn;
+      for (int v = li * WPL; v < w; v++) e += wt[v];
+      short* pl = pre + li * (L + 1) + wsg * SEG + EL * lane;
+#pragma unroll
+      for (int j = 0; j < EL; j++) {
+        pl[j] = short(e);
+        e += int((f >> j) & 1);
+      }
+      if (wsg == WPL - 1 && lane == 31) pre[li * (L + 1) + L] = short(e);
+    }
+  }
+  __syncthreads();
+  int* orow = kFinal ? idx + (size_t)row * R::kLd : nullptr;
+  Cand* olist = kFinal ? nullptr : out + ((size_t)row * nout + blockIdx.x) * L;
+  for (int i = tid; i < nl * L; i += 512) {
+    const int li = i / L, j = i % L, g = sg[i];
+    if (g == INT_MAX || key64(sk[i], g) < T) continue;
+    int pos = pre[li * (L + 1) + j];
+    for (int m = 0; m < nl; m++) {
+      if (m == li) continue;
+      int lo = 0, hi = cnt[m];  // lower_bound of g in list m
+      const int* a = sg + m * L;
+      while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (a[mid] < g) lo = mid + 1;
+        else hi = mid;
+      }
+      pos += pre[m * (L + 1) + lo];
+    }
+    if constexpr (kFinal) {
+      if constexpr (R::kPool == 4) reinterpret_cast<int4*>(orow)[pos] = make_int4(4 * g, 4 * g + 1, 4 * g + 2, 4 * g + 3);
+      else orow[pos] = g;
+    } else {
+      olist[pos] = {sk[i], g};
+    }
+  }
+  if (kFinal) final_tail<R, 512>(orow, K, p, row, cntout);
+  else list_tail<R>(olist, K);
+}
+
 // ---- sampled-bound path (Hy4 P2114): T0 and the candidates' top K -------------------------------------------------------
 // sample keys Lk [rows][ldl] → T0 = the K-th largest key64 of the row's sample (0 when it has ≤ K); cnt = 0.
 // app (GLM P2110): the sample's keys ≥ T0 appended to the row's candidates (cnt = their number) — the model's score pass
@@ -411,7 +536,7 @@ __global__ void __launch_bounds__(256) k_t0(const uint32_t* __restrict__ Lk, int
   const int r = r0 + blockIdx.x, tid = threadIdx.x;
   const int n = sample_count(row_ul<R>(seqs, B, r, rank, nrank), st);
   const uint32_t* kr = Lk + (size_t)blockIdx.x * ldl;
-  auto gof = [=](int i) { return global(sample_lg(i, st), rank, nrank); };
+  auto gof = [=](int i) { return global<R>(sample_lg(i, st), rank, nrank); };
   if (!app) {
     if (tid == 0) cnt[blockIdx.x] = 0;
     if (n <= R::kTop) {
@@ -447,16 +572,17 @@ __global__ void __launch_bounds__(256) k_t0(const uint32_t* __restrict__ Lk, int
   __syncthreads();
   if (tid == 0) cnt[blockIdx.x] = nap;
 }
-// candidates ck / cg [rows][ld] (cnt each) → the top K by key64, sorted by g (bitonic over kList, pads INT_MAX) → list.
+// candidates ck / cg [rows][ld] (cnt each) → the top K by key64, sorted by g (bitonic over L, pads INT_MAX) → list.
 // 256 threads.
 template <class R>
 __global__ void __launch_bounds__(256) k_csel(const uint32_t* __restrict__ ck, const int* __restrict__ cg, long ld,
                                               const int* __restrict__ cnt, const Seq* __restrict__ seqs, int B, int r0,
                                               int rank, int nrank, Cand* __restrict__ out) {
   check_rule<R>();
+  constexpr int L = list_len<R>();
   __shared__ RadixSh sh;
-  __shared__ uint32_t sk[kList];
-  __shared__ int sg[kList];
+  __shared__ uint32_t sk[L];
+  __shared__ int sg[L];
   __shared__ int nsel;
   const int r = r0 + blockIdx.x, tid = threadIdx.x;
   const int K = min(R::kTop, row_ul<R>(seqs, B, r, rank, nrank)), cn = cnt[blockIdx.x];
@@ -476,12 +602,12 @@ __global__ void __launch_bounds__(256) k_csel(const uint32_t* __restrict__ ck, c
     }
   }
   __syncthreads();
-  for (int i = K + tid; i < kList; i += 256) sk[i] = 0, sg[i] = INT_MAX;
+  for (int i = K + tid; i < L; i += 256) sk[i] = 0, sg[i] = INT_MAX;
   __syncthreads();
-  for (int k = 2; k <= kList; k <<= 1)
+  for (int k = 2; k <= L; k <<= 1)
     for (int j = k >> 1; j > 0; j >>= 1) {
 #pragma unroll
-      for (int h = 0; h < kList / 256; h++) {
+      for (int h = 0; h < L / 256; h++) {
         const int i = tid + 256 * h, ixj = i ^ j;
         if (ixj > i) {
           const bool up = (i & k) == 0;
@@ -495,7 +621,7 @@ __global__ void __launch_bounds__(256) k_csel(const uint32_t* __restrict__ ck, c
       }
       __syncthreads();
     }
-  Cand* o = out + (size_t)blockIdx.x * kList;
+  Cand* o = out + (size_t)blockIdx.x * L;
   for (int i = tid; i < K; i += 256) o[i] = {sk[i], sg[i]};
   list_tail<R>(o, K);
 }
@@ -508,33 +634,40 @@ __global__ void __launch_bounds__(256) k_csel(const uint32_t* __restrict__ ck, c
 // full 32 bits: the lowest pools first, in index order. Sorted by g (bitonic) → the dense path's list, the same bits.
 // kHist (GLM P2112): the first level's counts are the score pass's gh [rows][2048], and the key passes load 4 uint4 a
 // thread ahead (the same counts, the same members: the lists do not depend on the order keys are visited in).
-// Lk [rows][ldl] (16-byte rows) → out [rows][kList]; cap ≤ kDselCap (tests: less).
-constexpr int kDselThreads = 512, kDselCap = 3072;
-struct DselSh {
+// Lk [rows][ldl] (16-byte rows) → out [rows][L]; cap ≤ dsel_cap<R>() (kDselCap for 512-entry lists, else kDselCapW:
+// the static shared memory of 2048-entry lists; tests: less). L / 512 list entries a thread.
+constexpr int kDselThreads = 512, kDselCap = 3072, kDselCapW = 2048;
+template <int L, int CAP>
+struct DselShT {
   int hist[2048];
-  uint32_t sk[kList];
-  int sg[kList];
-  uint32_t ck[kDselCap];
-  int cg[kDselCap];
+  uint32_t sk[L];
+  int sg[L];
+  uint32_t ck[CAP];
+  int cg[CAP];
   int wsum[kDselThreads / 32];
   int nsel, ncand, dsel, dneed, dcnt;
   RadixSh rsh;
 };
+using DselSh = DselShT<kList, kDselCap>;
+template <class R>
+__host__ __device__ constexpr int dsel_cap() {
+  return list_len<R>() == kList ? kDselCap : kDselCapW;
+}
 template <class R, bool PDL = false, bool kHist = false>
 __global__ void __launch_bounds__(kDselThreads) k_dsel(const uint32_t* __restrict__ Lk, int ldl,
                                                        const Seq* __restrict__ seqs, int B, int r0, int rank, int nrank,
                                                        Cand* __restrict__ out, int cap, const int* __restrict__ gh) {
   check_rule<R>();
   enter<PDL>();
-  constexpr int kNT = kDselThreads;
-  static_assert(kNT == kList, "one list entry a thread");
-  __shared__ DselSh sh;
+  constexpr int kNT = kDselThreads, L = list_len<R>(), E = L / kNT;  // list entries a thread
+  static_assert(L % kNT == 0, "whole list entries a thread");
+  __shared__ DselShT<L, dsel_cap<R>()> sh;
   const int r = r0 + blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
   const int ul = row_ul<R>(seqs, B, r, rank, nrank);
-  Cand* o = out + (size_t)blockIdx.x * kList;
+  Cand* o = out + (size_t)blockIdx.x * L;
   const uint32_t* kr = Lk + (size_t)blockIdx.x * ldl;
   if (ul <= R::kTop) {  // every local pool (none for rows whose pools all fit the top: the merge lists their tokens)
-    for (int i = tid; i < ul; i += kNT) o[i] = {kr[i], global(i, rank, nrank)};
+    for (int i = tid; i < ul; i += kNT) o[i] = {kr[i], global<R>(i, rank, nrank)};
     list_tail<R>(o, ul);
     return;
   }
@@ -610,10 +743,10 @@ __global__ void __launch_bounds__(kDselThreads) k_dsel(const uint32_t* __restric
     const uint32_t pk = shp == 0 ? k : k >> shp;
     if (pk > P) {
       const int at = atomicAdd(&sh.nsel, 1);
-      sh.sk[at] = k, sh.sg[at] = global(i, rank, nrank);
+      sh.sk[at] = k, sh.sg[at] = global<R>(i, rank, nrank);
     } else if (pk == P && fits) {
       const int at = atomicAdd(&sh.ncand, 1);
-      sh.ck[at] = k, sh.cg[at] = global(i, rank, nrank);
+      sh.ck[at] = k, sh.cg[at] = global<R>(i, rank, nrank);
     }
   });
   __syncthreads();
@@ -639,33 +772,44 @@ __global__ void __launch_bounds__(kDselThreads) k_dsel(const uint32_t* __restric
       const int pos = before + __popc(bal & ((1u << lane) - 1));
       if (m && pos < left) {
         const int at = atomicAdd(&sh.nsel, 1);
-        sh.sk[at] = P, sh.sg[at] = global(i, rank, nrank);
+        sh.sk[at] = P, sh.sg[at] = global<R>(i, rank, nrank);
       }
       left -= min(tot, left), b0 += kNT;
       __syncthreads();
     }
   }
-  if constexpr (R::kTop < kList) {  // (K = kList: every entry selected)
+  if constexpr (R::kTop < L) {  // (K = L: every entry selected)
     __syncthreads();
-    if (tid >= R::kTop) sh.sk[tid] = 0, sh.sg[tid] = INT_MAX;
+#pragma unroll
+    for (int h = 0; h < E; h++) {
+      const int i = tid + kNT * h;
+      if (i >= R::kTop) sh.sk[i] = 0, sh.sg[i] = INT_MAX;
+    }
   }
   __syncthreads();
   // the K selected (unordered) → ascending g
-  for (int k = 2; k <= kList; k <<= 1)
+  for (int k = 2; k <= L; k <<= 1)
     for (int j = k >> 1; j > 0; j >>= 1) {
-      const int i = tid, ixj = i ^ j;
-      if (ixj > i) {
-        const bool up = (i & k) == 0;
-        const int a = sh.sg[i], b = sh.sg[ixj];
-        if ((a > b) == up) {
-          sh.sg[i] = b, sh.sg[ixj] = a;
-          const uint32_t tk = sh.sk[i];
-          sh.sk[i] = sh.sk[ixj], sh.sk[ixj] = tk;
+#pragma unroll
+      for (int h = 0; h < E; h++) {
+        const int i = tid + kNT * h, ixj = i ^ j;
+        if (ixj > i) {
+          const bool up = (i & k) == 0;
+          const int a = sh.sg[i], b = sh.sg[ixj];
+          if ((a > b) == up) {
+            sh.sg[i] = b, sh.sg[ixj] = a;
+            const uint32_t tk = sh.sk[i];
+            sh.sk[i] = sh.sk[ixj], sh.sk[ixj] = tk;
+          }
         }
       }
       __syncthreads();
     }
-  o[tid] = tid < R::kTop ? Cand{sh.sk[tid], sh.sg[tid]} : unused<R>(tid, R::kTop);
+#pragma unroll
+  for (int h = 0; h < E; h++) {
+    const int i = tid + kNT * h;
+    o[i] = i < R::kTop ? Cand{sh.sk[i], sh.sg[i]} : unused<R>(i, R::kTop);
+  }
 }
 
 // GLM P2113 idx_pf_hist: the sampled bound's two row kernels in P2109's form — exact counts of 11-bit key prefixes (then
@@ -793,7 +937,7 @@ __global__ void __launch_bounds__(kLvThreads) k_t0s(const uint32_t* __restrict__
     at = __shfl_sync(kFull, at, 0);
     if (keep) {
       const int o = at + __popc(bal & ((1u << lane) - 1));
-      ko[o] = k, go[o] = global(sample_lg(i, st), rank, nrank);
+      ko[o] = k, go[o] = global<R>(sample_lg(i, st), rank, nrank);
     }
   }
   __syncthreads();
@@ -807,12 +951,12 @@ __global__ void __launch_bounds__(kLvThreads) k_csels(const uint32_t* __restrict
                                                       const Seq* __restrict__ seqs, int B, int r0, int rank, int nrank,
                                                       Cand* __restrict__ out) {
   check_rule<R>();
-  constexpr int kNT = kLvThreads;
-  static_assert(kNT == kList, "one list entry a thread");
+  constexpr int kNT = kLvThreads, L = list_len<R>(), E = L / kNT;  // list entries a thread
+  static_assert(L % kNT == 0, "whole list entries a thread");
   __shared__ LvSh sh;
   __shared__ RadixSh rsh;
-  __shared__ uint32_t sk[kList];
-  __shared__ int sg[kList];
+  __shared__ uint32_t sk[L];
+  __shared__ int sg[L];
   __shared__ uint32_t mk[kCselCap];
   __shared__ int mg[kCselCap];
   __shared__ int nsel, nmem;
@@ -865,24 +1009,31 @@ __global__ void __launch_bounds__(kLvThreads) k_csels(const uint32_t* __restrict
     }
   }
   __syncthreads();
-  for (int i = nsel + tid; i < kList; i += kNT) sk[i] = 0, sg[i] = INT_MAX;  // nsel = K
+  for (int i = nsel + tid; i < L; i += kNT) sk[i] = 0, sg[i] = INT_MAX;  // nsel = K
   __syncthreads();
-  for (int k = 2; k <= kList; k <<= 1)  // ascending g (one element a thread)
+  for (int k = 2; k <= L; k <<= 1)  // ascending g (E elements a thread)
     for (int j = k >> 1; j > 0; j >>= 1) {
-      const int i = tid, ixj = i ^ j;
-      if (ixj > i) {
-        const bool up = (i & k) == 0;
-        const int a = sg[i], b = sg[ixj];
-        if ((a > b) == up) {
-          sg[i] = b, sg[ixj] = a;
-          const uint32_t t = sk[i];
-          sk[i] = sk[ixj], sk[ixj] = t;
+#pragma unroll
+      for (int h = 0; h < E; h++) {
+        const int i = tid + kNT * h, ixj = i ^ j;
+        if (ixj > i) {
+          const bool up = (i & k) == 0;
+          const int a = sg[i], b = sg[ixj];
+          if ((a > b) == up) {
+            sg[i] = b, sg[ixj] = a;
+            const uint32_t t = sk[i];
+            sk[i] = sk[ixj], sk[ixj] = t;
+          }
         }
       }
       __syncthreads();
     }
-  Cand* o = out + (size_t)blockIdx.x * kList;
-  o[tid] = tid < K ? Cand{sk[tid], sg[tid]} : unused<R>(tid, K);
+  Cand* o = out + (size_t)blockIdx.x * L;
+#pragma unroll
+  for (int h = 0; h < E; h++) {
+    const int i = tid + kNT * h;
+    o[i] = i < K ? Cand{sk[i], sg[i]} : unused<R>(i, K);
+  }
 }
 
 // ---- launches ----------------------------------------------------------------------------------------------------------
@@ -893,31 +1044,72 @@ void launch(bool pdl, void (*kb)(P...), void (*kp)(P...), dim3 g, dim3 b, size_t
   else kb<<<g, b, smem, s>>>(static_cast<P>(args)...);
 }
 
+// k_merge's 512-entry lists of 4-token pools; any other rule takes k_mergew
+template <class R>
+constexpr bool narrow() {
+  return list_len<R>() == kList && R::kPool == 4;
+}
+// k_mergew's dynamic shared memory limit, once per rule (first call: before a graph capture — every engine warms up eagerly)
+template <class R>
+void mergew_init() {
+  static const bool done = [] {
+    const int b = int(mergew_smem<R>());
+    CUDA_CHECK(cudaFuncSetAttribute(k_mergew<R, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
+    CUDA_CHECK(cudaFuncSetAttribute(k_mergew<R, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
+    CUDA_CHECK(cudaFuncSetAttribute(k_mergew<R, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
+    CUDA_CHECK(cudaFuncSetAttribute(k_mergew<R, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
+    return true;
+  }();
+  (void)done;
+}
+
 // the dense path of one pass of rows r0 … r0 + rows − 1: fp32 scores L [rows][ldl] at the local index → this rank's
-// lists out [rows][kList]; nch = cdiv(the most local pools, kC0) chunks, la / lb: the merge tree's lists
-// ([rows][nch][kList], [rows][cdiv(nch, kFan)][kList]; unused when nch = 1)
+// lists out [rows][list_len]; nch = cdiv(the most local pools, kC0) chunks, la / lb: the merge tree's lists
+// ([rows][nch][list_len], [rows][cdiv(nch, fan_of)][list_len]; unused when nch = 1)
 template <class R>
 void select_dense(const float* L, int ldl, const Seq* seqs, int B, int r0, int rows, int rank, int nrank, int nch,
                   Cand* la, Cand* lb, Cand* out, bool pdl, cudaStream_t s) {
+  constexpr int LL = list_len<R>();
   Cand* o0 = nch == 1 ? out : la;
   launch(pdl, k_sel0<R, false>, k_sel0<R, true>, dim3(nch, rows), dim3(512), 0, s, L, ldl, seqs, B, r0, rank, nrank, o0,
      nch);
   Cand *in = la, *nx = lb;
-  for (int n = nch; n > 1;) {
-    const int no = cdiv(n, kFan);
-    Cand* o = no == 1 ? out : nx;
-    launch(pdl, k_merge<R, false, false>, k_merge<R, false, true>, dim3(no, rows), dim3(512), 0, s, in, long(n) * kList,
-       long(kList), n, o, no, seqs, B, (int*)nullptr, (int*)nullptr);
-    std::swap(in, nx);
-    n = no;
+  if constexpr (narrow<R>()) {
+    for (int n = nch; n > 1;) {
+      const int no = cdiv(n, kFan);
+      Cand* o = no == 1 ? out : nx;
+      launch(pdl, k_merge<R, false, false>, k_merge<R, false, true>, dim3(no, rows), dim3(512), 0, s, in,
+         long(n) * kList, long(kList), n, o, no, seqs, B, (int*)nullptr, (int*)nullptr);
+      std::swap(in, nx);
+      n = no;
+    }
+  } else {
+    if (nch > 1) mergew_init<R>();
+    for (int n = nch; n > 1;) {
+      const int no = cdiv(n, kFanW);
+      Cand* o = no == 1 ? out : nx;
+      launch(pdl, k_mergew<R, false, false>, k_mergew<R, false, true>, dim3(no, rows), dim3(512), mergew_smem<R>(), s,
+         in, long(n) * LL, long(LL), n, o, no, seqs, B, (int*)nullptr, (int*)nullptr);
+      std::swap(in, nx);
+      n = no;
+    }
   }
 }
-// the final merge: cand [nrank][M][kList] (rank order) → idx [M][kLd] (+ cnt [M], kCount)
+// the final merge: cand [nrank][M][list_len] (rank order) → idx [M][kLd] (+ cnt [M], kCount). k_mergew rules: nrank ≤
+// kFanW; cand may be null when every row is dense (kDense, U ≤ kTop).
 template <class R>
 void merge_final(const Cand* cand, int nrank, const Seq* seqs, int B, int M, int* idx, int* cnt, bool pdl,
                  cudaStream_t s) {
-  launch(pdl, k_merge<R, true, false>, k_merge<R, true, true>, dim3(1, M), dim3(512), 0, s, cand, long(kList),
-     long(M) * kList, nrank, (Cand*)nullptr, 1, seqs, B, idx, cnt);
+  if constexpr (narrow<R>()) {
+    launch(pdl, k_merge<R, true, false>, k_merge<R, true, true>, dim3(1, M), dim3(512), 0, s, cand, long(kList),
+       long(M) * kList, nrank, (Cand*)nullptr, 1, seqs, B, idx, cnt);
+  } else {
+    if (nrank > kFanW) qlog::fail("idxsel", "merge_final: %d rank lists > %d", nrank, kFanW);
+    mergew_init<R>();
+    constexpr int LL = list_len<R>();
+    launch(pdl, k_mergew<R, true, false>, k_mergew<R, true, true>, dim3(1, M), dim3(512), mergew_smem<R>(), s, cand,
+       long(LL), long(M) * LL, nrank, (Cand*)nullptr, 1, seqs, B, idx, cnt);
+  }
 }
 
 }  // namespace

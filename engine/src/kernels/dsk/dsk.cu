@@ -297,8 +297,8 @@ __global__ void __launch_bounds__(128) k_attn(const bf16* __restrict__ q, int ld
 #pragma unroll
   for (int e = 0; e < 2; e++) {
     const int j = (e ? r1 : r0) / grp;
-    const long long me = sq.pos + (causal ? j : 0);
-    hi[e] = causal ? sq.pos + j : sq.pos + block - 1;
+    const long long me = sq.pos + (causal ? j : 0);  // causal 2 (non-causal, row window): the row's own position
+    hi[e] = causal == 1 ? sq.pos + j : sq.pos + block - 1;
     lo[e] = window ? (me - window + 1 > 0 ? me - window + 1 : 0) : 0;
   }
   uint32_t qa[8][4];
@@ -618,7 +618,7 @@ int attn_chunks(int hmax, int block, int window) {
   return sp.n > (long long)kMaxChunks * kChunk ? kMaxChunks : sp.nch;
 }
 void attn(const bf16* q, int ldq, const Seq* seq, int B, int block, int grp, Caches c, int layer, bool causal,
-          int window, int hmax, void* ws, bf16* o, cudaStream_t s, bool pdl) {
+          int window, int hmax, void* ws, bf16* o, cudaStream_t s, bool pdl, bool row_window) {
   const int R = block * grp;
   if (R % 16 || R > kMaxRows) qlog::fail("dsk", "attention: %d query rows a kv head (block %d × %d)", R, block, grp);
   static bool attr = false;
@@ -631,7 +631,7 @@ void attn(const bf16* q, int ldq, const Seq* seq, int B, int block, int grp, Cac
   }
   float* w = static_cast<float*>(ws);
   const dim3 grid(attn_chunks(hmax, block, window), c.kvh, B), thr(2 * R);
-  const int cz = causal ? 1 : 0;
+  const int cz = causal ? 1 : (row_window && window ? 2 : 0);  // 2: non-causal, each row's own window bound
   using K = void (*)(const bf16*, int, const Seq*, int, int, Caches, int, int, int, float*);
   const K ks[2][2][2] = {{{k_attn<false, false, false>, k_attn<false, false, true>},
                           {k_attn<false, true, false>, k_attn<false, true, true>}},

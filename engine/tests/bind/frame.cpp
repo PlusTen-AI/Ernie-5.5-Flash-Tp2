@@ -152,6 +152,7 @@ struct Toy {
   std::vector<int> slot, ss, pos, lr;
   long hist[SLOTS] = {};
   Lanes lanes;
+  float last_ms = 0;  // the last run's wall (main stream events around the plan)
 
   void init(int w, int r, const std::string& ip, int port) {
     world = w, rank = r;
@@ -482,15 +483,15 @@ struct Toy {
       for (int i = 0; i < 16; i++) l.push_back(i);
       return Case{{0, 1, 2, 3}, {4, 4, 4, 4}, {1, 2, 3, 4}, l, true};
     }
-    if (n == "prefill") return Case{{3}, {1024}, {}, {0, 255, 256, 511, 512, 767, 768, 1023}, false};
+    if (n == "prefill" || n == "prefill.wave") return Case{{3}, {1024}, {}, {0, 255, 256, 511, 512, 767, 768, 1023}, false};
     qlog::fail("toy", "case %s", n.c_str());
   }
   PMode mode(const std::string& n, bool derived) {
     PMode m;
     if (!derived) return m;
-    if (n == "prefill") {
+    if (n == "prefill" || n == "prefill.wave") {  // (.wave: the lanes in the wavefront order, PMode::wave)
       lanes.plan(M, 4, 128);
-      m.lanes = &lanes, m.sp = world == 2;
+      m.lanes = &lanes, m.sp = world == 2, m.wave = n == "prefill.wave" ? 1 : 0;
     } else {
       m.sides = true, m.l2pf = true, m.nside = 3, m.cuts = prog.auto_cuts(2, 1.0);
     }
@@ -503,8 +504,17 @@ struct Toy {
     set_step(k.slots, k.rows, k.verify, k.lrows);
     const PMode m = mode(n, derived);
     const auto& P = prog.plan(M, m);
-    if (derived && n != "prefill") prog.run(P, &graphs, {M, B, NR, long(verify), long(k.slots.size())}, 256);
+    cudaEvent_t e0, e1;  // (the step's wall: last_ms)
+    CUDA_CHECK(cudaEventCreate(&e0));
+    CUDA_CHECK(cudaEventCreate(&e1));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    CUDA_CHECK(cudaEventRecord(e0, s));
+    if (derived && m.lanes == nullptr) prog.run(P, &graphs, {M, B, NR, long(verify), long(k.slots.size())}, 256);
     else prog.exec(P);
+    CUDA_CHECK(cudaEventRecord(e1, s));
+    CUDA_CHECK(cudaEventSynchronize(e1));
+    CUDA_CHECK(cudaEventElapsedTime(&last_ms, e0, e1));
+    cudaEventDestroy(e0), cudaEventDestroy(e1);
     if (verify) cache->commit(k.slots, k.keep, s);
     CUDA_CHECK(cudaStreamSynchronize(s));
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -586,6 +596,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("setup", [] { g_toy->setup(); });
   m.def("run", [](const std::string& n, bool derived) { return g_toy->run(n, derived); });
   m.def("info", [](const std::string& n, bool full) { return g_toy->info(n, full); });
+  m.def("last_ms", [] { return double(g_toy->last_ms); });
   m.def("table", [] { return g_toy->prog.table(); });
   m.def("close", [] {
     g_toy->close();

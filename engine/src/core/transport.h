@@ -37,6 +37,70 @@ struct AgPiece {
 };
 constexpr int kAgMaxPieces = 5;
 
+// all_to_all (the head-keyed exchange): one piece of every row (bytes; width, strides and addresses multiples of 16).
+// This rank's rows for rank k at src + k·src_k + m·src_ld land on rank k at dst + r·dst_k + m·dst_ld (r = this rank,
+// on rank k's own dst); this rank's own part (k = r) is copied src → dst too, unless it is already there
+struct A2aPiece {
+  const void* src;
+  void* dst;
+  long long src_ld, src_k, dst_ld, dst_k;
+  int width;
+};
+constexpr int kA2aMaxPieces = 4;
+
+// all_reduce_add_norm (an all-reduce fused with the residual add and the next RMSNorm) — one descriptor for the fused
+// call and for the plain add + norm (add_rmsnorm, kernels/comm/ring.h), so both give the same bits. Rows m < M of H
+// elements (H a multiple of 256, ≤ 8192), leading dimensions in elements (y8: bytes):
+//   S  = Σ_k part_k in rank order, fp32 adds ((p0 + p1) + p2) + …; bf16 partials (f32 false): S rounded to bf16 once
+//        (all_reduce_bf16's bits), fp32 partials: S kept fp32 (all_reduce_f32's) — add_rmsnorm: S = part itself
+//   h  = bf16(float(res) + S)                                   → res_out (may be res; null: not written)
+//   y  = by ArNorm::rule — kTwice (the default): bf16(float(bf16(h · rstd)) · float(w)), rstd = 1 / sqrt(ss / H + eps)
+//        (IEEE div / sqrt); kOnce (vLLM's csrc/layernorm_kernels.cu rms_norm / fused_add_rms_norm, and its Triton
+//        _rms_norm): bf16((h · rstd) · float(w)) in fp32, rstd = rsqrtf(ss / H + eps) (div.rn; rsqrt.approx as theirs),
+//        ss = Σ h² in a fixed order: thread t of H / 8 sums its 8 columns [8t, 8t + 8) in order (fadd of fmul, no
+//        FMA), a warp's 32 sums by an xor tree (16, 8, 4, 2, 1), the H / 256 warps' sums in warp order — per row,
+//        whatever M (batch-invariant)
+//   y8, ys (optional, null: none): y as the W8A8 operand of the next FP8-block GEMM — ActF32 (kernels/gemm/
+//        gemm_act.cuh act_q8_group: e4m3 a 1 × 128 group, fp32 scale amax / 448): the bytes that GEMM's own
+//        activation quantization writes from y
+struct ArNorm {
+  const void* part = nullptr;  // [M] rows at part + m·ld_part (fp32 or bf16 by f32); the fused call: null = posted
+  long long ld_part = 0;       // (the producer wrote this rank's rows at post_dst().at(), H elements a row, packed);
+                               // add_rmsnorm: null = no sum (h = res)
+  bool f32 = true;
+  const bf16* res = nullptr;   // the residual rows (required)
+  long long ld_res = 0;
+  bf16* res_out = nullptr;
+  long long ld_res_out = 0;
+  const bf16* w = nullptr;     // [H] the norm's weight
+  float eps = 1e-5f;
+  bf16* y = nullptr;           // the norm's output rows (required)
+  long long ld_y = 0;
+  uint8_t* y8 = nullptr;       // [M] rows of H e4m3 bytes (ld_y8 bytes apart)
+  long long ld_y8 = 0;
+  float* ys = nullptr;         // [M] rows of H / 128 fp32 scales (ld_ys floats apart)
+  long long ld_ys = 0;
+  int H = 0, M = 0;
+  enum class Rule : unsigned char { kTwice = 0, kOnce = 1 };  // y's rounding rule (above); a model's rule, not a patch
+  Rule rule = Rule::kTwice;
+};
+
+// all_reduce_add_norm with part = null (Pico's posted partials): where a producer kernel writes this rank's
+// contribution to the transport's NEXT call — read on the GPU (the slot turns with every call, also in graph replays).
+// The producer runs on the stream of the call, after the transport's previous call and before this one, with no other
+// collective of this transport between them (no asynchronous ticket outstanding: Comm refuses the posted call then);
+// at most cap bytes. Read at() after the producer's griddepcontrol.wait when it is a programmatic dependent.
+struct PostDst {
+  char* own = nullptr;                      // slot 0's own send buffer
+  long long slot = 0;                       // bytes from one slot's own send buffer to the next
+  long long cap = 0;                        // bytes a contribution may have
+  int slots = 0;                            // buffer sets
+  const unsigned long long* seq = nullptr;  // device: the transport's last finished call
+  __host__ __device__ char* at() const {
+    return own + ((*reinterpret_cast<const volatile unsigned long long*>(seq) + 1) % unsigned(slots)) * slot;
+  }
+};
+
 // P707: one byte range of a put — src: GPU-readable bytes of this rank (in zc_alloc memory: sent from there; else staged
 // by the copy engine); dst = where it lands on the receiving rank, given as this rank's address of the same place (the
 // same offset in the same-numbered region); to = the receiving rank (−1: world 2's only peer)
@@ -105,6 +169,23 @@ class Transport {
   // bytes in those rows as all_gather(p, np, M, …) — no arithmetic.
   virtual void exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) { all_gather(p, np, M, s, bg); }
 
+  // The head-keyed exchange (optional; the ring: kernels/comm/ring.h): np ≤ kA2aMaxPieces pieces of rows [M] (A2aPiece
+  // above) — rank k receives every rank's part k. Bytes moved, no arithmetic. bg: issued under compute (few CTAs).
+  // Without it Comm does world 2 itself (the peer's part as a row gather + the own part's copy) and stops at world > 2
+  virtual bool has_all_to_all() const { return false; }
+  virtual void all_to_all(const A2aPiece* p, int np, int M, cudaStream_t s, bool bg) {
+    (void)p, (void)np, (void)M, (void)s, (void)bg;
+    qlog::fail("comm", "%s transport: no all_to_all", name());
+  }
+  // The all-reduce of a.part fused with the residual add and the RMSNorm (ArNorm above; optional: the ring). Without
+  // it Comm runs the all-reduce on a copy and then add_rmsnorm (the same bits; no posted partials)
+  virtual bool has_add_norm() const { return false; }
+  virtual void all_reduce_add_norm(const ArNorm& a, cudaStream_t s) {
+    (void)a, (void)s;
+    qlog::fail("comm", "%s transport: no all_reduce_add_norm", name());
+  }
+  virtual bool post_dst(PostDst* d) const { (void)d; return false; }  // posted partials (ArNorm.part null) possible
+
   // P707 zero-copy puts (optional: a transport without them returns nullptr / false, and the engine keeps gathers).
   // zc_alloc: every rank, the same sizes in the same order (nullptr on all if any fails); freed by the destructor.
   virtual void* zc_alloc(size_t bytes) { (void)bytes; return nullptr; }
@@ -120,6 +201,7 @@ class Transport {
 
 // The ring (world > 2): defined by kernels/comm/ring*.cu. comm.cc has a weak stand-in that stops with "no ring transport
 // in this build", so the common layer links before the ring exists. max_elems: bf16 elements of one call's staging.
-std::unique_ptr<Transport> make_ring_transport(const Topo& t, size_t max_elems);
+// channel / channels: P714 (core/comm.h) — Comm's second ring for its gathers (kernels/comm/ring.h)
+std::unique_ptr<Transport> make_ring_transport(const Topo& t, size_t max_elems, int channel = 0, int channels = 1);
 
 }  // namespace PLUS_NS

@@ -81,6 +81,80 @@ struct SpecRule {
     return pr >= th[n + 1];
   }
 };
+// A model with two drafters (a default one — the checkpoint's own chain — and a block drafter): which of them drafts a
+// sequence's next round. One drafter a sequence a round; a round of several sequences may hold both kinds (each drafter
+// drafts its sequences, one verify step, the accept per slot with the q its drafts came from) — any choice is exact:
+// the target verifies. The choice is a function of the sequence's own rounds only (what each drafter's rounds
+// emitted) and of cost constants the model gives (table ms of the round for this sequence: no clock), so it is the
+// same on every rank and on every replay.
+//   rate of a drafter = emitted tokens / table ms over a window (sums decayed by 1 / 8 a round of that drafter)
+//   start on the default (0). After `warm` rounds, and then every `per` rounds, the other drafter gets a probe of
+//   `probe` rounds; it takes over when its probe rate beats the active window's by `margin`, else the next probe
+//   comes after twice as many rounds (≤ period_max; back to `period` after a takeover). The first rounds of a reply
+//   never lock the choice: every window keeps moving and the probes keep coming.
+//   early probe: `up` rounds of the default in a row that verified its full chain and had every draft accepted (the
+//   only rounds a longer block can add tokens to) — at once, at most one every `period` / 4 rounds.
+//   fallback: the block drafter active and its window under the default's last window by `margin` → the default now.
+// The model calls round() for every sequence of a round that verified drafts (never for copy rounds, caps to one row,
+// constrained rows) with the drafter that drafted it, then next() when it drafts. Off = never construct it.
+struct SpecPick {
+  int warm = 8, probe = 4, period = 32, period_max = 128, up = 2;
+  float margin = 0.05f;
+  struct Slot {
+    int active = 0, probing = -1, left = 0, since = 0, per = 0, full_run = 0, last_early = 0;
+    bool first = true;
+    double e[2] = {0, 0}, t[2] = {0, 0};  // decayed sums: emitted tokens, table ms
+    double pe = 0, pt = 0;                // the running probe's sums
+    long rounds[2] = {0, 0}, probes = 0, takeovers = 0;
+  };
+  std::vector<Slot> s;
+  void init(int slots) { s.assign(size_t(slots), Slot{}); }
+  void reset(int slot) {  // a new reply in the slot: the choice starts over (the counters stay: totals)
+    Slot& q = s.at(size_t(slot));
+    const Slot o = q;
+    q = Slot{};
+    q.rounds[0] = o.rounds[0], q.rounds[1] = o.rounds[1], q.probes = o.probes, q.takeovers = o.takeovers;
+  }
+  int next(int slot) const {
+    const Slot& q = s.at(size_t(slot));
+    return q.probing >= 0 ? q.probing : q.active;
+  }
+  static double rate(double e, double t) { return t > 0 ? e / t : 0.0; }
+  // one round of `slot` drafted by `drafter`: tokens emitted, its table ms, full = the drafter's full length was
+  // verified and every draft accepted
+  void round(int slot, int drafter, int emitted, double ms, bool full) {
+    Slot& q = s.at(size_t(slot));
+    if (drafter < 0 || drafter > 1 || !(ms > 0)) return;
+    q.rounds[drafter]++;
+    if (q.per <= 0) q.per = period;
+    if (q.probing >= 0) {
+      if (drafter != q.probing) return;  // (a round the probe did not draft: not counted)
+      q.pe += emitted, q.pt += ms;
+      if (--q.left > 0) return;
+      const int other = q.probing;
+      const bool take = rate(q.pe, q.pt) > rate(q.e[q.active], q.t[q.active]) * (1.0 + margin);
+      q.e[other] = q.pe, q.t[other] = q.pt;  // the other's window starts from its probe
+      if (take) q.active = other, q.per = period, q.takeovers++;
+      else q.per = q.per * 2 > period_max ? period_max : q.per * 2;
+      q.probing = -1, q.since = 0, q.full_run = 0, q.pe = q.pt = 0, q.first = false;
+      return;
+    }
+    if (drafter != q.active) return;
+    q.e[drafter] = q.e[drafter] * 0.875 + emitted, q.t[drafter] = q.t[drafter] * 0.875 + ms;
+    q.since++, q.last_early++;
+    q.full_run = full ? q.full_run + 1 : 0;
+    if (q.active == 1 && q.t[0] > 0 && rate(q.e[1], q.t[1]) < rate(q.e[0], q.t[0]) * (1.0 - margin) && q.since >= probe) {
+      q.active = 0, q.since = 0, q.full_run = 0, q.per = period, q.takeovers++;  // fallback to the default
+      return;
+    }
+    const bool early = q.active == 0 && q.full_run >= up && q.last_early >= period / 4 && q.since >= probe;
+    if (q.since >= (q.first ? warm : q.per) || early) {
+      q.probing = 1 - q.active, q.left = probe, q.pe = q.pt = 0, q.probes++;
+      if (early) q.last_early = 0;
+    }
+  }
+};
+
 // round wall time per phase (cudaEvents, ms summed over rounds): verify = the target step, accept = penalties +
 // spec_accept, commit = history / rollback / draft source, draft = the drafter for the next round
 struct SpecStats {
@@ -154,6 +228,9 @@ class Spec {
   bool sparse = false, pen_on = false;
   void pen_rows(float* x, int ld, int off, int Vb, int R, cudaStream_t s) const;
   int world() const { return W_; }
+  // drafts a round at most — the stride of a slot's q rows in qs / qc (a drafter with fewer drafts writes at this
+  // stride: a model with two drafters sizes the loop by the longer one)
+  int ndraft() const { return ND_; }
 
   // P807 strict_think: the model's rule — open / close ids and its special set (close among them or not); off until
   // set (an engine that never calls it: nothing here runs). Every rank calls it alike (the binding, after it made Spec).
