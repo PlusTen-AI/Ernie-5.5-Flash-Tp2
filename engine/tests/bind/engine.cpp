@@ -33,6 +33,7 @@
 #include "model/model.h"
 #include "model/patches.h"
 #include "iface_bind.h"
+#include "lp_bind.h"
 
 namespace {
 std::unique_ptr<e55::Engine> g_e;
@@ -584,6 +585,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("reset", &reset, nogil());
   m.def("pen_begin", &pen_begin, nogil());
   m.def("pen_add", &pen_add, nogil());
+  // *opt* prompt_lp(row0, targets, top) → (lp, rank, ids, lps): prompt log-probabilities (model/lp.cc)
+  PLUS_NS::lpb::def(m, [](int row0, const std::vector<int>& t, int top) { return g_e->prompt_lp(row0, t, top); });
   m.def("draft_init", &draft_init, py::arg("kind"), py::arg("args"));
   m.def("spec_begin", &spec_begin, py::arg("slot"), py::arg("temp"), py::arg("seed"), py::arg("lrow"),
         py::arg("top_k") = 0, py::arg("top_p") = 1.0, py::arg("min_p") = 0.0, py::arg("rep") = 1.0,

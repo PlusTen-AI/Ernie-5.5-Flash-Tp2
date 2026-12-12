@@ -38,6 +38,12 @@ Scenes:
   sse      the HTTP side (server/app.py through stand-ins for fastapi and the chat module, draft rounds): a reply that
            opens with two tokens the parser hides — with max_tokens 1 the stream still shows its first token (the role
            chunk comes with it, not before the prefill; vLLM's), usage counts every generated token (vLLM's)
+  lp       /v1/completions prompt log-probabilities through the HTTP front (the engine's optional prompt_lp): vLLM's
+           two forms (echo + logprobs, prompt_logprobs) — shape and values over a prompt of several chunks, read from 0;
+           a request that does not ask answers as before and makes no prompt_lp call; an engine without the call, a
+           stream, max_tokens > 1 with echo, logprobs alone and the chat endpoint keep the 400; cache_salt (another
+           salt reads from 0, the same one reuses) and ignore_eos (the reply goes on past an end token); plain decoding
+           and draft rounds
   reclaim  memory below the floor: the engine's mem_reclaim is called (once when the watch turns low, again while a
            request waits) and the waiting request is placed when it brings the memory back (no 503); a [mem] line
   mem503   memory below the floor that does not come back: a waiting request ends after server.memory_wait_seconds
@@ -817,6 +823,151 @@ def scene_sse():
           len(body) + 1, f"not streamed: content {msg['content']!r} · usage {whole['usage']}")
 
 
+# ---- prompt log-probabilities, cache_salt, ignore_eos ---------------------------------------------------------------
+class _NoLp(FakeEngine):
+    """a binding without the optional prompt_lp"""
+
+    def __getattribute__(self, n):
+        if n == "prompt_lp":
+            raise AttributeError(n)
+        return super().__getattribute__(n)
+
+
+class _IdChat:
+    """the stand-in chat module for /v1/completions: a token's text is its id and a space"""
+    defaults = {"temperature": 0.0, "top_k": -1, "top_p": 1.0}
+
+    def encode(self, text):
+        return [int(x) for x in text.split()]
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(f"{t} " for t in ids)
+
+    def template_kwargs(self, b):  # (the chat endpoint: one fixed prompt)
+        return {}
+
+    def render(self, msgs, tl, thinking, level, kw):
+        return types.SimpleNamespace(reasoning=False, media=())
+
+    def encode_chat(self, rd):
+        return [20, 21, 22]
+
+
+def scene_lp():
+    """/v1/completions prompt log-probabilities through the HTTP front (vLLM's two forms: echo + logprobs,
+    prompt_logprobs): the response's shape and values (the fake engine's prompt_lp rows in prompt order over several
+    chunks), the prompt read from 0 and nothing reused; requests that do not ask are answered as before and make no
+    prompt_lp call; an engine without the call, a stream, max_tokens > 1 with echo, logprobs without echo and the chat
+    endpoint keep the 400; cache_salt and ignore_eos"""
+    import asyncio
+    import json
+    from fake_engine import lp_fake
+
+    def post(app, b, path="/v1/completions"):
+        return asyncio.run(app.routes[path](_HttpReq(b)))
+
+    def err(resp, text, name):
+        e = (resp.body or {}).get("error", {}) if not isinstance(resp, dict) and isinstance(resp.body, dict) else {}
+        check(getattr(resp, "status_code", 200) == 400 and text in e.get("message", ""),
+              f"{name}: want 400 with {text!r}, got {getattr(resp, 'status_code', 200)} {e.get('message', resp)!r:.160}")
+
+    P = text(700, 61)  # (chunk 256: two fills of 256, one of 187, the last row's step)
+    n = len(P)
+    with _app(_TextParser) as A:
+        for block in (0, 4):
+            R = Run(slots=2, block=block)
+            reqs, submit = [], R.s.submit
+            R.s.submit = lambda r: (reqs.append(r), submit(r))[1]
+            app = A.build(_IdChat(), R.s, "fake/model", 8192)
+            plain = {"prompt": P, "max_tokens": 6, "temperature": 0}
+            a0 = post(app, plain)
+            check(isinstance(a0, dict) and set(a0["choices"][0]) == {"index", "text", "finish_reason", "logprobs"} and
+                  a0["choices"][0]["logprobs"] is None and not R.calls("prompt_lp"),
+                  f"block {block}: a request that does not ask: {a0 if not isinstance(a0, dict) else a0['choices'][0]}")
+            # echo + logprobs 2 (the site's first form, with top 2)
+            e = post(app, {"prompt": P, "max_tokens": 1, "temperature": 0, "echo": True, "logprobs": 2})
+            check(isinstance(e, dict), f"block {block}: echo form → {getattr(e, 'status_code', '')} {getattr(e, 'body', '')}")
+            c, r = e["choices"][0], reqs[-1]
+            L, gen = c["logprobs"], r.slot.hist[n:n + 1] or [r.last]
+            want = [None] + [lp_fake(i, P[i + 1], 2)[0] for i in range(n - 1)]
+            check(r.cached == 0 and e["usage"]["prompt_tokens"] == n and e["usage"]["prompt_tokens_details"] ==
+                  {"cached_tokens": 0}, f"block {block}: echo form reused {r.cached} of a prompt a slot held")
+            check(len(L["tokens"]) == len(L["token_logprobs"]) == len(L["top_logprobs"]) == len(L["text_offset"]) == n + 1
+                  and L["token_logprobs"][:n] == want and L["tokens"][:3] == [f"{t} " for t in P[:3]],
+                  f"block {block}: echo form: {len(L['tokens'])} tokens (want {n + 1}); first values "
+                  f"{L['token_logprobs'][:3]} (want {want[:3]})")
+            check(L["top_logprobs"][0] is None and len(L["top_logprobs"][5]) == 3 and
+                  list(L["top_logprobs"][5].items())[0] == (f"{P[5]} ", want[5]) and
+                  L["text_offset"][2] == len(f"{P[0]} {P[1]} "),
+                  f"block {block}: echo form: top_logprobs[5] {L['top_logprobs'][5]} · offsets {L['text_offset'][:3]}")
+            # (the reply's first token: the last row's most likely one — the fake's greedy draw)
+            check(L["token_logprobs"][n] == -0.25 and c["text"] == "".join(f"{t} " for t in P + gen) and
+                  c["finish_reason"] == "length" and "prompt_logprobs" not in c,
+                  f"block {block}: echo form: the reply's token {L['tokens'][n]!r} {L['token_logprobs'][n]} (want −0.25)")
+            calls = R.calls("prompt_lp")
+            check([len(x[1]) for x in calls] == [256, 256, n - 513, 1] and all(x[0] == 0 and x[2] == 2 for x in calls)
+                  and calls[0][1] == P[1:257] and calls[-1][1] == [-1],
+                  f"block {block}: prompt_lp calls {[(x[0], len(x[1]), x[2]) for x in calls]}")
+            # prompt_logprobs 0 (the site's second form); the reply goes on (max_tokens 5)
+            k0 = len(calls)
+            p = post(app, {"prompt": P, "max_tokens": 5, "temperature": 0, "prompt_logprobs": 0})
+            c, r = p["choices"][0], reqs[-1]
+            PL = c["prompt_logprobs"]
+            check(r.cached == 0 and c["logprobs"] is None and len(PL) == n and PL[0] is None and
+                  all(len(x) == 1 for x in PL[1:]) and PL[7] == {str(P[7]): {"logprob": want[7], "rank": None,
+                                                                             "decoded_token": f"{P[7]} "}},
+                  f"block {block}: prompt_logprobs 0: {len(PL)} rows, [7] = {PL[7] if len(PL) > 7 else None}")
+            check(c["text"] == a0["choices"][0]["text"][:len(c["text"])] and p["usage"]["completion_tokens"] == 5 and
+                  len(R.calls("prompt_lp")) == k0 + 4 and R.calls("prompt_lp")[-1][2] == 0,
+                  f"block {block}: prompt_logprobs: reply {c['text']!r} (the plain reply starts {a0['choices'][0]['text']!r})")
+            p3 = post(app, {"prompt": P[:40], "max_tokens": 1, "prompt_logprobs": 3})["choices"][0]["prompt_logprobs"]
+            check(len(p3) == 40 and len(p3[9]) == 4 and [v["rank"] for v in p3[9].values()] == [None, 1, 2, 3],
+                  f"block {block}: prompt_logprobs 3: [9] = {p3[9]}")
+            json.dumps([e, p], allow_nan=False)
+            # the same prompt, not asking: it continues what the last request's slot holds
+            a1 = post(app, plain)
+            check(reqs[-1].cached > 0 and a1["choices"][0] == a0["choices"][0],
+                  f"block {block}: after the log-probability requests a plain one reused {reqs[-1].cached}, reply "
+                  f"{a1['choices'][0]['text']!r} (before: {a0['choices'][0]['text']!r})")
+            # refused
+            err(post(app, {"prompt": P, "max_tokens": 1, "echo": True, "logprobs": 1, "stream": True}),
+                "unavailable with stream", "stream")
+            err(post(app, {"prompt": P, "max_tokens": 4, "echo": True, "logprobs": 1}), "max_tokens must be 1", "max_tokens 4")
+            err(post(app, {"prompt": P, "max_tokens": 1, "logprobs": 1}), "logprobs are unavailable", "logprobs alone")
+            err(post(app, {"prompt": P, "max_tokens": 1, "prompt_logprobs": 21}), "greater than max allowed", "top 21")
+            err(post(app, {"prompt": P, "max_tokens": 1, "cache_salt": ""}), "cache_salt", "empty salt")
+            err(post(app, {"messages": [{"role": "user", "content": "x"}], "max_tokens": 1, "prompt_logprobs": 0},
+                     "/v1/chat/completions"), "prompt_logprobs are unavailable", "chat")
+            # cache_salt: a prompt under another salt reads from 0; the same salt again reuses
+            Q = text(600, 62)
+            got = []
+            for salt in ("a", "b", "b", None, None):
+                post(app, dict({"prompt": Q, "max_tokens": 2, "temperature": 0}, **({"cache_salt": salt} if salt else {})))
+                got.append(reqs[-1].cached)
+            check(got[0] == 0 and got[1] == 0 and got[2] > 0 and got[3] == 0 and got[4] > 0,
+                  f"block {block}: cache_salt a, b, b, none, none → cached {got} (want 0, 0, > 0, 0, > 0)")
+            # ignore_eos: the model copies its prompt's text past an end token
+            body = text(5, 63)
+            E = text(40, 64) + text(4, 65) + body + [EOS] + text(20, 66) + text(4, 65)
+            x = post(app, {"prompt": E, "max_tokens": 12, "temperature": 0})
+            y = post(app, {"prompt": E, "max_tokens": 12, "temperature": 0, "ignore_eos": True})
+            check(x["choices"][0]["finish_reason"] == "stop" and x["usage"]["completion_tokens"] == len(body) + 1 and
+                  y["choices"][0]["finish_reason"] == "length" and y["usage"]["completion_tokens"] == 12 and
+                  y["choices"][0]["text"].startswith(x["choices"][0]["text"] + f"{EOS} "),
+                  f"block {block}: ignore_eos: without {x['choices'][0]['finish_reason']} {x['usage']['completion_tokens']} · "
+                  f"with {y['choices'][0]['finish_reason']} {y['usage']['completion_tokens']} {y['choices'][0]['text']!r}")
+            R.stop()
+        R = Run(slots=1, eng=_NoLp("rank0"))
+        app = A.build(_IdChat(), R.s, "fake/model", 8192)
+        err(post(app, {"prompt": P, "max_tokens": 1, "echo": True, "logprobs": 1}), "logprobs are unavailable",
+            "no prompt_lp: echo form")
+        err(post(app, {"prompt": P, "max_tokens": 1, "prompt_logprobs": 0}), "prompt_logprobs are unavailable",
+            "no prompt_lp: prompt_logprobs")
+        ok = post(app, {"prompt": P[:50], "max_tokens": 3})
+        check(isinstance(ok, dict) and ok["choices"][0]["logprobs"] is None, "no prompt_lp: a plain request")
+        R.stop()
+
+
 # ---- memory below the floor: reclaim, a bounded wait, then 503 -------------------------------------------------------
 class _TextParser:
     """the stand-in parser: every token as content"""
@@ -1004,7 +1155,7 @@ def scene_big():
 SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
-          "sse": scene_sse, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim}
+          "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

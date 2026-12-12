@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.4.14 — 2026-12-12
+- common: greedy sequences can draft by the stopping rule (patch 809 spec_greedy, default off); prompt log-probabilities on /v1/completions (echo + logprobs, prompt_logprobs) through the optional engine call prompt_lp, with this engine's hook; ignore_eos and cache_salt request fields; launcher lines for optional extra files
+- image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.13 — 2026-12-12
 - common: mHC library schedules without bulk async copies (patch 2417, default off)
 - image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

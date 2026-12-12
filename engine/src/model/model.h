@@ -23,6 +23,7 @@
 #include "kernels/linear/linear.h"
 #include "kernels/mhc/mhc.h"
 #include "kernels/moe/moe.h"
+#include "kernels/lp/lp.h"
 #include "kernels/sample/sample.h"
 
 namespace e55 {
@@ -97,6 +98,9 @@ class Engine {
   size_t kv_sole(int slot) const { return cache_->sole(slot); }          // chunks only this slot maps
   size_t kv_shared(long q) const { return cache_->share_maps(q); }       // chunks a share at q maps from the holder
   size_t kv_copies(long q) const { return cache_->share_copies(q); }     // chunks it copies
+  // the optional iface call prompt_lp (docs/iface.md §1.2; model/lp.cc on kernels/lp): the log-probabilities of the
+  // last step's rows row0 … under the head, as the step's head op runs it
+  LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
   size_t kv_free() const { return cache_->free_chunks(); }
   size_t kv_total() const { return cache_->total_chunks(); }
   // both nodes' MemAvailable in GiB [rank0, rank1] (a collective: every rank calls it in the same order)
@@ -162,6 +166,9 @@ class Engine {
   std::unique_ptr<Weights> w_;
   std::unique_ptr<Comm> comm_;
   cudaStream_t s_ = nullptr;
+  std::unique_ptr<Lp> lp_;       // prompt_lp's pass (made at its first call)
+  bool lp_sp_ = false;           // the last step ran the SP table (its rows are right on their owners only)
+  std::shared_ptr<void> lp_buf_;  // prompt_lp's row lists and head rows (model/lp.cc)
   std::vector<std::unique_ptr<Layer>> L_;
   HcHead head_;
   Lin lm_;

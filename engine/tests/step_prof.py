@@ -95,6 +95,8 @@ ap.add_argument("--content", default="", help="--seqs: the contents in turn, 'co
                 "e.g. prose=engine/tests/prose_prompt.json,code (default: the code request on doc_long; conc_prof.py)")
 ap.add_argument("--turns", type=int, default=0, help="--seqs: a B's variants in turns of this many rounds, round robin "
                 "(default 0: one variant after the other; conc_prof.py)")
+ap.add_argument("--reply-dump", default="", help="--replies: a folder — rank 0 writes each counted reply's tokens and "
+                "rounds there as <content>_<variant>_<i>.json (default: none; conc_prof.py)")
 ap.add_argument("--replies", type=int, default=0, help="--seqs: instead of the continued rounds, each variant on fresh "
                 "replies of this many tokens — one per request of each content, one sequence at a time (default 0: "
                 "off; conc_prof.py)")

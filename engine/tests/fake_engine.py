@@ -64,6 +64,12 @@ def _mix(x):
     return x ^ (x >> 31)
 
 
+def lp_fake(p, g, top):
+    """prompt_lp's stand-in values of the row at position p with target g → (lp, rank, top ids, their lps)"""
+    return (-(1 + _mix(p * 131 + g) % 1000) / 100.0 if g >= 0 else float("nan"), 0,
+            [SPECIAL + _mix(p + 7 * k) % (VOCAB - SPECIAL) for k in range(top)], [-(k + 1) / 4.0 for k in range(top)])
+
+
 class _Slot:
     def __init__(self):
         self.toks = []     # history (the tokens its caches hold)
@@ -288,6 +294,28 @@ class FakeEngine:
         for b, i in enumerate(slot):
             self.slots[i].extend(ids[ss[b]:ss[b + 1]], nxt if b == len(slot) - 1 else ())
             self.seqs.pop(i, None)  # (a step leaves the round loop: spec_begin starts it again)
+        self.step_rows = [(i, p) for b, i in enumerate(slot) for p in pos[ss[b]:ss[b + 1]]]  # (prompt_lp's rows)
+
+    def prompt_lp(self, row0, targets, top):
+        """*opt*: the last step's rows row0 … → (lp, rank, ids, lps), a stand-in's values (lp_fake): the target's
+        log-probability a hash of (position, target); the top tokens hashes of the position — the first one of a
+        slot's newest row is the model's own next token (what a greedy draw after the step gives)"""
+        self._rec("prompt_lp", (row0, targets, top))
+        rows = getattr(self, "step_rows", [])
+        n = len(targets) if isinstance(targets, list) else 0
+        if n < 1 or row0 < 0 or row0 + n > len(rows) or not 0 <= top <= 20:
+            self._bad(f"prompt_lp: rows {row0} … {row0 + n} of the last step's {len(rows)}, top {top}")
+        lp, rank, ids, lps = [], [], [], []
+        for (i, p), g in zip(rows[row0:row0 + n], targets):
+            s = self.slots[i]
+            x = lp_fake(p, g, top)
+            if top and p == len(s.toks) - 1:
+                x[2][0] = self._next(s, [], 0.0, 0)
+            lp.append(x[0])
+            rank.append(x[1])
+            ids += x[2]
+            lps += x[3]
+        return lp, rank, ids, lps
 
     def fill(self, kind, ids, pos, slot, ss, nxt):
         self._rec("fill", (kind, ids, pos, slot, ss, nxt))

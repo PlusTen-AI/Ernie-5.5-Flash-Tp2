@@ -138,6 +138,12 @@ void sample_rows(const float* logits, int R, int V, const float* temp, const int
                  const float* min_p, const uint64_t* seed, const uint64_t* ctr, int* token, float* prob, cudaStream_t s);
 void sample_rows(const float* logits, int R, int V, const float* temp, const int* top_k, const float* top_p,
                  const uint64_t* seed, const uint64_t* ctr, int* token, float* prob, cudaStream_t s);
+// P809 spec_greedy (core/spec.h SpecRule; p809_greedy_conf.cu), after sample_rows on the same rows: per greedy row
+// (temp[r] not > 0) prob[r] = softmax(logits[r])[token[r]] at temperature 1 — the probability of the argmax
+// sample_rows chose — instead of its 1; rows with temp[r] > 0 keep what sample_rows wrote. Integer weight sums: the
+// same float on every rank for the same row. The rule's input only (no token depends on it).
+void greedy_conf_rows(const float* logits, int R, int V, const float* temp, const int* token, float* prob,
+                      cudaStream_t s);
 
 // B sequences; sequence b has k_b = q_start[b+1] − q_start[b] drafts drafts[q_start[b] + i] (draft logits: rows
 // q_start[b] + i of q_logits) and k_b + 1 target rows p_start[b] + i of p_logits (row i: the target distribution at

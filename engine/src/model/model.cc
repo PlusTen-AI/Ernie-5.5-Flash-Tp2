@@ -1574,7 +1574,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // P261 sp_resid (lanes): the SP table (an odd last lane needs the scratch row M)
   const bool sp = lanes && sp_tab_ && (M % 2 == 0 || M < c_.max_rows);
   lanes_.odd_last = sp && M % 2;
-  sp_on_ = sp;
+  sp_on_ = lp_sp_ = sp;
   // P707 zc_a2a: this step's o exchanges as puts into the peer's registered receive rows (both ranks decide alike)
   zr_on_ = sp && a2a_w_ && zr_ && patch::on(patch::zc_a2a) && comm_->zc_ready() && a2a_rx(lanes_.n()) <= zr_rows_;
   meta_ = meta, ss_ = seq_start, M_ = M;

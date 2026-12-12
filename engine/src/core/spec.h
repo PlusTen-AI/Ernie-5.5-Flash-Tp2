@@ -31,8 +31,9 @@ namespace PLUS_NS {
 // bias them). Sampling as kernels/sample: temp 0 = greedy, top_k, top_p, min_p, penalties (target rows only; pen
 // owned by the caller, cnt == null = off), seed (Philox key). conf: per draft a confidence logit (the drafter's head;
 // empty without one) — read by a verify-length gate / the server only, never changes a token. qp: per draft the
-// drafter's own probability of it (q_i(d_i) of the truncated distribution it was drawn from; 1 for greedy drafts) —
-// SpecRule's input for the LATER drafts only.
+// drafter's own probability of it (q_i(d_i) of the truncated distribution it was drawn from; greedy drafts: 1, or —
+// P809, a drafter that applies it — the argmax's probability at temperature 1) — SpecRule's input for the LATER drafts
+// only.
 struct SpecSeq {
   int slot = 0, pos = 0, last = 0, cap = 0;
   float temp = 0.f, top_p = 1.f, min_p = 0.f;
@@ -66,19 +67,28 @@ struct SpecSeq {
 // row + one chain step → θ_j = λ · ΔT_j / 1000, th_j = θ_j / r_j. MODEL: th from the model's own a_j, tok/s and ms (the
 // defaults: θ ≈ 0.38, r ≈ 0.62–0.67 → 0.56 0.61 0.58 0.59 for drafts 2 … 5, then 0.59). XX_SPEC_TH="t2,t3,…"
 // overrides (both ranks read the env).
+// P809 spec_greedy (patches.def; MODEL: the drafter applies it, with P684 — off: the above): a greedy sequence in a
+// call of at most `solo` sequences drafts by the same rule instead of `fixed`. Its qp_i = the drafter's own probability
+// of the token it drafted — its argmax: softmax of the draft logits at temperature 1 (kernels/sample greedy_conf_rows;
+// the draft is still the argmax) — and its thresholds are thg: the same formula with the rates a_j, tok/s and ms of
+// greedy rounds (MODEL; the defaults are th's). XX_SPEC_THG="t2,t3,…" overrides. Any draft length is exact for greedy
+// (above), so the tokens are plain decoding's whatever the rule does: only the rows a round verifies change. Calls of
+// more sequences and the first drafts after the prompt keep `fixed`.
 constexpr int kSpecRuleMax = 16;
 struct SpecRule {
   int fixed = 2;  // drafts a round for greedy sequences and in calls of more than solo sequences (MODEL)
   int solo = 1;   // the rule runs in draft calls of at most this many sequences
   float th[kSpecRuleMax + 1] = {0.f,  0.f,  .56f, .61f, .58f, .59f, .59f, .59f, .59f,
                                 .59f, .59f, .59f, .59f, .59f, .59f, .59f, .59f};  // MODEL: th[2 …] (above)
+  float thg[kSpecRuleMax + 1] = {0.f,  0.f,  .56f, .61f, .58f, .59f, .59f, .59f, .59f,
+                                 .59f, .59f, .59f, .59f, .59f, .59f, .59f, .59f};  // MODEL: P809's th[2 …] (greedy)
   // drafts a round for a sequence whose first n drafts have q probabilities qp[0 … n − 1] (n ≥ 1): the decision for
-  // draft n + 1 (true: draft and verify it, within kmax)
-  bool next(const float* qp, int n, int kmax) const {
+  // draft n + 1 (true: draft and verify it, within kmax). greedy (P809): qp = the argmax probabilities, against thg
+  bool next(const float* qp, int n, int kmax, bool greedy = false) const {
     if (n >= kmax || n >= kSpecRuleMax) return false;
     float pr = 1.f;
     for (int i = 0; i < n; i++) pr *= qp[i];
-    return pr >= th[n + 1];
+    return pr >= (greedy ? thg : th)[n + 1];
   }
 };
 // A model with two drafters (a default one — the checkpoint's own chain — and a block drafter): which of them drafts a
@@ -219,7 +229,10 @@ class Spec {
   float* qs = nullptr;       // [slots][ndraft][V] fp32 (allocated on first use: qs_alloc)
   SparseCand* qc = nullptr;  // [slots][ndraft][world][kSparseRec] (qs_alloc)
   void qs_alloc();
-  SpecRule rule;        // P684's thresholds (the drafter reads them when the patch is on)
+  SpecRule rule;        // P684's / P809's thresholds (the drafter reads them when the patch is on)
+  // XX_SPEC_TH / XX_SPEC_THG onto rule (the constructor calls it; a model that writes its own thresholds into rule
+  // after it calls it again, so the env still overrides them)
+  void rule_env();
   // MODEL: the seeds of a sequence's first draw and copy-round draws (q.seed ^ xr_first) and of the accept draws
   // (q.seed ^ xr_acc) — an engine whose earlier release keyed these streams apart keeps them
   uint64_t xr_first = 0, xr_acc = 0;

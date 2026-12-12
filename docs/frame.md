@@ -237,7 +237,11 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
   Fields: `th[2 … kSpecRuleMax]` (16 drafts at most; defaults 0.56 0.61 0.58 0.59 for drafts 2 … 5, then 0.59 — a
   model sets its own from its measured acceptance and costs; `XX_SPEC_TH="t2,t3,…"`, read when `Spec` is made,
   overrides `Spec::rule`), `fixed` (2: the drafts a round where the rule does not run — greedy sequences, draft calls
-  of more than `solo` sequences), `solo` (1); `next(qp, n, kmax)`: whether draft n + 1 follows n drafts. The drafter
+  of more than `solo` sequences), `solo` (1); `next(qp, n, kmax)`: whether draft n + 1 follows n drafts. P809
+  `spec_greedy` (a model's patch, off unless its drafter applies it): greedy sequences of a call of ≤ `solo` sequences
+  take the rule too — `next(qp, n, kmax, true)` with `qp` = each draft's argmax probability at temperature 1
+  (`kernels/sample` `greedy_conf_rows`) against `thg[2 …]` (defaults = `th`'s; `XX_SPEC_THG`; `Spec::rule_env()`
+  applies both variables again after a model wrote its own thresholds) — any length is exact for greedy. The drafter
   applies it — a model's own chain, or `dsk::Drafter::draft` with `Switches::adapt` (below) — and a second drafter
   takes a rule of its own (`Switches::rule`; null: `Spec::rule`). The decision for a draft reads the drafts before it
   only: a stopping time, exact.

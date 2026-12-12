@@ -131,7 +131,20 @@ change nothing. Every step names its kind (iface.PROMPT / LAST / INJECT / DECODE
   engine's) · peek.ckpt_chunks(id) → the chunks buffer id maps.
   kvguard: peek.kv_on / kv_total / kv_need / kv_held / kv_sole (chunks only that slot maps) / kv_shared(q) (chunks a
   share at q maps from the holder) / kv_copies(q) (chunks it copies) / kv_free, mem_free(), mem_reclaim() (optional:
-  memory the engine rebuilds on its next use, given back below the floor)."""
+  memory the engine rebuilds on its next use, given back below the floor).
+  prompt_lp(row0, targets, top) → (lp, rank, ids, lps) (optional; Scheduler.lp_ok): the log-probabilities of the last
+  step's rows — only for a request that asks (Req.lp, below).
+
+Request fields the HTTP front sets (app.py), each off unless the request sends it:
+  Req.lp (prompt log-probabilities, /v1/completions echo + logprobs / prompt_logprobs; an engine with prompt_lp): the
+    prompt is read from position 0 whatever the slots hold (every row's hidden state is needed: no continuation, no
+    checkpoint restored or shared), and right after each of its prompt steps the engine gives the rows' log-probabilities
+    of the prompt's next tokens and their top Req.lp tokens (Req.lp_out; the prompt's last row has no target: its top
+    tokens, read before the first token is drawn — Req.lp_gen marks a reply whose first token the HTTP front looks up
+    there). Nothing else changes: the same steps, checkpoints and tokens.
+  Req.salt (vLLM's cache_salt): a slot's history and checkpoints are reused only by a request with the salt they were
+    written under (Slot.salt; None = no salt) — a prompt under another salt reads from 0 and reports no cached tokens.
+  Req.ignore_eos (vLLM's): an end token is a token like any other — sent on, counted, the reply ends at max_tokens."""
 import collections
 import math
 import queue
@@ -341,6 +354,11 @@ class Req:
         self.cpn = [0, 0, 0, 0]  # P168 copy rounds of this request: rounds, taken whole, rows verified, tokens emitted
         self.cend = None  # server.decode_chunk: the end of the prompt chunk being read in pieces
         self.ck_plan = []  # P146: planned checkpoint points of this read (last message start, CKPT_TAIL before the end)
+        # prompt log-probabilities (the module docstring): lp = the top tokens a row (None: not asked), lp_gen: the
+        # reply's first token's too, lp_out = [lp, rank, ids, lps] of the prompt's rows in order (engine prompt_lp)
+        self.lp, self.lp_gen, self.lp_out = None, False, None
+        self.salt = None         # cache_salt (None: none)
+        self.ignore_eos = False  # an end token does not end the reply
 
     @property
     def penalised(self):
@@ -372,6 +390,7 @@ class Slot:
         self.i, self.hist, self.req, self.used = i, [], None, 0.0  # hist: the tokens the caches hold
         self.ck = {}  # P146: pool buffer → (history position, pool chunks) of the checkpoints this slot holds
         self.media = {}  # first row of each image / video-group run in hist → (digest, group) (feature rows share ids)
+        self.salt = None  # the cache_salt its history and checkpoints were written under (Req.salt)
 
 
 def _lcp(a, b):
@@ -474,6 +493,7 @@ class Scheduler:
         known = settings.patch_names()
         self.pdraw = bool(block and (prob_drafts or settings.patch_on(self.peek, "prob_draft", known)))
         self.conf = getattr(self.peek, "spec_conf", None) if block else None  # a confidence head's logits (optional)
+        self.lp_ok = hasattr(self.peek, "prompt_lp")  # the engine's optional prompt_lp (the HTTP front reads it)
         self.vstats = getattr(self.peek, "spec_stats", None)
         self.inbox = queue.Queue()
         self.waiting, self.running = [], []
@@ -549,9 +569,12 @@ class Scheduler:
         if not free:
             return False
         P = r.prompt
+        # what a slot holds is reused only under the request's cache_salt, and not at all for prompt log-probabilities
+        # (every row is read); without either field this is the rule above unchanged
+        reuse = r.lp is None
         opts = []  # (positions kept, continuation, −used, slot, entry)
         for s in free:
-            if s.hist:
+            if s.hist and reuse and s.salt == r.salt:
                 c = _mlcp(s, P)
                 if c == len(s.hist) < len(P):
                     opts.append((c, 1, -s.used, s.i, None))
@@ -562,7 +585,7 @@ class Scheduler:
         n, cont, _, i, k = max(opts) if opts else (0, 0, 0, 0, None)
         best, src = self.slots[i], None
         for s in self.slots:  # P146: a busy slot's checkpoint that holds more, taken over (its caches below it shared)
-            if s.req is not None and s.ck and max(p for p, _ in s.ck.values()) > n:
+            if reuse and s.salt == r.salt and s.req is not None and s.ck and max(p for p, _ in s.ck.values()) > n:
                 q, kk = self._ck_at(s, _mlcp(s, P), len(P))
                 if q > n:
                     n, cont, src, k = q, 0, s, kk
@@ -608,7 +631,7 @@ class Scheduler:
         else:
             self._reset(best)
         s = r.slot = best
-        s.req = r
+        s.req, s.salt = r, r.salt
         r.pf = r.cached
         r.ck_plan = self._ck_plan(r, s)
         if MEDIA_PLACE is not None:  # MODEL: the slot's media state for this prompt (server/media.py place)
@@ -778,6 +801,8 @@ class Scheduler:
             # the next token goes with the chunk: the drafter writes its last row now (none held over), so a checkpoint
             # here holds the drafter's state as a later step from it expects (a restore = the cold read, drafts too)
             self.eng.fill(iface.PROMPT, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], [P[c1]])
+            if r.lp is not None:
+                self._lp_rows(r, c0, c1, P[c1])
             if self.marks:  # this chunk finished (rank 0's GPU only; the steps are in lockstep), then its time
                 self.peek.sync()
                 r.marks.append((c1, time.time()))
@@ -795,11 +820,15 @@ class Scheduler:
             self._ck_take(s)  # P146: at len(P) − 1 (the prompt's rest was one row: no fill before it)
         if self.block:  # draft rounds: a plain step (its logits row gathered), the first token and the first drafts from it
             self.eng.step(iface.LAST, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], False, [])
+            if r.lp is not None:  # (before the first drafts: a drafter may run through the step's buffers)
+                self._lp_rows(r, c0, c1, -1)
             self._gm_send([r])
             t = self._begin(r)
         else:  # (the kernels of a LAST step are the binding's table, docs/iface.md §1.3)
             self._gm_send([r])
             t = self.eng.run(iface.LAST, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], *self._args([r], [len(P)]))[0]
+            if r.lp is not None:
+                self._lp_rows(r, c0, c1, -1)
         s.hist += P[c0:c1]
         r.pf = c1
         if self.copy:
@@ -811,6 +840,16 @@ class Scheduler:
         self._deliver(r, t)
         if self.block:
             self._forced(r, t)
+
+    def _lp_rows(self, r, c0, c1, nxt):
+        """Prompt log-probabilities of the rows [c0, c1) the last step read (engine prompt_lp, every rank): each row's
+        target is the prompt's next token, the last row's nxt (the token after the chunk; −1 for the prompt's last row:
+        no target — its top tokens are what the reply's first token is looked up in, Req.lp_gen)"""
+        out = self.eng.prompt_lp(0, list(r.prompt[c0 + 1:c1]) + [nxt], r.lp)
+        if r.lp_out is None:
+            r.lp_out = [[], [], [], []]
+        for acc, x in zip(r.lp_out, out):
+            acc += x
 
     # ---- decode -------------------------------------------------------------------------------------------------
     def _round(self, rs):
@@ -1128,7 +1167,7 @@ class Scheduler:
             toks, r.prefix_out = list(r.prefix_out) + list(toks), None
         out, fin = [], None
         for t in toks:
-            if t in self.eos:  # not sent, but a generated token (usage counts it, as vLLM)
+            if t in self.eos and not r.ignore_eos:  # not sent, but a generated token (usage counts it, as vLLM)
                 r.n_out += 1
                 fin = "stop"
                 break

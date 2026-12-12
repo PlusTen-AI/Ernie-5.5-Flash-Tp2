@@ -44,12 +44,19 @@ Spec::Spec(int slots, int rows, int ndraft, int vocab, cudaStream_t s, int world
   a_ntok_ = reinterpret_cast<int*>(in_.at(12));
   qd.assign(S_, QDraw{});
   for (auto& e : ev_) CUDA_CHECK(cudaEventCreate(&e));
-  if (const char* e = std::getenv(PLUS_ENV("SPEC_TH")); e && *e) {  // P684's thresholds t2, t3, … (rule.th[2 …])
+  rule_env();
+}
+
+void Spec::rule_env() {
+  auto take = [](const char* e, float* th) {  // "t2,t3,…" → th[2 …] (the ones not named keep their value)
+    if (!e || !*e) return;
     double t[kSpecRuleMax - 1];
-    for (int i = 0; i < kSpecRuleMax - 1; i++) t[i] = rule.th[i + 2];
+    for (int i = 0; i < kSpecRuleMax - 1; i++) t[i] = th[i + 2];
     parse_list(e, t, kSpecRuleMax - 1);
-    for (int i = 0; i < kSpecRuleMax - 1; i++) rule.th[i + 2] = float(t[i]);
-  }
+    for (int i = 0; i < kSpecRuleMax - 1; i++) th[i + 2] = float(t[i]);
+  };
+  take(std::getenv(PLUS_ENV("SPEC_TH")), rule.th);    // P684's thresholds t2, t3, … (rule.th[2 …])
+  take(std::getenv(PLUS_ENV("SPEC_THG")), rule.thg);  // P809's (greedy sequences: rule.thg[2 …])
 }
 
 Spec::~Spec() {

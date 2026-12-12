@@ -387,9 +387,10 @@ class Ctl:
                 mounts += ["-v", f"{f}:{e['mount']}/{os.path.basename(f)}:ro"]
                 env[names.env(e["env"])] = f"{e['mount']}/{os.path.basename(f)}"
             else:
-                off.append(f"-{e['patch']}")
-                if rank == 0:
-                    qlog.warn("start", f"{e['what']} {f} not found — patches.{e['patch']} off ({e['off']})")
+                if rank == 0 and f"-{e['patch']}" not in off:  # one line a patch (optional "tag": the line's tag)
+                    qlog.warn(e.get("tag", "start"), f"{e['what']} {f} not found — patches.{e['patch']} off ({e['off']})")
+                if f"-{e['patch']}" not in off:
+                    off.append(f"-{e['patch']}")
         return mounts, env, off
 
     def download_extra(self, e):
@@ -805,6 +806,17 @@ class Ctl:
                      ("free" if not used else f"in use: {', '.join(used)}"))
         ok, h, ids = self.ckpt()
         line(ok, "weights", self.ckpt_txt(ok, h, ids))
+        seen = {}  # MODEL: EXTRA_FILES entries with "check" (the line's name) — one line a name; missing is not an error
+        for e in EXTRA:
+            if e.get("check"):
+                seen.setdefault(e["check"], []).append(e)
+        for what, es in seen.items():
+            miss = [self.node(r) for r in self.ranks
+                    if any(self.sh(r, f"test -f {q(self.extra_path(e))}").returncode for e in es)]
+            d = os.path.dirname(self.extra_path(es[0]))
+            line(None if miss else True, what, f"{d} · " + (f"present on {self.both} nodes" if not miss else
+                 f"missing on {', '.join(miss)} → {es[0]['off']} (patches.{es[0]['patch']} off; ./start.sh download "
+                 "fetches it)"))
         if bad:
             qlog.error("check", f"not ready: {', '.join(bad)}")
         else:

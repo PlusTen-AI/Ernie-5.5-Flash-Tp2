@@ -6,6 +6,17 @@ token); `stream_options.include_usage` adds a usage chunk (completion_tokens = e
 the end token too, as vLLM); usage carries prompt_tokens_details.cached_tokens (prefix reuse: the prompt tokens not read
 again — a slot's history continued, or a prefix checkpoint restored). A dropped client cancels its request. Parameters
 the engine does not implement (logprobs, n > 1, guided decoding) are refused with 400 rather than silently ignored.
+Prompt log-probabilities (/v1/completions, not streamed, an engine with the optional prompt_lp call — docs/iface.md
+§1.2; without it the fields stay refused): vLLM's two forms. `echo: true` + `logprobs: N` → choices[0].logprobs
+{tokens, token_logprobs, top_logprobs, text_offset} over the prompt's tokens and the reply's first token (the first
+prompt token: null; max_tokens must be 1 — log-probabilities of further generated tokens are not served; the reply's
+first token is looked up in its row's top max(N, 1): one that is not there, a sampled one, has null) and the text
+starts with the prompt; `prompt_logprobs: N` → choices[0].prompt_logprobs, null then per prompt token {token id:
+{logprob, rank, decoded_token}} of the token itself and the N most likely (rank: null for a token outside its row's
+top max(N, 1)). N ≤ LP_MAX. Such a request reads its prompt from position 0 (cached_tokens 0). `logprobs` without
+`echo` and the chat endpoint's fields are refused as before.
+`cache_salt` (vLLM's): a non-empty string; prompts under different salts share no prefix cache. `ignore_eos` (vLLM's):
+the reply does not end at an end token.
 Image / video parts (MODEL: when the model takes them — chat.encode_chat fetches, decodes and preprocesses a render's
 media) are encoded in worker threads, off the event loop: the other requests' streams go on meanwhile; a large body
 (media as data: URLs) is parsed in a thread too, and a prompt's template render and tokenization run in one prep
@@ -110,6 +121,12 @@ PARSER_STREAM = "stream" in __import__("inspect").signature(Parser).parameters
 BIG_BODY = 8 << 20  # a request body this large (media as data: URLs) is parsed in a thread, off the event loop
 ERR_TYPE = {400: "BadRequestError", 401: "AuthenticationError", 404: "NotFoundError", 499: "BadRequestError",
             500: "InternalServerError", 503: "ServiceUnavailableError"}
+LP_MAX = 20  # prompt log-probabilities: the most top tokens a position (vLLM's max_logprobs default; the engine's bound)
+
+
+def _lpv(x):
+    """a log-probability as JSON: vLLM's floor −9999.0 for −inf; no value (NaN) → null"""
+    return None if x != x else max(float(x), -9999.0)
 
 
 def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
@@ -148,8 +165,87 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
                                        "code": code}}, status_code=code,
                             **({"headers": {"Retry-After": str(int(retry))}} if retry else {}))
 
-    def sampling(b):
+    lp_ok = bool(getattr(sched, "lp_ok", False))  # the engine has the optional prompt_lp (docs/iface.md §1.2)
+
+    def lp_want(b):
+        """/v1/completions prompt log-probabilities → (echo form's top count or None, prompt_logprobs' or None), or
+        None: not asked — or not served (an engine without prompt_lp; `logprobs` without `echo`): sampling() refuses
+        the fields as before."""
+        if not lp_ok:
+            return None
+
+        def num(k):
+            v = b.get(k)
+            if v is None or v is False:
+                return None
+            v = 1 if v is True else v
+            if not isinstance(v, int) or v < 0:
+                raise BadRequest(f"{k} must be a non-negative integer, got {v!r}.", k, v)
+            if v > LP_MAX:
+                raise BadRequest(f"Requested {k} of {v}, which is greater than max allowed: {LP_MAX}", k, v)
+            return v
+        e, pl = (num("logprobs") if b.get("echo") else None), num("prompt_logprobs")
+        if e is None and pl is None:
+            return None
+        if b.get("stream"):
+            raise BadRequest("prompt log-probabilities are unavailable with stream on this server", "stream", True)
+        return e, pl
+
+    def tok_strs(ids):
+        """{token id: its text, decoded alone} (vLLM's token strings)"""
+        u = sorted(ids)
+        tk = getattr(chat, "tok", None)
+        if hasattr(tk, "decode_batch"):
+            return dict(zip(u, tk.decode_batch([[i] for i in u], skip_special_tokens=False)))
+        return {i: chat.decode([i], skip_special_tokens=False) for i in u}
+
+    def lp_reply(r, gen, e, pl):
+        """The scheduler's rows (Req.lp_out: row i = the distribution after prompt token i) as vLLM's two objects:
+        (CompletionLogProbs over the prompt's tokens and the reply's first token — e: its top count, None: not asked —,
+        the prompt_logprobs list — pl likewise)."""
+        P = list(r.prompt[:r.n_prompt])
+        n, K = len(P), r.lp
+        lp, rank, tid, tlp = r.lp_out or ([], [], [], [])
+        rows = len(lp)
+        S = tok_strs(set(P) | set(gen[:1]) | {x for x in tid if x >= 0})
+
+        def top(i, N):  # row i's N most likely: [(id, log-probability)]
+            return [(tid[i * K + k], tlp[i * K + k]) for k in range(min(N, K)) if tid[i * K + k] >= 0]
+        echo = None
+        if e is not None:
+            echo = {"text_offset": [], "token_logprobs": [], "tokens": [], "top_logprobs": []}
+            at = 0
+            for j, t in enumerate(P + list(gen[:1])):
+                s, i, v, tops = S[t], j - 1, None, None
+                if 0 <= i < rows:
+                    # (a prompt token: its row's target; the reply's first token: among the last row's top tokens)
+                    v = _lpv(lp[i]) if j < n else next((_lpv(x) for q, x in top(i, K) if q == t), None)
+                    tops = {} if v is None else {s: v}
+                    for q, x in top(i, e):
+                        tops[S[q]] = _lpv(x)
+                echo["tokens"].append(s)
+                echo["text_offset"].append(at)
+                echo["token_logprobs"].append(v)
+                echo["top_logprobs"].append(tops)
+                at += len(s)
+        pls = None
+        if pl is not None:
+            pls = [None]
+            for j in range(1, n):
+                i, t = j - 1, P[j]
+                if i >= rows:
+                    pls.append(None)
+                    continue
+                d = {str(t): {"logprob": _lpv(lp[i]), "rank": rank[i] or None, "decoded_token": S[t]}}
+                for k, (q, x) in enumerate(top(i, pl)):
+                    d[str(q)] = {"logprob": _lpv(x), "rank": k + 1, "decoded_token": S[q]}
+                pls.append(d)
+        return echo, pls
+
+    def sampling(b, served=()):
         for k, (v, msg) in UNSUPPORTED.items():
+            if k in served:  # (prompt log-probabilities this request is served: lp_want)
+                continue
             if b.get(k) is not None and b[k] != v and not (k == "response_format" and b[k] == {"type": "text"}):
                 raise BadRequest(msg, k, b[k])
         d = chat.defaults
@@ -220,11 +316,19 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
         return tc, None
 
     def submit(prompt, b, label, thinking=False, budget=None, **attrs):
-        temp, top_k, top_p, seed, min_p, pen = sampling(b)
+        temp, top_k, top_p, seed, min_p, pen = sampling(b, attrs.pop("lp_fields", ()))
         mt = limits(b, len(prompt))
+        if attrs.get("lp_gen") and mt > 1:
+            raise BadRequest("echo with logprobs gives the log-probabilities of the prompt's tokens and of the first "
+                             "generated token: max_tokens must be 1 (prompt_logprobs takes any max_tokens).",
+                             "max_tokens", mt)
+        salt = b.get("cache_salt")
+        if salt is not None and (not isinstance(salt, str) or not salt):  # vLLM's check and text
+            raise BadRequest("Parameter 'cache_salt' must be a non-empty string if provided.", "cache_salt", salt)
         loop, q = asyncio.get_running_loop(), asyncio.Queue()
         r = Req(prompt, mt, temp, top_k, top_p, seed, lambda t, f: loop.call_soon_threadsafe(q.put_nowait, (t, f)), label)
         r.min_p, r.pen = min_p, pen
+        r.salt, r.ignore_eos = salt, b.get("ignore_eos") is True
         r.thinking, r.budget = thinking, budget  # the scheduler's thinking budget / loop guard (it sees token ids)
         for k, v in attrs.items():  # everything the scheduler reads is set before it can see the request
             setattr(r, k, v)
@@ -551,7 +655,12 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
             p = b["prompt"]
             given = isinstance(p, list) and all(isinstance(x, int) for x in p)  # token ids already
             prompt = list(p) if given else await off(chat.encode, str(p))
-            r, q = submit(prompt, b, "completion")
+            want, attrs = lp_want(b), {}
+            if want is not None:  # (lp: the top tokens a row the engine keeps — ≥ 1 for the reply's first token)
+                attrs = {"lp": max(want[0] or 0, want[1] or 0, 1 if want[0] is not None else 0),
+                         "lp_gen": want[0] is not None,
+                         "lp_fields": tuple(k for k, v in zip(("logprobs", "prompt_logprobs"), want) if v is not None)}
+            r, q = submit(prompt, b, "completion", **attrs)
         except (ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))
         cid, created = f"cmpl-{uuid.uuid4().hex}", int(time.time())
@@ -588,6 +697,14 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
         except EngineGone as e:
             return err(503, str(e), retry=e.retry)
         out = chunk(await off(chat.decode, ids), fin)
+        if want is not None:
+            echo, pls = await off(lp_reply, r, ids, *want)
+            c = out["choices"][0]
+            if echo is not None:  # vLLM's echo: the text starts with the prompt
+                c["logprobs"] = echo
+                c["text"] = (await off(chat.decode, prompt, skip_special_tokens=False) if given else str(p)) + c["text"]
+            if pls is not None:
+                c["prompt_logprobs"] = pls
         out["usage"] = usage(r, len(ids))
         return out
 

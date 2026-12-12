@@ -31,6 +31,17 @@ decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
                 sequences and in greedy ones — P684); 'dfl=auto|mtp|dflash' (an engine with a second drafter: the
                 binding's dfl_force — its chooser, or every sequence on one drafter; with any dfl= variant the others
                 run auto; a [pick] line follows each [round] line: sequence-rounds, rows and tokens by drafter);
+                'copy=R' (--replies only: the server's copy drafts beside the drafter — server/copy_draft.py's
+                matcher with decode.copy_rows R and the default decode.copy_match, driven as the scheduler drives it:
+                a round whose reply repeats its history verifies the copied tokens instead, engine spec_copy /
+                spec_draft; a [copy] line follows the [replies] line); 'dth=0' / 'dth=NAME' / 'dth=t2/t3/…' (--replies, a binding
+                with dfl_th — a block drafter's own stopping thresholds: all 0 = every draft verified through the
+                rule's pieces, or core/spec.h's formula on the acceptance rates variant NAME measured earlier in this
+                run — th_j = θ / r_j, r_j = a_j / a_{j−1} from NAME's emitted-length histogram (all contents), θ the
+                model's constant (server/model.py DTH_THETA); a variant without dth runs the built thresholds; the
+                rates are counts, the same on every rank); a binding with
+                spec_qp: a [calib] line a variant and content — the drafts reached by their q probability and the
+                share accepted;
                 scope 'B,…,content,…' (numbers: B values, names: contents) — the
                 variant runs only there (e.g. 'base=;d3@4,prose=fixed=3': d3 only in prose's B 4 rounds).
 --reps-at B=N,… the timed rounds of those B values (others: --reps), e.g. '1=96' — one sequence's rounds vary more
@@ -48,18 +59,22 @@ decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
                 uncounted reply's request; none: the first request), "effort" (a named reasoning effort as the server
                 maps it; none: the template's default) and "sampling" ({temperature, top_k, top_p} over the serving
                 sampling). Lines: [reply] per reply (tok/s = its tokens after the first over the time after the first
-                — a streaming client's decode rate), [replies] per variant and content (tok/s mean, lowest – highest
+                — a streaming client's decode rate; a hash of its token ids: greedy replies of two variants that
+                only change the drafts must show the same one), [replies] per variant and content (tok/s mean, lowest – highest
                 of its replies; rows, wall and phases, tokens a round over all of them), [pick] with a second drafter.
                 No staged parts, width steps or tables.
 MODEL: server/model.py DRAFT_PREFIXES (the drafter's stage names), CHAT_THINKING (the request's thinking switch), the
 verify-kind step (the binding's verify(ids, pos, slot, seq_start) when it has one, else step(VERIFY, …): a step the
 engine schedules as a verify — P530), spec_rule (fixed=N variants only). Engine calls: iface 1 (docs/iface.md)."""
 import collections
+import hashlib
 import importlib.util
 import json
 import os
 import statistics
 import time
+
+import types
 
 import ext
 import iface  # (server/iface.py)
@@ -168,11 +183,13 @@ def toggles(spec):
 
 
 DFL = {"auto": -1, "mtp": 0, "dflash": 1}  # 'dfl=': the binding's dfl_force (a second drafter's chooser / one drafter)
+COPY_MATCH = 8  # 'copy=R': decode.copy_match's default (serve.toml)
 
 
 def variants_of(spec):
     """--variants 'name[@scope]=toggles;…' → [(name, scope set or None, patch toggles, fixed drafts or None, thresholds
-    or None, dfl_force value or None)] — 'th=a,b,…' takes the numbers after it (drafts 2, 3, …); 'dfl=auto|mtp|dflash'"""
+    or None, dfl_force value or None, copy rows or None)] — 'th=a,b,…' takes the numbers after it (drafts 2, 3, …);
+    'dfl=auto|mtp|dflash'; 'copy=R'"""
     out = []
     for v in spec.split(";"):
         if v.strip():
@@ -193,9 +210,12 @@ def variants_of(spec):
             df = [t[len("dfl="):] for t in ts if t.startswith("dfl=")]
             if df and df[-1] not in DFL:
                 raise SystemExit(f"--variants {name.strip()}: dfl={df[-1]} (auto | mtp | dflash)")
+            cr = [int(t[len("copy="):]) for t in ts if t.startswith("copy=")]
+            dt = [t[len("dth="):] for t in ts if t.startswith("dth=")]
             out.append((name.strip(), {x.strip() for x in sc.split(",") if x.strip()} or None,
-                        toggles(",".join(t for t in ts if not t.startswith(("fixed=", "dfl=")))), fx[-1] if fx else None,
-                        th, DFL[df[-1]] if df else None))
+                        toggles(",".join(t for t in ts if not t.startswith(("fixed=", "dfl=", "copy=", "dth=")))),
+                        fx[-1] if fx else None, th, DFL[df[-1]] if df else None, cr[-1] if cr else None,
+                        dt[-1] if dt else None))
     return out
 
 
@@ -251,7 +271,34 @@ def main(a, say):
     dfl_on = any(v[5] is not None for v in variants)
     if dfl_on and not hasattr(E, "dfl_force"):
         raise SystemExit("--variants dfl=…: this engine's binding has no dfl_force (no second drafter)")
-    BASE = ("", None, [], None, None, None)
+    if any(v[6] for v in variants) and not getattr(a, "replies", 0):
+        raise SystemExit("--variants copy=R: the fresh replies' (--replies)")
+    # dth=: a block drafter's thresholds (the binding's dfl_th; the built ones kept for the variants without it)
+    dth_on = any(v[7] is not None for v in variants)
+    if dth_on and not (hasattr(E, "dfl_th") and getattr(a, "replies", 0)):
+        raise SystemExit("--variants dth=…: the fresh replies' (--replies), with a binding that has dfl_th")
+    dth0 = list(E.dfl_th([])) if dth_on else None
+    dth_hist = {}  # variant → its emitted-length histogram over every content (draft rounds)
+
+    def dth_of(spec):
+        """'0' → all 0; a variant's name → the formula on its histogram (the docstring)"""
+        if spec == "0":
+            return [0.0] * len(dth0)
+        if "/" in spec:  # the thresholds themselves, t2/t3/… (the last one repeated)
+            t = [float(x) for x in spec.split("/")]
+            return (t + [t[-1]] * len(dth0))[:len(dth0)]
+        h = dth_hist.get(spec)
+        if not h or sum(h[1:]) < 1:
+            raise SystemExit(f"--variants dth={spec}: variant {spec} has not run before this one")
+        th0 = getattr(M, "DTH_THETA", 0.38)
+        R = float(sum(h[1:]))
+        acc = [sum(h[j + 1:]) / R for j in range(1, len(h) - 1)]  # a_1 …: rounds that emitted ≥ j + 1 tokens
+        nb = next((j for j, x in enumerate(acc) if x <= 0), len(acc))  # the drafts it verified (its block)
+        r = [acc[j] / acc[j - 1] for j in range(1, nb)]  # r_2 … r_nb
+        th = [min(0.99, round(th0 / max(x, 1e-3), 2)) for x in r]
+        return (th + [th[-1]] * len(dth0))[:len(dth0)]
+
+    BASE = ("", None, [], None, None, None, None, None)
 
     def prefill(lab, code, d):
         t0 = time.perf_counter()
@@ -296,6 +343,8 @@ def main(a, say):
                 E.spec_rule(var[4], 0, 0)
         if dfl_on:  # (dfl=: the variant's drafter mode, auto without one)
             E.dfl_force(var[5] if var[5] is not None else -1)
+        if dth_on:  # (dth=: the variant's thresholds, the built ones without it)
+            E.dfl_th(dth_of(var[7]) if var[7] is not None else dth0)
 
     if getattr(a, "replies", 0):  # --replies N: fresh replies, one sequence at a time (the docstring)
         N = a.replies
@@ -307,9 +356,10 @@ def main(a, say):
                 raise SystemExit(f"--replies {N}: content {name or 'code'}'s prompt + reply + a round's rows are over "
                                  f"the slot's {a.ctx + CH} positions (--ctx + --chunk)")
 
-        def reply(ids, fill, smp, seed):
-            """a fresh reply in slot 0 → (its tokens, s after the first token, emitted tokens by round, the rounds'
-            stats, prompt tokens)"""
+        def reply(ids, fill, smp, seed, cpr=None):
+            """a fresh reply in slot 0 → (its tokens, s after the first token, emitted tokens by draft round, the
+            rounds' stats, prompt tokens, the copy rounds' (verified, emitted) — cpr: copy drafts with that many rows
+            at most, as server/scheduler.py's _spec_round / _copy_round drive them)"""
             ctx = (fill * (a.ctx // max(1, len(fill)) + 2))[:max(0, a.ctx - len(ids))] + ids
             E.reset(0)
             for c0 in range(0, len(ctx), CH):
@@ -320,15 +370,76 @@ def main(a, say):
                     E.step(iface.LAST, ctx[c0:c0 + k], list(range(c0, c0 + k)), [0], [0, k], False, [])
             out = [E.spec_begin(0, smp[0], seed, 0, smp[1], smp[2], 0.0, 1.0, 0.0, 0.0, True)]
             E.spec_stats(True)
-            ns = []
+            ns, cps = [], []
+            qcal = calib is not None and hasattr(E, "spec_qp")
+            rlog = []  # --reply-dump: a round = [kind (c copy / d draft), tokens before it, drafts in hand, drafts
+            #            verified, tokens emitted, the engine's sequence-rounds by drafter after it (a second drafter),
+            #            the largest logit of each verify row whose input was kept (hex floats)]
+
+            def note(kind, n0, dh, toks):
+                if dump is not None:
+                    s9 = E.spec_stats(False)
+                    # the verify rows' largest logit (rows whose input was kept: the reply's positions n0 … — the
+                    # same bits in every variant of a batch-invariant engine)
+                    lg = E.spec_logits()[:len(toks)]
+                    rlog.append([kind, n0, dh, list(E.spec_verified())[0], len(toks),
+                                 [s9.get("pick_rounds_mtp", 0), s9.get("pick_rounds_dflash", 0)],
+                                 [float(x).hex() for x in lg.max(dim=1).values.tolist()]])
+            cp = rq = None
+            nodraft = False
+            if cpr:  # the server's matcher on this slot's history (the prompt indexed as after its chunks)
+                from copy_draft import MIN_COPY, Copier
+                cp = Copier(cpr, COPY_MATCH)
+                rq = types.SimpleNamespace(slot=types.SimpleNamespace(i=0, hist=list(ctx)), last=out[0], cp=None)
+                cp.sync(rq.slot)
             t0 = time.perf_counter()
             while len(out) < N and out[-1] not in eos:
-                toks = E.spec_round([0], True, [N - len(out)])[0]
+                cap = N - len(out)
+                toks = None
+                if cp:
+                    rq.last = out[-1]
+                    m = cp.propose(rq)  # (source, width + 1 tokens)
+                    kc = 0
+                    if m:
+                        src, prop = m
+                        # (the scheduler's cap: to the first copied token that would end the reply)
+                        c2 = next((i + 1 for i, x in enumerate(prop[:cap - 1]) if x in eos), cap)
+                        kc = min(len(prop) - 1, c2 - 1)
+                    if not m or kc < MIN_COPY:
+                        if m:
+                            cp.stop(rq)
+                        if nodraft:  # a copy that went on made no drafts: from its verify row now
+                            nodraft = False
+                            E.spec_draft([0])
+                    else:
+                        follow = prop[kc] if kc + 1 < c2 else -1
+                        toks = E.spec_copy(0, prop[:kc], c2, follow, True)
+                        note("c", len(out), kc, toks)
+                        nodraft = follow >= 0 and len(toks) == kc + 1 and toks[-1] == follow
+                        rq.slot.hist.append(rq.last)
+                        rq.slot.hist += toks[:-1]
+                        cp.after(rq, src, kc, toks, nodraft)
+                        cps.append((kc, len(toks)))
+                if toks is None:
+                    qps = list(E.spec_qp(0)) if qcal else []
+                    dh = len(E.spec_drafts(0)) if dump is not None else 0
+                    toks = E.spec_round([0], True, [cap])[0]
+                    note("d", len(out), dh, toks)
+                    ns.append(len(toks))
+                    if len(toks) < cap:  # (a round the cap cut says nothing about its last drafts)
+                        for j, qv in enumerate(qps[:len(toks)]):  # draft j + 1 was reached: drafts ≤ j accepted
+                            b = calib[min(9, int(qv * 10))]
+                            b[0] += 1
+                            b[1] += len(toks) - 1 > j
+                    if cp:
+                        rq.slot.hist.append(out[-1])
+                        rq.slot.hist += toks[:-1]
                 k = next((i + 1 for i, x in enumerate(toks) if x in eos), len(toks))
                 out += toks[:k]
-                ns.append(len(toks))
             dt = time.perf_counter() - t0
-            return out, dt, ns, E.spec_stats(True), len(ctx)
+            if dump is not None:
+                dump.append({"tokens": out, "rounds": rlog})
+            return out, dt, ns, E.spec_stats(True), len(ctx), cps
 
         for var in variants:
             for name, reqs, warm, fill, smp, eff in sets:
@@ -336,10 +447,21 @@ def main(a, say):
                     continue
                 apply(var)
                 lab = f"{name}/{var[0]}" if name else var[0]
-                reply(warm, fill, smp, 1)  # uncounted (the variant's graphs captured)
-                st, hist, rates, secs, lens = {}, [0] * (NR + 1), [], 0.0, []
+                if var[7] is not None and var[7] != "0" and "/" not in var[7]:
+                    say(f"[dth] {lab}: thresholds of drafts 2 … from variant {var[7]}'s rates: " +
+                        " ".join(f"{x:.2f}" for x in dth_of(var[7])))
+                calib = dump = None
+                reply(warm, fill, smp, 1, var[6])  # uncounted (the variant's graphs captured)
+                dump = [] if getattr(a, "reply_dump", "") and a.rank == 0 else None
+                calib = [[0, 0] for _ in range(10)]  # by the draft's q probability (tenths): reached, accepted
+                st, hist, rates, secs, lens, cps = {}, [0] * (NR + 1), [], 0.0, [], []
                 for i, ids in enumerate(reqs):
-                    out, dt, ns, s1, n_p = reply(ids, fill, smp, 1 + i)
+                    out, dt, ns, s1, n_p, c1 = reply(ids, fill, smp, 1 + i, var[6])
+                    cps += c1
+                    if dump:
+                        os.makedirs(a.reply_dump, exist_ok=True)
+                        with open(os.path.join(a.reply_dump, f"{name}_{var[0]}_{i}.json"), "w") as f:
+                            json.dump(dump.pop(), f)
                     for key, x in s1.items():
                         st[key] = st.get(key, 0.0) + x
                     for k in ns:
@@ -348,8 +470,9 @@ def main(a, say):
                     secs += dt
                     lens.append(n_p)
                     say(f"[reply] B 1 {lab} #{i}: prompt {n_p} tokens · {len(out)} tokens "
-                        f"({'end token' if out[-1] in eos else 'length'}) · {len(ns)} rounds · {dt:.2f} s after the "
-                        f"first token · {rates[-1]:.1f} tok/s")
+                        f"({'end token' if out[-1] in eos else 'length'}) · {len(ns) + len(c1)} rounds · {dt:.2f} s after the "
+                        f"first token · {rates[-1]:.1f} tok/s · tokens sha256 "
+                        f"{hashlib.sha256(','.join(map(str, out)).encode()).hexdigest()[:16]}")
                 R = max(1.0, st.get("rounds", 0.0))
                 say(f"[replies] B 1 {lab}: {len(reqs)} replies of ≤ {N} tokens · prompt {min(lens)}–{max(lens)} tokens "
                     f"(--ctx {a.ctx}) · T {smp[0]} top_k {smp[1]} top_p {smp[2]} · effort {eff or 'the template default'}"
@@ -365,6 +488,20 @@ def main(a, say):
                         f" · tokens {st['pick_tokens_mtp'] / max(1, pm):.2f} a round) · DFlash2 {pd:.0f} (rows "
                         f"{st['pick_rows_dflash'] / max(1, pd):.2f} · tokens {st['pick_tokens_dflash'] / max(1, pd):.2f} a "
                         f"round) · probes {st['pick_probes']:.0f} · takeovers {st['pick_takeovers']:.0f}")
+                dh = dth_hist.setdefault(var[0], [0] * (NR + 1))
+                for e in range(NR + 1):
+                    dh[e] += hist[e]
+                if any(b[0] for b in calib):
+                    say(f"[calib] B 1 {lab}: drafts reached by their q probability (0.0–0.1 … 0.9–1.0): reached "
+                        f"{'/'.join(str(b[0]) for b in calib)} · accepted "
+                        f"{'/'.join(f'{b[1] / b[0]:.2f}' if b[0] else '—' for b in calib)}")
+                if var[6]:  # copy=R: the copy rounds among the rounds above (the histogram counts draft rounds only)
+                    nc, R = len(cps), max(1.0, st.get("rounds", 0.0))
+                    say(f"[copy] B 1 {lab}: copy rounds {nc} of {R:.0f} rounds (≤ {var[6]} rows, match {COPY_MATCH})"
+                        + (f" · rows {sum(k + 1 for k, _ in cps) / nc:.2f} · tokens {sum(e for _, e in cps) / nc:.2f} a "
+                           f"copy round · taken whole {sum(e == k + 1 for k, e in cps)} · draft rounds "
+                           f"{R - nc:.0f}: tokens {(st['emitted'] - sum(e for _, e in cps)) / max(1.0, R - nc):.2f} a "
+                           f"round" if nc else ""))
         E.close()
         return
 
