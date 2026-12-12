@@ -11,6 +11,7 @@ std::vector<double> policy();
 int upload(const float* fn, const float* base, const float* scale, const uint16_t* nw, bool broadcast);
 void reserve(int rows);
 void rows_force(int r);
+void cpa(bool on);
 float* ws();
 size_t ws_bytes();
 void run(int s, int mode, int arg, int flags, int h, const void* in, void* R, int r0, int M, float* post, float* comb,
@@ -86,6 +87,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("upload", &upload);
   m.def("reserve", &mhct::reserve);
   m.def("rows_force", &mhct::rows_force);
+  m.def("cpa", &mhct::cpa);  // the schedules' cpa forms on / off (P2417 mhc_fn_cpa)
   m.def("poison", &poison);
   m.def("run", &run);
   m.def("bench", &bench);

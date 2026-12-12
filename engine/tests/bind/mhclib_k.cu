@@ -25,8 +25,10 @@ int upload(const float* fn, const float* base, const float* scale, const uint16_
   return int(g_m.size()) - 1;
 }
 
+bool g_cpa = false;  // the schedules' cpa forms (P2417: fn by cp.async pieces instead of the bulk copy)
 void reserve(int rows) { lib::reserve<P>(rows); }
 void rows_force(int r) { lib::g_rows_force = r; }
+void cpa(bool on) { g_cpa = on; }
 float* ws() { return lib::g_ws; }
 size_t ws_bytes() { return lib::ws_bytes(); }
 
@@ -36,10 +38,10 @@ void sched(int s, int arg, int flags, lib::Args a, cudaStream_t st) {
     case 0: lib::base<P, MODE>(a, st); break;
     case 1:  // chunk_rows: arg = rb, flags bit 0 = early_rows, bit 1 = k_chunk's early launch
       a.early = (flags >> 1) & 1;
-      lib::chunk_rows<P, MODE>(a, arg, flags & 1, st);
+      lib::chunk_rows<P, MODE>(a, arg, flags & 1, st, g_cpa);
       break;
-    case 2: lib::pf<P, MODE>(a, arg, st); break;            // arg = NB (1 | 2)
-    default: lib::pf2<P, MODE>(a, arg, flags & 1, st); break;  // arg = NB (2 | 4), flags bit 0 = discard
+    case 2: lib::pf<P, MODE>(a, arg, st, g_cpa); break;            // arg = NB (1 | 2)
+    default: lib::pf2<P, MODE>(a, arg, flags & 1, st, g_cpa); break;  // arg = NB (2 | 4), flags bit 0 = discard
   }
 }
 

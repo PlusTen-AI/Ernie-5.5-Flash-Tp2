@@ -11,7 +11,13 @@ MhcPolicy) on synthetic mixers (fn in the policy's type) and random inputs — n
    warp chain forced to 8, rb 16 (rows not early) at M = 40; pf NB 1 / 2 and pf2 NB 2 / NB 4 + discard at M = 300;
    row ranges of the same buffers (absolute workspace rows / tickets): chunk_rows 37 + 54 rows, pf2 100 + 200 rows
 --time: µs per call (mixers in turn, more fn than L2, back to back, median of 9): post + pre chunk_rows rb 128 at
-   M = 1 / 6 / 24 / 64, pf NB 2 and pf2 NB 4 + discard at M = 4096"""
+   M = 1 / 6 / 24 / 64, pf NB 2 and pf2 NB 4 + discard at M = 4096
+--cpa (P2417 mhc_fn_cpa; instead of check 1): the schedules' cpa forms (the chunk's fn by warp 0's cp.async pieces
+   instead of the bulk copy) — check 2 as it is, then again with them (every schedule == the base, bitwise), and
+   the calls' µs off / on in alternating blocks: decode chunk_rows at 1 / 6 / 12 / 24 / 64 rows (with k_chunk's
+   early launch, GLM's decode form, and without), the prefill pre, pf NB 2, pf2 NB 4 + discard and the layer-0 pre at
+   M = 4096.
+   --build: compile the binding only (no GPU work)"""
 import argparse
 import os
 import statistics
@@ -25,9 +31,14 @@ import ext  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--time", action="store_true")
+ap.add_argument("--cpa", action="store_true", help="check 2 also with the cpa forms (== the base) and their µs off → on")
+ap.add_argument("--build", action="store_true", help="compile the binding only (no GPU work)")
 a = ap.parse_args()
 torch.backends.cuda.matmul.allow_tf32 = False
 m = ext.load("mhclib", ["tests/bind/mhclib_k.cu"], log="/tmp/mhclib-build.log")
+if a.build:
+    print(f"[mhc] built {m.__name__}")
+    sys.exit(0)
 m.reserve(4096)
 fn_f32, factor, f_eps, hc_eps, norm_eps, post_mult, iters, col, from_r = m.policy()
 fn_f32, from_r, iters = bool(fn_f32), bool(from_r), int(iters)
@@ -144,7 +155,7 @@ NAME = {0: "pre on a stored R", 1: "post + pre (x = r)", 2: "layer-0 pre", 3: "p
 
 # ---- 1. official op vs the base (M = 5) ------------------------------------------------------------------------------
 out, R, post, comb = inputs(5, 1)
-for mode in (1, 3, 2, 0):
+for mode in (() if a.cpa else (1, 3, 2, 0)):
     h, P = HM[mode]
     got = run(0, mode, 0, 0, h, out, R, post, comb)
     exp = ref(mode, P, out, R, post, comb)
@@ -172,19 +183,51 @@ CASES = [  # (name, sched, arg, flags, M, rows force, ranges)
     ("pf2 NB 4 + discard, rows 0+100, 100+200", 3, 4, 1, 300, 0, [0, 100, 100, 200]),
 ]
 data = {M: inputs(M, 2 + M) for M in sorted({c[4] for c in CASES})}
-for mode in (0, 1, 2, 3):
-    h, _ = HM[mode]
-    bases = {M: run(0, mode, 0, 0, h, *data[M]) for M in data}
-    for name, s, arg, flags, M, rf, ranges in CASES:
-        m.rows_force(rf)
-        m.poison()
-        got = run(s, mode, arg, flags, h, *data[M], ranges=ranges)
-        m.rows_force(0)
-        ok = all(same(x, y) for x, y in zip(got, bases[M])) and all(bool(torch.isfinite(t.float()).all()) for t in got)
-        check(ok, f"mode {mode} {name} M {M} == base")
+for cpa in ((False, True) if a.cpa else (False,)):  # (--cpa: every schedule also in its cpa form; the base has no fn copy)
+    m.cpa(cpa)
+    for mode in (0, 1, 2, 3):
+        h, _ = HM[mode]
+        bases = {M: run(0, mode, 0, 0, h, *data[M]) for M in data}
+        for name, s, arg, flags, M, rf, ranges in CASES:
+            m.rows_force(rf)
+            m.poison()
+            got = run(s, mode, arg, flags, h, *data[M], ranges=ranges)
+            m.rows_force(0)
+            ok = all(same(x, y) for x, y in zip(got, bases[M])) and all(bool(torch.isfinite(t.float()).all()) for t in got)
+            check(ok, f"mode {mode} {name}{' (cpa)' if cpa else ''} M {M} == base")
+m.cpa(False)
 
 # ---- µs per call ---------------------------------------------------------------------------------------------------------
-if a.time:
+if a.cpa:  # the --time calls with the cpa forms off → on (the same mixers and inputs)
+    _, l2 = m.device()
+    FN = 24 * D * (4 if fn_f32 else 2)
+    nmix = max(4, -(-2 * l2 // FN))
+    hs = [mixer(1000 + i)[0] for i in range(nmix)]
+    print(f"[time] cpa off → on, µs a call: {nmix} mixers in turn (fn {nmix * FN / 2**20:.1f} MB), back to back; 5 alternating "
+          "blocks a state, a block = the median of 9 rounds; median block [lowest … highest block] — the off range is "
+          "the base's spread in this run")
+    for name, s, mode, arg, flags, M, nh in (("chunk_rows rb 128 + early chunk", 1, 1, 128, 3, 1, nmix),
+                                             ("chunk_rows rb 128 + early chunk", 1, 1, 128, 3, 6, nmix),
+                                             ("chunk_rows rb 128 + early chunk", 1, 1, 128, 3, 12, nmix),
+                                             ("chunk_rows rb 128 + early chunk", 1, 1, 128, 3, 24, nmix),
+                                             ("chunk_rows rb 128 + early chunk", 1, 1, 128, 3, 64, nmix),
+                                             ("chunk_rows rb 128", 1, 1, 128, 1, 1, nmix), ("chunk_rows rb 128", 1, 1, 128, 1, 24, nmix),
+                                             ("chunk_rows rb 16 (pre)", 1, 0, 16, 1, 4096, 4), ("pf NB 2", 2, 1, 2, 0, 4096, 4),
+                                             ("pf2 NB 4 + discard", 3, 3, 4, 1, 4096, 4), ("pf2 NB 4 + discard (layer 0)", 3, 2, 4, 1, 4096, 1)):
+        x = inputs(M, 4)
+        x = (*args_for(mode, x[0], x[1]), x[2], x[3])
+        hh = [h0] if mode == 2 else hs[:nh]
+        us = ([], [])
+        for _ in range(5):
+            for on in (False, True):
+                m.cpa(on)
+                us[on].append(statistics.median(m.bench(s, mode, arg, flags, hh, *x, 9)))
+        md = [statistics.median(u) for u in us]
+        print(f"[time] {name} mode {mode} M {M:4d}: {md[0]:9.2f} [{min(us[0]):.2f} … {max(us[0]):.2f}] → {md[1]:9.2f} "
+              f"[{min(us[1]):.2f} … {max(us[1]):.2f}] µs ({(md[1] / md[0] - 1) * 100:+.2f} %; "
+              f"{'inside' if md[1] <= max(us[0]) else 'above'} the base's blocks)")
+    m.cpa(False)
+elif a.time:
     _, l2 = m.device()
     FN = 24 * D * (4 if fn_f32 else 2)
     nmix = max(4, -(-2 * l2 // FN))  # fn of the rotation ≥ 2 × L2 (cold), as one layer after another in a step

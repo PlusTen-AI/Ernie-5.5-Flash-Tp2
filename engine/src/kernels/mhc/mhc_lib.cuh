@@ -37,6 +37,11 @@
 //             rows at a time: 64 threads doing 4 base threads' work each, the base's reduction)
 // pf2         pf's work with a 9th warp taking the tickets (named barriers: the block loop never waits on the fence /
 //             atomic), NB 2 / 4 (GLM P2407); disc: a finished full aligned block's partial lines discarded from L2 (P2408)
+// cpa         (chunk_rows / pf / pf2's last argument, default false = the forms above; P2417 mhc_fn_cpa at an engine's
+//             dispatch): the chunk's fn brought by warp 0 as 16-byte cp.async pieces (lane l: pieces l, l + 32, …) whose
+//             copies arrive on the fn mbarrier (count 32) instead of thread 0's one bulk copy — the same bytes in the
+//             same buffer before any chain reads them: the same bits. Why: on sm_121 the bulk copy is a driver routine
+//             (cpa_load's comment); this form links none.
 //
 // Workspace: chunk partials ws_off(c, m) of absolute row m (6.5 KB a row) + one ticket a row, reserve<P>(rows) once at
 // load (before any graph capture); a call on rows [r0, r0 + M) uses absolute rows r0 … — calls on disjoint row ranges
@@ -260,6 +265,25 @@ __device__ __forceinline__ void tma_load(void* dst, const void* src, uint32_t by
   asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n" ::"r"(su32(dst)),
                "l"(src), "r"(bytes), "r"(su32(b))
                : "memory");
+}
+// cpa (P2417): tma_load's copy without the bulk instruction — warp 0's lane l brings the 16-byte pieces l, l + 32, …
+// of BYTES by cp.async and arrives on b once its copies have landed (no pending count: b is initialized to the 32
+// lanes by mbar_init32, by lane 0 before a __syncwarp). On sm_121 cp.async.bulk is linked as a driver routine
+// (__cuda_syscall_cp_async_bulk_unicast) and the first launch of a kernel that has it raises the context's per-thread
+// stack limit to about 16 KB (stack × SMs × threads an SM of device memory: 1.0 GiB on GB10).
+__device__ __forceinline__ void mbar_init32(uint64_t* b) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], 32;\n" ::"r"(su32(b)) : "memory");
+  asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+}
+template <uint32_t BYTES>
+__device__ __forceinline__ void cpa_load(void* dst, const void* src, int lane, uint64_t* b) {
+  static_assert(BYTES % (16 * 32) == 0, "fn in 16-byte pieces, the same count a lane");
+  const uint32_t d = su32(dst) + 16 * lane;
+  const uint8_t* s = static_cast<const uint8_t*>(src) + 16 * lane;
+#pragma unroll
+  for (uint32_t i = 0; i < BYTES / (16 * 32); i++)
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d + 512 * i), "l"(s + 512 * i) : "memory");
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" ::"r"(su32(b)) : "memory");
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t phase) {
   asm volatile(
@@ -492,18 +516,25 @@ __global__ void __launch_bounds__(256) k_base(Args a) {
 // ---- k_chunk: one CTA a chunk over a block of rows, in passes of 16 ------------------------------------------------------
 // grid (64 chunks, ⌈M / rb⌉ row blocks), kNT threads, programmatic launch. Before griddepcontrol.wait: the chunk's fn
 // (one bulk copy), the norm weights / sb (what k_rows reads first) and the rows' residual / post / comb lines into L2
-// (prefetches: nothing read). The sublayer output `out` is not prefetched (the all-reduce writes it).
-template <class P, int MODE, int R>
+// (prefetches: nothing read). The sublayer output `out` is not prefetched (the all-reduce writes it). CPA: the fn by
+// warp 0's cp.async pieces (the head comment's cpa; warp 0's lanes 1 … 31 have nothing else before the wait).
+template <class P, int MODE, int R, bool CPA = false>
 __global__ void __launch_bounds__(kNT, 2) k_chunk(Args a, int rb) {
   __shared__ __align__(128) uint8_t W[wbytes<P>()];  // the chunk's fn (MODE 2: 6 KB used)
   __shared__ __align__(16) float xs[kPass][kXs];     // x_q of a pass's rows
   __shared__ __align__(8) uint64_t bar;
   const int c = blockIdx.x, tid = threadIdx.x;
   const int b0 = blockIdx.y * rb, MB = min(rb, a.M - b0);
-  if (tid == 0) {
-    mbar_init(&bar);
-    const uint32_t wb = MODE == 2 ? kWBytesB : wbytes<P>();
-    tma_load(W, reinterpret_cast<const uint8_t*>(a.w) + (size_t)c * wb, wb, &bar);
+  constexpr uint32_t wb = MODE == 2 ? kWBytesB : wbytes<P>();
+  if (tid < 32) {
+    if constexpr (CPA) {
+      if (tid == 0) mbar_init32(&bar);
+      __syncwarp();
+      cpa_load<wb>(W, reinterpret_cast<const uint8_t*>(a.w) + (size_t)c * wb, tid, &bar);
+    } else if (tid == 0) {
+      mbar_init(&bar);
+      tma_load(W, reinterpret_cast<const uint8_t*>(a.w) + (size_t)c * wb, wb, &bar);
+    }
   } else if (tid == 32) {
     prefetch_l2(a.nw + c * 64);
     if (c == 0) prefetch_l2(a.sb);
@@ -857,14 +888,21 @@ __device__ __noinline__ void pf_finish(const Args& a, PfSmem<P>& s, int b) {
 
 // pf: grid (64 chunks, ⌈M / (16·NB)⌉ groups of NB row blocks), 256 threads, programmatic launch. Warps 0–3 make x
 // (and R') one unit a thread, then load the next block's inputs; warps 4–7 the chunk partials, a lane 4 rows' chains;
-// tid 128 takes the block's ticket; a block the CTA arrived last at is finished after the CTA's own blocks.
-template <class P, int MODE, int NB>
+// tid 128 takes the block's ticket; a block the CTA arrived last at is finished after the CTA's own blocks. CPA: the
+// fn by warp 0's cp.async pieces (the head comment's cpa).
+template <class P, int MODE, int NB, bool CPA = false>
 __global__ void __launch_bounds__(kPfNT, 2) k_pf(Args a) {
   __shared__ __align__(128) PfSmem<P> s;
   const int c = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int nblk = (a.M + kPfRB - 1) / kPfRB, b0 = blockIdx.y * NB, b1 = min(b0 + NB, nblk);
-  if (tid == 0) {
-    constexpr uint32_t wb = MODE == 2 ? kWBytesB : wbytes<P>();
+  constexpr uint32_t wb = MODE == 2 ? kWBytesB : wbytes<P>();
+  if constexpr (CPA) {
+    if (tid < 32) {
+      if (tid == 0) mbar_init32(&s.bar);
+      __syncwarp();
+      cpa_load<wb>(s.W, reinterpret_cast<const uint8_t*>(a.w) + (size_t)c * wb, tid, &s.bar);
+    }
+  } else if (tid == 0) {
     mbar_init(&s.bar);
     tma_load(s.W, reinterpret_cast<const uint8_t*>(a.w) + (size_t)c * wb, wb, &s.bar);
   }
@@ -906,13 +944,19 @@ __global__ void __launch_bounds__(kPfNT, 2) k_pf(Args a) {
 // arrivals come after this sync) and only then fences and takes the ticket.
 constexpr int kBarA = 1, kBarB = 2, kBarTK = 3;  // pf_finish's collapse4 uses 1 + g (g < 4) only after the loop
 
-template <class P, int MODE, int NB, bool DISC>
+template <class P, int MODE, int NB, bool DISC, bool CPA = false>  // CPA: the fn by warp 0's cp.async pieces
 __global__ void __launch_bounds__(kNT, 2) k_pf2(Args a) {
   __shared__ __align__(128) PfSmem<P> s;
   const int c = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int nblk = (a.M + kPfRB - 1) / kPfRB, b0 = blockIdx.y * NB, b1 = min(b0 + NB, nblk);
-  if (tid == 0) {
-    constexpr uint32_t wb = MODE == 2 ? kWBytesB : wbytes<P>();
+  constexpr uint32_t wb = MODE == 2 ? kWBytesB : wbytes<P>();
+  if constexpr (CPA) {
+    if (tid < 32) {
+      if (tid == 0) mbar_init32(&s.bar);
+      __syncwarp();
+      cpa_load<wb>(s.W, reinterpret_cast<const uint8_t*>(a.w) + (size_t)c * wb, tid, &s.bar);
+    }
+  } else if (tid == 0) {
     mbar_init(&s.bar);
     tma_load(s.W, reinterpret_cast<const uint8_t*>(a.w) + (size_t)c * wb, wb, &s.bar);
   }
@@ -1028,34 +1072,46 @@ void base(const Args& a, cudaStream_t s) {
   CUDA_CHECK(cudaGetLastError());
 }
 
+// cpa (the last argument of the three schedules; default false = the bulk-copy forms): the kernels' CPA forms — the
+// same bits (the head comment). Only the form that runs is touched: the bulk form's first launch raises the context's
+// stack limit (cpa_load's comment).
+template <class P, int MODE, int R>
+void launch_chunk(bool cpa, dim3 g, cudaStream_t s, const Args& a, int rb) {
+  if (cpa) launch_pdl(k_chunk<P, MODE, R, true>, g, kNT, 0, s, a, rb);
+  else launch_pdl(k_chunk<P, MODE, R, false>, g, kNT, 0, s, a, rb);
+}
+
 template <class P, int MODE>
-void chunk_rows(const Args& a, int rb, bool early_rows, cudaStream_t s) {
+void chunk_rows(const Args& a, int rb, bool early_rows, cudaStream_t s, bool cpa = false) {
   if (a.M <= 0) return;
   const dim3 g(kChunks, (a.M + rb - 1) / rb);
   switch (rows_of(a.M < rb ? a.M : rb)) {
-    case 1: launch_pdl(k_chunk<P, MODE, 1>, g, kNT, 0, s, a, rb); break;
-    case 2: launch_pdl(k_chunk<P, MODE, 2>, g, kNT, 0, s, a, rb); break;
-    case 4: launch_pdl(k_chunk<P, MODE, 4>, g, kNT, 0, s, a, rb); break;
-    default: launch_pdl(k_chunk<P, MODE, 8>, g, kNT, 0, s, a, rb); break;
+    case 1: launch_chunk<P, MODE, 1>(cpa, g, s, a, rb); break;
+    case 2: launch_chunk<P, MODE, 2>(cpa, g, s, a, rb); break;
+    case 4: launch_chunk<P, MODE, 4>(cpa, g, s, a, rb); break;
+    default: launch_chunk<P, MODE, 8>(cpa, g, s, a, rb); break;
   }
   if (early_rows) launch_pdl(k_rows<P, MODE, true>, dim3(a.M), kNT, 0, s, a);
   else launch_pdl(k_rows<P, MODE, false>, dim3(a.M), kNT, 0, s, a);
 }
 
 template <class P, int MODE>
-void pf(const Args& a, int nb, cudaStream_t s) {  // nb 1 | 2
+void pf(const Args& a, int nb, cudaStream_t s, bool cpa = false) {  // nb 1 | 2
   if (a.M <= 0) return;
   const dim3 g(kChunks, (a.M + kPfRB * nb - 1) / (kPfRB * nb));
-  if (nb == 1) launch_pdl(k_pf<P, MODE, 1>, g, kPfNT, 0, s, a);
-  else launch_pdl(k_pf<P, MODE, 2>, g, kPfNT, 0, s, a);
+  auto k = nb == 1 ? (cpa ? k_pf<P, MODE, 1, true> : k_pf<P, MODE, 1, false>)
+                   : (cpa ? k_pf<P, MODE, 2, true> : k_pf<P, MODE, 2, false>);
+  launch_pdl(k, g, kPfNT, 0, s, a);
 }
 
 template <class P, int MODE>
-void pf2(const Args& a, int nb, bool disc, cudaStream_t s) {  // nb 2 | 4
+void pf2(const Args& a, int nb, bool disc, cudaStream_t s, bool cpa = false) {  // nb 2 | 4
   if (a.M <= 0) return;
   const dim3 g(kChunks, (a.M + kPfRB * nb - 1) / (kPfRB * nb));
-  auto k = nb == 4 ? (disc ? k_pf2<P, MODE, 4, true> : k_pf2<P, MODE, 4, false>)
-                   : (disc ? k_pf2<P, MODE, 2, true> : k_pf2<P, MODE, 2, false>);
+  auto k = cpa ? (nb == 4 ? (disc ? k_pf2<P, MODE, 4, true, true> : k_pf2<P, MODE, 4, false, true>)
+                          : (disc ? k_pf2<P, MODE, 2, true, true> : k_pf2<P, MODE, 2, false, true>))
+               : (nb == 4 ? (disc ? k_pf2<P, MODE, 4, true, false> : k_pf2<P, MODE, 4, false, false>)
+                          : (disc ? k_pf2<P, MODE, 2, true, false> : k_pf2<P, MODE, 2, false, false>));
   launch_pdl(k, g, kNT, 0, s, a);
 }
 
