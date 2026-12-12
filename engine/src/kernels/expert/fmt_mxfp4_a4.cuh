@@ -97,10 +97,28 @@ __device__ __forceinline__ uint32_t pos0(uint32_t w) {
 __device__ __forceinline__ uint32_t e2m1x2(float x0, float x1, float mul) { return pos0(nvfp4a4::e2m1x2(x0, x1, mul)); }
 
 // ---- pack (device kernel): checkpoint layout → pair super-chunks ---------------------------------------------------
+// a lane's 16-B code piece of tile rows r0 (row g) / r8 (row g + 8) at the k64 step whose codes start at byte kb of a row:
+//   A8 false (this file, mma.m16n8k64 kind::mxf4nvf4): {a0, a1, a2, a3} = r0[4t …] | r8[4t …] | r0[16+4t …] | r8[16+4t …]
+//   A8 true (fmt_mxfp4_a8.cuh, mma.m16n8k32 kind::mxf8f6f4, two k32 blocks a step): {x, y, z, w} = block 0's
+//            (r0 codes k 4t … 4t+3 | r8's << 16), (r0 codes k 16+4t … | r8's << 16), then block 1's the same — the same
+//            bytes of the checkpoint in another order (the scale half of a super-chunk is the same in both)
+template <bool A8>
+__device__ __forceinline__ uint4 code_piece(const uint8_t* r0, const uint8_t* r8, int kb, int t) {
+  auto word = [](const uint8_t* p) {  // 4 bytes, possibly unaligned rows: byte loads
+    return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+  };
+  if constexpr (!A8) {
+    return make_uint4(word(r0 + kb + 4 * t), word(r8 + kb + 4 * t), word(r0 + kb + 16 + 4 * t), word(r8 + kb + 16 + 4 * t));
+  } else {
+    auto half = [](const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8; };
+    auto two = [&](int o) { return half(r0 + kb + o + 2 * t) | half(r8 + kb + o + 2 * t) << 16; };
+    return make_uint4(two(0), two(8), two(16), two(24));
+  }
+}
 // ExpertSrc (expert.h) with MXFP4 rows: gate / up [I] × H/2 B, scales [I] × H/32; down [H] × I/2, scales [H] × I/32
 // (row strides in bytes; g_* unused). grid: one thread per 16-B piece of the expert block (codes: (pair, super-chunk,
 // w, lane); scales: (pair, super-chunk, two rows))
-template <class P>
+template <class P, bool A8 = false>
 __global__ void k_pack(nvfp4::PackSrc a) {
   constexpr int kUpW = P::kUpPairs * P::kUpSC * 4 * 32, kDnW = P::kDnPairs * P::kDnSC * 4 * 32;
   constexpr int kUpS = P::kUpPairs * P::kUpSC * 8, kDnS = P::kDnPairs * P::kDnSC * 8;
@@ -118,9 +136,6 @@ __global__ void k_pack(nvfp4::PackSrc a) {
       sc = s.down_s + size_t(row) * s.ld_down_s;
     }
   };
-  auto word = [](const uint8_t* p) {  // 4 bytes, possibly unaligned rows: byte loads
-    return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
-  };
   if (id < kUpW + kDnW) {
     const bool up = id < kUpW;
     const int x = up ? id : id - kUpW, lane = x & 31, w = (x >> 5) & 3, rest = x >> 7;
@@ -129,8 +144,7 @@ __global__ void k_pack(nvfp4::PackSrc a) {
     const uint8_t *r0, *r8, *dummy;
     rows(up, pair, T, g, r0, dummy);
     rows(up, pair, T, g + 8, r8, dummy);
-    const uint4 v = make_uint4(word(r0 + kb + 4 * t), word(r8 + kb + 4 * t), word(r0 + kb + 16 + 4 * t),
-                               word(r8 + kb + 16 + 4 * t));
+    const uint4 v = code_piece<A8>(r0, r8, kb, t);
     uint8_t* d = a.dst + (up ? 0 : P::kUpBytes) + size_t(pair) * (up ? P::kUpPairB : P::kDnPairB) + size_t(sc) * kSuperB +
                  (w * 32 + lane) * 16;
     *reinterpret_cast<uint4*>(d) = v;
@@ -191,7 +205,7 @@ __device__ __forceinline__ const uint8_t* srow(const ExpertSrc& s, bool up, int 
   return s.down_s + size_t(32 * pair + 16 * T + r) * s.ld_down_s;
 }
 // codes only, into the code regions (k_pack's code pieces)
-template <class P>
+template <class P, bool A8 = false>
 __global__ void k_pack_codes(nvfp4::PackSrc a) {
   using L = Layout<P>;
   constexpr int kUpW = P::kUpPairs * P::kUpSC * 4 * 32, kDnW = P::kDnPairs * P::kDnSC * 4 * 32;
@@ -209,12 +223,8 @@ __global__ void k_pack_codes(nvfp4::PackSrc a) {
     }
     return s.down + size_t(32 * pair + 16 * T + rr) * s.ld_down;
   };
-  auto word = [](const uint8_t* p) {
-    return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
-  };
   const uint8_t *r0 = rowp(g), *r8 = rowp(g + 8);
-  const uint4 v = make_uint4(word(r0 + kb + 4 * t), word(r8 + kb + 4 * t), word(r0 + kb + 16 + 4 * t),
-                             word(r8 + kb + 16 + 4 * t));
+  const uint4 v = code_piece<A8>(r0, r8, kb, t);
   *reinterpret_cast<uint4*>(a.dst + (up ? L::kUC : L::kDC) + (size_t(pair) * nsc + sc) * 2048 + (w * 32 + lane) * 16) = v;
 }
 // bases: one thread per pair row (gate/up pairs then down pairs, 32 rows a pair: T = bit 4, r = bits 0–3) — the row's

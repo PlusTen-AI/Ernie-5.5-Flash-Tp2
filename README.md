@@ -58,7 +58,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.4.14** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.4.15** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves the [`ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) checkpoint (`de3ffd3e`)
 at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. The weights
 run as Baidu ships them: block FP8 linears and MXFP4 routed experts (W4A8), FP8 KV caches, an FP4 indexer. Rank 0
@@ -147,7 +147,7 @@ Decode depends on how predictable the text is (accepted = drafts the model kept)
 | 512K | 209.2 s | 2,506 |
 | 990K | **522.7 s** | **1,894** |
 
-- Prompts are read one at a time in 8,192-row chunks (2.1 s each at the start of a prompt); requests
+- A prompt is read in 8,192-row chunks (2.1 s each at the start of a prompt); prompts that arrive together take turns, one chunk each (the one served longest ago first); requests
   that are decoding run a round between chunks. Four cold 128K prompts at once read at 3,281 tok/s in total.
 - A conversation that continues at 1M tokens (+8,028 new tokens, 99% reused) gets its first token in 9.0 s (0.5.0: 10.8 s).
 - Copy drafts: a 1,591-token file rewritten with one edit goes from 92.9 to 311 tok/s (5.4 to 39 tokens a round),

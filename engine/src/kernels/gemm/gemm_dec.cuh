@@ -232,7 +232,7 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
       }
       if constexpr (!P::kStage) continue;
       float sw = 0.f;
-      if constexpr (P::kActQ) sw = reinterpret_cast<const float*>(wsc)[gi];
+      if constexpr (P::kActQ && P::WSB == 0) sw = reinterpret_cast<const float*>(wsc)[gi];  // (WSB > 0: in the MMA)
 #pragma unroll
       for (int nt = 0; nt < NT; nt++) {
         float s0 = 1.f, s1 = 1.f;

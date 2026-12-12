@@ -21,6 +21,8 @@ has none to the ranks across the ring), and big copies (image, checkpoint, repo)
                                         checkpoint folder that has them; then the files model.download_extra(S)
                                         names (a setting's, e.g. an option's adapter) beside the weight files;
                                         --dry-run: what it would do, nothing fetched or changed
+                                        (cluster.weights_on "rank": the model's own download, if it has one —
+                                        model.download_rank; its words are the model's)
   stop                                  both ranks down; their logs are kept in <work>/results/serve/ for 7 days
   status                                containers and /health
   logs [N]                              rank 0's last N screen lines
@@ -74,6 +76,11 @@ EXTRA = getattr(model, "EXTRA_FILES", ())
 # option's adapter) → [(repo, revision, file, dest relative to the checkpoint folder, sha256 or None)], [] = none; fetched
 # by ./start.sh download as the checkpoint is (in the image, on the node(s) with its weight files)
 DOWNLOAD_EXTRA = getattr(model, "download_extra", None)
+# MODEL (server/model.py download_rank(ctl, args), optional): ./start.sh download of a model whose nodes each hold only
+# their own rank's part (cluster.weights_on "rank") — the model's own fetch, cut and placing; ctl = this Ctl (settings,
+# the nodes, the copy path, the image, the weights check), args = the words after `download` (--set taken out) → the
+# exit code. Without the hook such a model's download says that its parts are cut by the model's split tool
+DOWNLOAD_RANK = getattr(model, "download_rank", None)
 
 
 def q(s):
@@ -1326,6 +1333,8 @@ def main(argv):
     elif cmd == "check":
         return c.check()
     elif cmd == "download":
+        if c.per_rank and DOWNLOAD_RANK:  # MODEL: download_rank(ctl, args)
+            return DOWNLOAD_RANK(c, rest[1:]) or 0
         variant = [x for x in rest[1:] if x in VARIANTS]
         bad = [x for x in rest[1:] if not x.startswith("--") and x not in VARIANTS and
                not (rest.index(x) > 0 and rest[rest.index(x) - 1] == "--only")]

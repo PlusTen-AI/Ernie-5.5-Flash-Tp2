@@ -272,7 +272,7 @@ __global__ void __launch_bounds__(Cfg<P, BN, BM, ST, KS, NJ, EPP>::NTH, 1) k_pf(
 #pragma unroll
       for (int mi = 0; mi < 4; mi++) {
         float sw = 0.f;
-        if constexpr (P::kActQ) sw = reinterpret_cast<const float*>(W + C::WB)[wrow * 4 + mi];
+        if constexpr (P::kActQ && P::WSB == 0) sw = reinterpret_cast<const float*>(W + C::WB)[wrow * 4 + mi];
 #pragma unroll
         for (int nj = 0; nj < NJ; nj++) {
           float s0 = 1.f, s1 = 1.f;

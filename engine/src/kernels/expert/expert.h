@@ -7,6 +7,10 @@
 //   fmt_nvfp4_a4.cuh  NVFP4 W4A4: mma kind::mxf4nvf4 on the same pair grid, activation quantization, compressed scales
 //   fmt_mxfp4_a4.cuh  MXFP4 W4A4: mma kind::mxf4nvf4 scale_vec::2X ue8m0 on the pair grid (2176-B super-chunks), the
 //                     e8m0 activation quantization (Quark "even", RNE)
+//   fmt_mxfp4_a8.cuh  MXFP4 W4A8: the same stored bytes × e4m3 activations, mma kind::mxf8f6f4 m16n8k32 e2m1 × e4m3 with
+//                     the row's e8m0 scale in the instruction (ERNIE's expert kernel form on the pair grid, the code half
+//                     of a super-chunk ordered by k32 block); activations FP8 per 128 k with fp32 scales (a staged
+//                     chain, = kernels/gemm kGemmMx4A8) or MXFP8 (the straight chain)
 //   fmt_exl3.cuh      EXL3 (trellis, mul1 or mcg codebook, K 2 / 3 / 3.5 / 4): tile loads, exact fp16 decode into
 //                     mma.m16n8k16 fragments, the 128-point Hadamard rotation of the activations and outputs, expert
 //                     groups (Grp: KT k tiles × a tile pair as one 16-byte load a lane)

@@ -27,12 +27,24 @@
 //                chains in K order in one CTA) for prefill — chosen by M with the measured rules and the switches
 //                gemm_model().e8_*; its fused ops (GemmPro, the e8b epilogues, GemmAux) and grouped weights (wo_a).
 //                Compiled in when the model's TU defines PLUS_GEMM_E8 1 before gemm_impl.cuh.
+//   kGemmMx4A8 : (compiled in when the model's TU defines PLUS_GEMM_MX4 1 before gemm_impl.cuh; a format not built
+//                fails at upload) MXFP4 weights (e2m1 codes, one ue8m0 scale a row a 32-k group, no global scale — compressed-tensors
+//                `mxfp4-pack-quantized`: `weight_packed` U8 [n, k/2] with the even k in the low nibble + `weight_scale`
+//                U8 [n, k/32]) with FP8 activations per token per 128-k group, fp32 scales (ActF32 — the checkpoint's
+//                input_activations: 8-bit float, group 128, dynamic; the same rule as kGemmFp8b's), W4A8: m16n8k32
+//                kind::mxf8f6f4.block_scale e2m1 × e4m3 with the weight's ue8m0 scale in hardware and a unit
+//                activation scale; per 128-k group the chain into a stage accumulator from 0 (4 MMAs), then
+//                acc = fma(stage, sa, acc) — fp8b's skeleton and schedules with the weight scale moved into the
+//                instruction. The codes are kept one a byte (bits 5:2, the instruction's e2m1 operand) in the
+//                skeleton's 16-B lane words: the same 4-bit codes, 1 B a weight on the device. (GLM-5.3's RedHat
+//                pack: the dense MLPs of layers 0–2. Routed experts stay packed 4-bit: kernels/expert
+//                fmt_mxfp4_a8.cuh, the same arithmetic.)
 //
 // One arithmetic rule a regime, fixed by (format, n, k) alone (deterministic, batch-invariant):
 //   · weight rows are the MMA's A side (16-row tiles, packed at upload), tokens the B side (n8 tiles);
 //   · mxfp8_a8 / e8b: the k32 blocks in ascending k chained straight into one fp32 accumulator from 0;
 //     fp8b: a 128-k group = 4 k32 blocks in ascending k, its MMA chain into a stage accumulator from 0, then
-//     acc = fma(stage, sw·sa, acc) — groups in ascending k;
+//     acc = fma(stage, sw·sa, acc) — groups in ascending k; mx4_a8: the same with acc = fma(stage, sa, acc);
 //   · dec kind (decode ≤ 16, mid 17–128, any M of a verify / draft step): the chain over K split z's range (L.split,
 //     from the shape at upload by the format's split rule, never from M), the S partials summed v = p0, v += p1 … in
 //     split order (thread-block cluster through distributed shared memory). Decode and mid are one kernel with
@@ -73,7 +85,7 @@
 
 namespace PLUS_NS {
 
-enum GemmFmt : int { kGemmFp8b = 2, kGemmMxfp8A8 = 3, kGemmFp8e8 = 4 };
+enum GemmFmt : int { kGemmFp8b = 2, kGemmMxfp8A8 = 3, kGemmFp8e8 = 4, kGemmMx4A8 = 5 };
 enum GemmKind : int { kGemmDec = 0, kGemmPrefill = 1 };  // the step's kind: verify / draft / decode vs prompt chunk
 enum GemmEpi : int {
   kEpiBf16 = 0,  // y bf16 [M, n] = bf16(v)
@@ -144,6 +156,7 @@ GemmModel gemm_model();
 //   glu: n = 2d rows [gate d ‖ up d] packed per 64-row block b as gate rows 32b … 32b+31 then up rows 32b … 32b+31
 //        (so a decode CTA's block, a prefill tile, holds both halves of its output features)
 //      e8b  [npad/16][k/128] UE8M0 bytes
+//      mx4_a8: w as fp8b's (kPackNat) with each byte an e2m1 code in bits 5:2; s as mxfp8_a8's ue8m0 layout
 //   groups (e8b): block-diagonal over `groups` equal row groups — group j's rows read activation block j (GemmAct gx /
 //        gs; ERNIE's wo_a)
 struct GemmLin {
@@ -152,15 +165,18 @@ struct GemmLin {
   uint8_t* s = nullptr;
 };
 
-// From host bytes: w e4m3 [n, k] row-major; s mxfp8_a8 ue8m0 [n, k/32], fp8b / e8b fp32 per part: parts (row counts
+// From host bytes: w e4m3 [n, k] row-major (mx4_a8: e2m1 codes one a byte, bits 5:2); s mxfp8_a8 / mx4_a8 ue8m0
+// [n, k/32], fp8b / e8b fp32 per part: parts (row counts
 // summing to n, each a multiple of 128 but the last) with scales [cdiv(part, 128), k/128] (a fused q_a ‖ kv_a: two
 // parts). glu: rows [gate n/2 ‖ up n/2] (parts as given). split 0: from the shape (the format's split rule: fp8b /
 // mxfp8_a8 ≤ 8, e8b ≤ 16). groups (e8b): GemmLin::groups.
 GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<const void*>& s,
                   const std::vector<int>& parts, int glu = 0, int split = 0, int groups = 1);
 // This rank's slices of `names` ("…weight"; "…weight_scale" or "…weight_scale_inv" beside each: U8 → MXFP8 W8A8, F32 →
-// FP8 block: kGemmFp8b, or `fp8` = kGemmFp8e8 for a checkpoint whose block scales are powers of two), concatenated along
-// n in the given order; glu: names = {gate, up}.
+// FP8 block: kGemmFp8b, or `fp8` = kGemmFp8e8 for a checkpoint whose block scales are powers of two; a BF16 block scale
+// (compressed-tensors `float-quantized` block weights: `weight_scale` in the model dtype) is the same multiplier,
+// widened to fp32 exactly), concatenated along n in the given order; glu: names = {gate, up}. A name "…weight_packed"
+// (U8 [n, k/2] e2m1 pairs, "…weight_scale" U8 [n, k/32] beside it) → kGemmMx4A8.
 GemmLin gemm_upload(const Weights& W, const std::vector<std::string>& names, int glu = 0, int fp8 = kGemmFp8b,
                     int groups = 1);
 void gemm_free(GemmLin& L);
@@ -251,7 +267,7 @@ inline void gemm(int kind, const GemmOut& o, const GemmAct& a, int M, GemmWs& ws
   gemm(kind, &o, 1, a, M, ws, s, chain, aux);
 }
 // Activation quantization of format fmt: x bf16 [M, k] (ldx) → q e4m3 [M, ldq] + qs (k % 128 == 0, ldq % 128 == 0), the
-// format's rule (gemm_act.cuh) — fp8b ActF32, qs fp32 [M, ldq / 128]; mxfp8_a8 ActMx, qs ue8m0 [M, ldq / 32] (PDL
+// format's rule (gemm_act.cuh) — fp8b / mx4_a8 ActF32, qs fp32 [M, ldq / 128]; mxfp8_a8 ActMx, qs ue8m0 [M, ldq / 32] (PDL
 // launch); e8b ActE8, qs UE8M0 bytes [M, ldq / 128] (= gemm_act_quant_e8 at G 128).
 void gemm_act_quant(int fmt, const bf16* x, int ldx, int M, int k, uint8_t* q, int ldq, void* qs, cudaStream_t s);
 // The UE8M0 rule (ActE8) at G 128 or 32 (an MXFP8 activation by the same rule: ERNIE's MoE latent): q e4m3 [M, ldq],

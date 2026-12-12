@@ -1,4 +1,4 @@
-// gemm_fmt.cuh — format policies of the GEMM skeleton (gemm.h: fp8b, mxfp8_a8; e8b has its own schedules,
+// gemm_fmt.cuh — format policies of the GEMM skeleton (gemm.h: fp8b, mxfp8_a8, mx4_a8; e8b has its own schedules,
 // gemm_e8*.cuh). A policy defines only what depends on the weight format:
 //   · AF a_frag(uint4 word, uint32_t sc): the lane's 16-byte packed weight word of one k32 block (+ its weight-scale
 //     value) → the MMA's A operand (the e4m3 bytes as packed at upload);
@@ -127,6 +127,42 @@ struct fmt_mxfp8_a8 {
   }
   __device__ static float pscale(float, float) { return 1.f; }
   __device__ static void promote(float& acc, float st, float) { acc += st; }
+};
+
+// MXFP4 weights × FP8 activations (W4A8; gemm.h kGemmMx4A8): fp8b's skeleton — the activation per token per 128-k group
+// with an fp32 scale (ActF32), a group's 4 k32 MMAs into a stage accumulator from 0, then acc = fma(stage, sa, acc) —
+// with the weight's ue8m0 scale (one a row a k32 block) in the instruction instead of a block scale in the promote:
+// m16n8k32 kind::mxf8f6f4.block_scale e2m1 × e4m3, sfa = the lane's row byte (row g + 8·(lane & 1), mxfp8_a8's
+// staging [tile][128-k group][16 rows][4 blocks]), sfb = the unit byte. Every product e2m1 · 2^(sw − 127) · e4m3 is
+// exact; the instruction's fp32 sum of a k32 block joins the stage (the MMA's C operand), groups in ascending k.
+// The lane word (kPackNat) holds the block's e2m1 codes one a byte in bits 5:2 (the instruction's operand form;
+// expanded once at upload from the checkpoint's nibbles: the same codes).
+struct fmt_mx4_a8 {
+  static constexpr int kId = 5;  // kGemmMx4A8
+  static constexpr int XE = 1;
+  static constexpr bool kActQ = true;
+  static constexpr bool kStage = true;   // a group's chain from 0, then acc = fma(stage, sa, acc)
+  static constexpr int WSB = 16;         // weight-scale bytes a (16-row tile, k32 block)
+  static constexpr bool kSGroup = true;  // … staged by whole 128-k groups
+  static constexpr bool kWsc = true;
+  static constexpr int kPack = kPackNat;
+  using Act = ActF32;
+  struct AF {
+    uint32_t a[4], sf;
+  };
+  using BF = fmt_fp8b::BF;
+  __host__ __device__ static constexpr int xrow(int KS) { return fmt_fp8b::xrow(KS); }
+  __device__ static int xchunk(int r, int c, int rb) { return fmt_fp8b::xchunk(r, c, rb); }
+  __device__ static uint32_t wsc(const uint8_t* s, int kb) { return fmt_mxfp8_a8::wsc(s, kb); }
+  __device__ static AF a_frag(uint4 w, uint32_t sc) { return AF{{w.x, w.y, w.z, w.w}, sc}; }
+  __device__ static BF b_frag(const uint8_t* st, int r, int rb, int kb, int t, const uint8_t* xs, int kq) {
+    return fmt_fp8b::b_frag(st, r, rb, kb, t, xs, kq);
+  }
+  __device__ static void mma(float (&d)[4], const AF& A, const BF& B) {
+    mma_e2m1_e4m3(d, A.a[0], A.a[1], A.a[2], A.a[3], B.b0, B.b1, A.sf, 0x7Fu);
+  }
+  __device__ static float pscale(float, float sa) { return sa; }  // (the weight's scale is in the instruction)
+  __device__ static void promote(float& acc, float st, float s) { acc = __fmaf_rn(st, s, acc); }
 };
 
 }  // namespace gk
