@@ -4,9 +4,9 @@ escaping, raise_exception), with every client string marked so the tokenizer can
 client's. The template's markers and its own steps on a message are the model's (server/chat_model.py: THINK …
 MSG_STARTS, prepare_message); the rest is common.
 
-Marking: before rendering, each non-empty string the template can print that came from the client (message content,
-reasoning, roles the template does not know, tool-call names / argument keys and values, tool names / descriptions /
-parameter schemas, keys included) is wrapped as O + text + C, where O / C are two Unicode noncharacters that occur in
+Marking: before rendering, each non-empty string the template can print that came from the client (message content
+or a content list's text parts, reasoning, roles the template does not know, tool-call names / argument keys and values,
+tool names / descriptions / parameter schemas, keys included) is wrapped as O + text + C, where O / C are two Unicode noncharacters that occur in
 no client string of the request (chosen per request, so any text is allowed). The template compares, tests for
 emptiness and concatenates client strings (json.dumps keeps the marks inside the quotes); whatever more it does to a
 client string (MODEL: e.g. splitting an assistant content at its think-end marker, strip()) chat_model.prepare_message
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -65,6 +66,125 @@ def _environment():
 def load_template(path=TEMPLATE):
     with open(path, encoding="utf-8") as f:
         return _environment().from_string(f.read())
+
+
+# ---- the template's content format (vLLM's detector, vllm-project/vllm @ 1b9e16f vllm/renderers/hf.py:390-622) -------
+# "openai": the template loops over a message's content (or a macro parameter it is passed to, or a variable named
+# content), so vLLM hands it a message's content as the list of parts; "string": vLLM joins the text parts with "\n".
+# The same AST walk on the same parse (transformers' environment); a template that does not parse → "string".
+def _var(node, name):
+    if isinstance(node, jinja2.nodes.Name):
+        return node.ctx == "load" and node.name == name
+    if isinstance(node, jinja2.nodes.Getattr) and "." in name:  # `ns.rest` matches the dotted alias "ns.rest"
+        base, _, attr = name.rpartition(".")
+        return node.attr == attr and _var(node.node, base)
+    return False
+
+
+def _attr(node, name, key):
+    if isinstance(node, jinja2.nodes.Getitem):
+        return _var(node.node, name) and isinstance(node.arg, jinja2.nodes.Const) and node.arg.value == key
+    if isinstance(node, jinja2.nodes.Getattr):
+        return _var(node.node, name) and node.attr == key
+    return False
+
+
+def _var_or_elems(node, name, key=None):
+    if isinstance(node, jinja2.nodes.Filter):
+        return node.node is not None and _var_or_elems(node.node, name, key)
+    if isinstance(node, jinja2.nodes.Test):
+        return _var_or_elems(node.node, name, key)
+    if isinstance(node, jinja2.nodes.Getitem) and isinstance(node.arg, jinja2.nodes.Slice):
+        return _var_or_elems(node.node, name, key)
+    return _attr(node, name, key) if key else _var(node, name)
+
+
+def _dotted(node):
+    if isinstance(node, jinja2.nodes.NSRef):
+        return f"{node.name}.{node.attr}"
+    parts = []
+    while isinstance(node, jinja2.nodes.Getattr):
+        parts.append(node.attr)
+        node = node.node
+    if isinstance(node, jinja2.nodes.Name):
+        parts.append(node.name)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _aliases(root, name):
+    """name and every variable assigned from it (or its elements), namespace attributes included (BFS)."""
+    yield name
+    seen, todo = {name}, deque([name])
+    while todo:
+        rel = todo.popleft()
+        for a in root.find_all(jinja2.nodes.Assign):
+            lhs, rhs = a.target, a.node
+            new = []
+            if isinstance(lhs, jinja2.nodes.Name) and _var_or_elems(rhs, rel):
+                new.append(lhs.name)
+            if isinstance(lhs, jinja2.nodes.Name) and isinstance(rhs, jinja2.nodes.Call) and \
+                    isinstance(rhs.node, jinja2.nodes.Name) and rhs.node.name == "namespace":
+                new += [f"{lhs.name}.{k.key}" for k in rhs.kwargs if _var_or_elems(k.value, rel)]
+            elif isinstance(lhs, (jinja2.nodes.Getattr, jinja2.nodes.NSRef)) and _var_or_elems(rhs, rel):
+                d = _dotted(lhs)
+                new += [d] if d is not None else []
+            for n in new:
+                yield n
+                if n != rel and n not in seen:
+                    seen.add(n)
+                    todo.append(n)
+
+
+def _loops_over_content(root):
+    """Whether a loop iterates a message's content: `for x in message.content` (message a loop variable over
+    messages or an alias of it), a loop in a macro over the parameter a message's content is passed to, or a loop
+    outside macros over a variable named content (vLLM's _iter_nodes_assign_content_item)."""
+    msgs = list(_aliases(root, "messages"))
+    message = []
+    for f in root.find_all(jinja2.nodes.For):
+        if any(_var_or_elems(f.iter, v) for v in msgs):
+            if not isinstance(f.target, jinja2.nodes.Name):
+                raise ValueError("a messages loop with a tuple target")
+            message.append(f.target.name)
+    params_by_loop, in_macros = {}, set()
+    for mac in root.find_all(jinja2.nodes.Macro):
+        names, params = {a.name for a in mac.args}, set()
+        for call in root.find_all(jinja2.nodes.Call):
+            if isinstance(call.node, jinja2.nodes.Name) and call.node.name == mac.name:
+                for i, arg in enumerate(call.args):
+                    if i < len(mac.args) and any(_var_or_elems(arg, v, "content") for v in message):
+                        params.add(mac.args[i].name)
+                for kw in call.kwargs:
+                    if isinstance(kw, jinja2.nodes.Keyword) and kw.key in names and \
+                            any(_var_or_elems(kw.value, v, "content") for v in message):
+                        params.add(kw.key)
+        for loop in mac.find_all(jinja2.nodes.For):
+            in_macros.add(id(loop))
+            if params:
+                params_by_loop[id(loop)] = params
+    for loop in root.find_all(jinja2.nodes.For):
+        it = loop.iter
+        if any(_var_or_elems(it, v, "content") for v in message) or isinstance(it, jinja2.nodes.Name) and (
+                it.name in params_by_loop.get(id(loop), ()) or (id(loop) not in in_macros and it.name == "content")):
+            if not isinstance(loop.target, jinja2.nodes.Name):  # (vLLM asserts it; its detector then says "string")
+                raise ValueError("a content loop with a tuple target")
+            return True
+    return False
+
+
+def content_format(path=TEMPLATE, given="auto"):
+    """"openai" or "string" (vLLM's resolve_chat_template_content_format, hf.py:701-777): given (MODEL:
+    chat_model.CONTENT_FORMAT, vLLM's --chat-template-content-format; "auto" = detected from the template)."""
+    if given != "auto":
+        if given not in ("openai", "string"):
+            raise ValueError(f"chat_model.CONTENT_FORMAT must be auto, openai or string, not {given!r}")
+        return given
+    try:
+        with open(path, encoding="utf-8") as f:
+            return "openai" if _loops_over_content(_environment().parse(f.read())) else "string"
+    except Exception:  # no template, one that does not parse, a shape the walk refuses: vLLM's default
+        return "string"
 
 
 @dataclass(frozen=True)
@@ -123,7 +243,9 @@ class _Marker:
         out = dict(m)
         if m["role"] not in KNOWN_ROLES:
             out["role"] = self.s(m["role"])
-        out["content"] = self.s(m.get("content"))
+        c = m.get("content")  # a list (content format "openai", or media): its text parts marked, the rest as sent
+        out["content"] = [dict(p, text=self.s(p["text"])) if isinstance(p, dict) and p.get("type") == "text" else
+                          self.s(p) for p in c] if isinstance(c, list) else self.s(c)
         for k in ("reasoning", "reasoning_content"):
             if k in m:
                 out[k] = self.s(m[k])

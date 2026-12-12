@@ -27,12 +27,11 @@ Media (MODEL: server/media.py, a model with image / video inputs): user messages
 order (Messages.media), the template writes their placeholders and encode_chat expands them (Prompt.media: the feature
 rows and the patch bytes, fed by the scheduler, which lets go of an item's bytes once its rows are fed). A request's
 media rows are capped by server.max_media_tokens (media_items; app.py). A model without media.py refuses media parts."""
+import functools
 import inspect
 import json
 import os
 from dataclasses import dataclass
-
-import jinja2
 
 import chat_model as M  # MODEL: the template's markers, efforts and parser (server/chat_model.py)
 from proto import render as hr
@@ -109,14 +108,26 @@ def normalize_tools(tools):
     return out
 
 
+@functools.cache
+def content_format():
+    """The template's content format as vLLM resolves it (proto/render.content_format; MODEL: chat_model.CONTENT_FORMAT,
+    vLLM's --chat-template-content-format, default "auto" = detected from the template), once."""
+    return hr.content_format(hr.TEMPLATE, getattr(M, "CONTENT_FORMAT", "auto"))
+
+
 def _text(i, role, c, media_parts=None):
-    """A message's content as vLLM's "string" content format gives it to the template: text parts joined by "\\n".
-    With image / video parts (a model with media: user messages; collected in media_parts in authored order) the
-    content stays a list of parts in order (the template writes the placeholders). media_parts None: text only."""
+    """A message's content as vLLM gives it to the template (vllm/renderers/chat_utils/chat_message.py
+    parse_chat_message_content): a string as sent; a list of parts — content format "string": the text parts joined
+    by "\\n"; "openai": the list of {"type": "text", "text": …} parts (a refusal part's text too), the template joins
+    them itself (a tool message's text parts are joined by "\\n" in both). With image / video parts (a model with
+    media: user messages; collected in media_parts in authored order) the content stays a list of parts in order (the
+    template writes the placeholders). media_parts None: text only."""
     if c is None:
         return ""
-    if isinstance(c, str):
-        c = [c]
+    if isinstance(c, str):  # kept (vLLM "openai" makes it one text part: our templates render that as the string)
+        c, listed = [c], False
+    else:
+        listed = content_format() == "openai" and role != "tool"
     if not isinstance(c, list):
         raise ValueError(f"messages[{i}].content must be a string or an array of content parts")
     texts, parts = [], []
@@ -146,7 +157,7 @@ def _text(i, role, c, media_parts=None):
                 continue
         texts.append(t)
         parts.append({"type": "text", "text": t})
-    if len(parts) != len(texts):
+    if len(parts) != len(texts) or listed:
         return parts
     return "\n".join(texts)
 
@@ -204,11 +215,12 @@ def _tool_calls(i, calls):
 
 
 def normalize_messages(messages):
-    """OpenAI chat messages → the conversation vLLM renders: content as one string, reasoning_content folded into
-    reasoning (both set), tool-call arguments as objects; "developer" messages become system ones and, when any is
-    sent, all system messages are merged into one at the front ("\\n\\n" between them) — vLLM's rule for a template
-    that does not name the developer role. Image / video parts of user messages → .media (the content keeps them; a
-    model without media refuses them)."""
+    """OpenAI chat messages → the conversation vLLM renders: content as _text gives it (a string, or a list of parts
+    for a template of content format "openai" — content_format()), reasoning_content folded into reasoning (both set),
+    tool-call arguments as objects; "developer" messages become system ones and, when any is sent, all system messages
+    are merged into one string at the front ("\\n\\n" between them, a list's parts by "\\n") — vLLM's rule for a
+    template that does not name the developer role. Image / video parts of user messages → .media (the content keeps
+    them; a model without media refuses them)."""
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty array")
     out, dev, mp = Messages(), False, ([] if media else None)
@@ -238,7 +250,9 @@ def normalize_messages(messages):
             n["role"], dev = "system", True
         out.append(n)
     if dev and any(m["role"] == "system" for m in out[1:]):
-        sysc = [m["content"] for m in out if m["role"] == "system" and m["content"]]
+        sysc = [c if isinstance(c, str) else "\n".join(p["text"] for p in c)  # (a list: its parts joined by "\n")
+                for c in (m["content"] for m in out if m["role"] == "system")]
+        sysc = [c for c in sysc if c]
         out = Messages([{"role": "system", "content": "\n\n".join(sysc)}] + [m for m in out if m["role"] != "system"])
     out.media = tuple(mp or ())
     return out
@@ -303,11 +317,8 @@ class Chat:
         think block is closed at once (template text), as the template writes a turn without reasoning, so the reply
         starts in content."""
         mp = getattr(messages, "media", ())
-        if mp:
-            rd = self._render_media(messages, tools, self.template_vars(thinking, level), kwargs, add_generation_prompt)
-        else:
-            rd = hr.render(self.template, messages, tools, self.template_vars(thinking, level), kwargs,
-                           add_generation_prompt, self.plain)
+        rd = hr.render(self.template, messages, tools, self.template_vars(thinking, level), kwargs,
+                       add_generation_prompt, self.plain)
         if M.OFF_CLOSES_THINK and not thinking and add_generation_prompt and rd.reasoning:
             sp = rd.spans
             if sp and not sp[-1][0]:
@@ -316,32 +327,6 @@ class Chat:
                 sp = sp + ((False, hr.THINK_END),)
             rd = hr.Rendered(sp, False)
         return MRendered(rd.spans, rd.reasoning, tuple(mp)) if mp else rd
-
-    def _render_media(self, messages, tools, tvars, kwargs, add_generation_prompt):
-        """hr.render for a conversation whose user content is a list of parts (images / video): the text parts are
-        marked as client text as a string content is, the media parts are left to the template (it writes the
-        placeholders as template text)."""
-        if not self.plain:
-            return hr.render(self.template, messages, tools, tvars, kwargs, add_generation_prompt, False)
-        kw = {k: v for k, v in (kwargs or {}).items() if k in hr.KWARGS}
-        o, c = hr._pick_marks(messages, tools)
-        mk = hr._Marker(o, c)
-        msgs = []
-        for m in messages:
-            x = mk.message(m)
-            if isinstance(m.get("content"), list):
-                x["content"] = [dict(p, text=mk.s(p["text"])) if p.get("type") == "text" else p for p in m["content"]]
-            msgs.append(x)
-        tl = [mk.tool(t) for t in tools] if tools else tools
-        try:
-            text = self.template.render(messages=msgs, tools=tl, add_generation_prompt=add_generation_prompt,
-                                        **(tvars or {}), **kw)
-        except jinja2.exceptions.TemplateError as e:
-            raise TemplateError(str(e)) from e
-        except (TypeError, KeyError, AttributeError, ValueError) as e:
-            raise TemplateError(f"the chat template cannot render this conversation: {e}") from e
-        spans = hr._split(text, o, c)
-        return hr.Rendered(spans, hr._opens_thinking(spans))
 
     def encode_chat(self, rendered):
         ids = self.seg.encode_spans(rendered.spans)
