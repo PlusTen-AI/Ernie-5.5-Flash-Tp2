@@ -45,7 +45,7 @@ m.open(a.model, a.table)
 wm = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
 files = {}
 PATCHES = ("f8_decode", "f8_prefill", "f8_fuse_act", "f8_pdl", "f8_multi", "f8_tile", "f8_tile_epi", "f8_tile_chain",
-           "f8_tile_seq", "f8_situ_epi")
+           "f8_tile_seq", "f8_situ_epi", "f8_mulq", "f8_eadd")
 
 
 def patches(on):
@@ -85,7 +85,7 @@ H, D, F = "model.layers.3.self_attn.", "model.layers.7.self_attn.", "model.layer
 # wo_a and o_proj on the row owner with the peer's halves = rank 1's slices here): `current` (P1010 f8_tile_seq off) →
 # the variants (--variants dev: P1010 with each tile config forced; default: P1010 at its measured choice), each bitwise
 # against current on every output, then ms per call (CUDA events, median of --runs, weights rotated over copies ≫ L2).
-# Rows and calls per 8192-row chunk from the step profile (results/runs/20261125-session5/step2/m2-prof.log, prefill
+# Rows and calls per 8192-row chunk from the step profile (2026-11-25, prefill
 # 8192 rows at 0: lanes of 2048 rows, the P261 halves 1024, the FFN part 8192; 37 HCA / 6 DSA / 42 MoE layers × 4 lanes).
 SITES = {  # tag: (model.cc line, [(rank, names, groups, epilogue)], rows: lane / half / part, calls per 8192-row chunk)
     "hca.qkv": ("1173 attn_front q_down+kv", [(0, [H + "linear_q_down_proj", H + "linear_kv_proj"], 1, 0)], "half", 148),
@@ -101,6 +101,11 @@ SITES = {  # tag: (model.cc line, [(rank, names, groups, epilogue)], rows: lane 
                 "half", 148),
     "hca.oproj": ("1354 z⊙gate → o_proj ×2 (+ partial)", [(0, [H + "o_proj"], 1, 0), (1, [H + "o_proj"], 1, 2)],
                   "half", 148),
+    "hca.own": ("1391 attn_own wo_a ×2 → z⊙gate → o_proj ×2 (+ partial)",
+                [(0, [H + "linear_o_group_proj"], 4, 0), (1, [H + "linear_o_group_proj"], 4, 0), (0, [H + "o_proj"], 1, 0),
+                 (1, [H + "o_proj"], 1, 2)], "half", 148),
+    "hca.wo": ("783 attn_hca_b wo_a → z⊙gate → o_proj (one half)",
+               [(0, [H + "linear_o_group_proj"], 4, 0), (0, [H + "o_proj"], 1, 0)], "lane", 0),
     "dsa.oproj": ("1372 act → o_proj ×2 (+ partial)", [(0, [D + "o_proj"], 1, 0), (1, [D + "o_proj"], 1, 2)], "half", 24),
     "moe.fc1": ("1211 ffn_front fc1 + MXFP8", [(0, [F + "fc1_latent_proj"], 1, 3)], "half", 168),
     "moe.gu": ("1261 shared gate/up", [(0, [F + "shared_experts.w1", F + "shared_experts.w3"], 1, 0)], "lane", 168),
@@ -147,6 +152,11 @@ if a.sites:
             return [rnd(M, w, 1.0), v[0], u8(M, 1024), u8(M, 8), bf(2 * M, n)], [4]
         if tag == "hca.woa":
             return [*qa(4 * M, 4096), *qa(4 * M, 4096), bf(M, 4096), bf(M, 4096)], [4, 5]
+        if tag == "hca.own":
+            return ([*qa(4 * M, 4096), *qa(4 * M, 4096), gate(M, 4096), gate(M, 4096), bf(M, 4096), bf(M, 4096),
+                     u8(M, 8192), u8(M, 64), bf(M, 4096), bf(M, 4096)], [10, 11])
+        if tag == "hca.wo":
+            return [*qa(4 * M, 4096), gate(M, 4096), bf(M, 4096), u8(M, 4096), u8(M, 32), bf(M, 4096)], [4, 5, 6]
         if tag == "hca.oproj":
             return ([rnd(M, 4096, 0.5), rnd(M, 4096, 0.5), gate(M, 4096), gate(M, 4096), u8(M, 4096), u8(M, 32),
                      bf(M, 4096), bf(M, 4096)], [6, 7])
@@ -170,15 +180,17 @@ if a.sites:
     for p_ in ("f8_decode", "f8_prefill", "f8_fuse_act", "f8_pdl", "f8_multi", "f8_fuse_ops", "f8_tile", "f8_tile_epi",
                "f8_tile_chain"):
         m.set_patch(p_, True)
-    # variants: (label, P1010 on, its forced config or −1, P1011 on); --variants cur,patch,c3,c6s: current (P1010 / P1011
-    # off), patch (on, the measured configs), cN = P1010 with config N forced (+ P1011 with 's')
+    # variants: (label, P1010 on, its forced config or −1, P1011 on, P1020 on, P1021 on); --variants
+    # cur,patch,mq,ea,new,c3,c6s: current (P1010 / P1011 / P1020 / P1021 off), patch (P1010 / P1011 on, the measured
+    # configs), mq (+ P1020), ea (+ P1021), new (+ both), cN = P1010 with config N forced (+ P1011 with 's'; P1020 /
+    # P1021 on)
     def var(t):
         if t == "cur":
-            return ("current", False, -1, False)
-        if t == "patch":
-            return ("patch", True, -1, True)
+            return ("current", False, -1, False, False, False)
+        if t in ("patch", "mq", "ea", "new"):
+            return (t, True, -1, True, t in ("mq", "new"), t in ("ea", "new"))
         return (f"P1010 c{t[1:].rstrip('s')}" + ("+P1011" if t.endswith("s") else ""), True, int(t[1:].rstrip("s")),
-                t.endswith("s"))
+                t.endswith("s"), True, True)
     VAR = [var(t) for t in (a.variants or "cur,patch").split(",")]
     tags = list(SITES) if a.sites == "all" else a.sites.split(",")
     save = {}
@@ -199,6 +211,8 @@ if a.sites:
             def variant(nv):
                 m.set_patch("f8_tile_seq", VAR[nv][1])
                 m.set_patch("f8_situ_epi", VAR[nv][3])
+                m.set_patch("f8_mulq", VAR[nv][4])
+                m.set_patch("f8_eadd", VAR[nv][5])
                 m.test_seq(VAR[nv][2])
             paths = []
             for nv in range(len(VAR)):
@@ -236,7 +250,7 @@ if a.sites:
         torch.cuda.empty_cache()
     # per-chunk estimate from the profile's call counts (8192-row chunk: lane 2048, half 1024, part 8192); a combined
     # site replaces its parts, the GEMM-alone (.g) sites are not counted
-    PARTS = {"moe.gd": ("moe.gu", "moe.down")}
+    PARTS = {"moe.gd": ("moe.gu", "moe.down"), "hca.own": ("hca.woa", "hca.oproj")}
     skip = {p_ for c_, ps_ in PARTS.items() if c_ in tags for p_ in ps_} | {t_ for t_ in tags if t_.endswith(".g")}
     tot = [0.0] * len(VAR)
     miss = []
@@ -250,7 +264,7 @@ if a.sites:
     print("[sites] 8192-row chunk (estimate: call counts × isolated ms): " +
           " → ".join(f"{VAR[nv][0]} {tot[nv]:.1f}" for nv in range(len(VAR))) +
           f" ms (best −{tot[0] - min(tot):.1f})" + (f" · not counted: {','.join(miss)}" if miss else ""))
-    for p_ in ("f8_tile_seq", "f8_situ_epi"):
+    for p_ in ("f8_tile_seq", "f8_situ_epi", "f8_mulq", "f8_eadd"):
         m.set_patch(p_, True)
     m.test_seq(-1)
     print("[gemm sites]", "all bitwise" if ok else "FAILED")

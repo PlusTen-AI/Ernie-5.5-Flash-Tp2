@@ -6,7 +6,7 @@
 // address ranges, no copy (a prefix cache's shared blocks). A chunk counts the arrays that map it and goes back to the
 // pool when the last one unmaps it. Shared chunks are read-only by contract: the caller writes only chunks own() made
 // private (Engine keeps every slot's writes above its shared chunks).
-// Measured on GB10 (results/runs/20261113-1430-step2-memory): map 1.7 µs + access ~44 µs per call, memory taken at
+// Measured on GB10: map 1.7 µs + access ~44 µs per call, memory taken at
 // cuMemCreate, given back at release; remapped addresses and chunk boundaries read back exactly.
 // Arrays can also come in groups: n arrays of the same size in one address reservation, back to back (array i of the
 // group at the first one's address + i · its range) — the slots of one cache, so kernels index slot · stride from one

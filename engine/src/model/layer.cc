@@ -8,6 +8,7 @@
 //             state writes before the exchanges' joins), P4101 dsa_sel_ahead (the DSA selection its own op: every
 //             lane's records exchange before the first lane's attention), P706 sp_shared / P705 sp_late_shared (the
 //             shared expert: SP on both halves, or this rank's half; the last 2 lanes after the experts)
+//   prog_spt_ prog_sp_ with P4102 last_trim's last layer (a step takes it when its kept rows allow: model.cc step())
 // Buffers that no collective, SP gather or ticket touches (per-call scratch: t2_ / t4_ / xq_ / oq_ …, the caches'
 // pointers) are not named; ops on them keep the stream order of the plan.
 #include <algorithm>
@@ -190,12 +191,13 @@ void Engine::build_program() {
     p.init(pc_.get(), s_, {});
   }
 
-  // ---- prog_sp_: the prefill lanes' SP table
+  // ---- prog_sp_: the prefill lanes' SP table; prog_spt_: the same with P4102 last_trim's last layer
   sp_tab_ = patch::on(patch::sp_resid) && patch::on(patch::hca_fuse);
   if (!sp_tab_) return;
-  Program& p = prog_sp_;
-  const B b = bufs(p);
+  if (!is_dsa(kLayers - 1)) qlog::fail("program", "P4102: the last layer is not a DSA layer");
   const bool a2a_t = a2a_w_, shs = shw_;
+  auto build_sp = [&](Program& p, bool trim) {
+  const B b = bufs(p);
   auto make = [&](bool dsa, bool dense) {
     std::vector<POp> v;
     {  // the attention's replicated projections on this rank's rows (q_down + kv, the compressor / q_a + kv_a, the
@@ -266,6 +268,7 @@ void Engine::build_program() {
             hca_post_state(d_meta_ + c.r0, rows_ + size_t(c.r0) * kKvRowBytes, ckv_ + size_t(c.r0) * 1024, L(c).h.ape,
                            c.n, hc_[hca_i(c.layer)], s_);
             chk_stage(s_, "hca_post", __LINE__);
+            ci_hca(hca_i(c.layer), L(c).h.ape, c.r0, c.n);  // (server.checkpoint_inside)
           };
           s.sp = false;
           v.push_back(s);
@@ -339,10 +342,24 @@ void Engine::build_program() {
   const int k_dm = p.kind("dsa_moe", make(true, false));
   std::vector<int> kinds(kLayers);
   for (int l = 0; l < kLayers; l++) kinds[l] = is_dsa(l) ? k_dm : l == 0 ? k_hd : k_hm;
+  if (trim) {
+    // P4102 last_trim: the last layer as the SP front (its rows' q_a ‖ kv_a and the indexer's k ‖ weights, gathered by
+    // the frame for the op after it, as for dsa.sel / dsa.core) and one op over the step (model.cc last_trim): the KV
+    // rows of every row, the whole layer for the kept rows only (their collectives inside; nothing it touches is named:
+    // the head and dsp.ctx after it are on the same stream, as after the base table's last op)
+    POp f = op("attn.front", {b.INP}, {b.SPQ, b.KW}, Rows::kRep);
+    f.run = [this, L](const PCtx& c) { attn_front(L(c), span(c.r0, c.n)); };
+    POp t = op("last.trim", {b.SPQ, b.KW}, {}, Rows::kWhole);
+    t.run = [this](const PCtx&) { last_trim(); };
+    kinds[kLayers - 1] = p.kind("dsa_moe_trim", {f, t});
+  }
   p.layers(kinds);
   p.pre(pre_ops(b));
   p.post(post_ops());
   p.init(pc_.get(), s_, {});
+  };
+  build_sp(prog_sp_, false);
+  build_sp(prog_spt_, true);
 }
 
 }  // namespace e55

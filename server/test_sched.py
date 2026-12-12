@@ -6,7 +6,12 @@ passed (an expected failure, XFAIL, names a known bug and does not fail the run;
 
 Scenes:
   same     greedy and seeded tokens are the same for plain decoding, draft rounds and draft + copy rounds (two requests
-           at once); copy rounds ran
+           at once), also with copies in shared rounds (decode.copy_shared); copy rounds ran
+  pack     server.prefill_pack: five prompts at once share fills and LAST steps (several sequences a call, ≤ chunk
+           rows); each request's tokens, drafts (MTP-style drafter), checkpoints and reuse = reading alone (plain,
+           draft, draft + copy rounds)
+  inside   server.checkpoint_inside: the planned point inside a fill saved by fill_ckpt (one prompt fill, not two), the
+           same tokens, drafts and restore point as cutting the fill; a refused save leaves its buffer free
   b1       a long session in one slot (prefill chunks with checkpoints, P146) whose own checkpoints fill the pool: every
            turn is placed and continues its history; an edited turn restores a checkpoint
   b2       ckpt_restore and ckpt_share answering −1: the request is placed again and read from 0, the same tokens
@@ -142,8 +147,8 @@ class Run:
 
     def __init__(self, slots=2, ctx=8192, chunk=256, block=0, copy=False, pool_gib=1.0, checkpoints=16, every=1024,
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
-                 align=1, big=0):
-        self.eng = eng or FakeEngine("rank0")
+                 align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False):
+        self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
             self.eng.init(iface.cfg("/models/fake", "/work/table.tsv", 0, world, "10.0.0.1", 29000, slots, ctx,
@@ -156,7 +161,9 @@ class Run:
         self.kv.poll_s = poll_s
         self.s = Scheduler(m, [EOS], slots, ctx, chunk, think_end=THINK_END, loop_guard=True, block=block, kv=self.kv,
                            checkpoints=checkpoints, checkpoint_every=every, copy=copy, copy_rows=64, copy_match=8,
-                           decode_chunk=decode_chunk, msg_start=(MSG,), ckpt_align=align, chunk_big=big)
+                           decode_chunk=decode_chunk, msg_start=(MSG,), ckpt_align=align, chunk_big=big,
+                           copy_shared=self.eng.cfg["logit_rows"] if copy_shared else 0, pack=pack,
+                           ck_inside=inside)
         self.t = threading.Thread(target=self.s.run, daemon=True, name="sched")
         self.t.start()
 
@@ -193,12 +200,13 @@ def check(cond, msg):
 
 # ---- scenes ----------------------------------------------------------------------------------------------------------
 def scene_same():
-    """greedy / seeded tokens: plain = draft rounds = draft + copy rounds"""
+    """greedy / seeded tokens: plain = draft rounds = draft + copy rounds (= with copies in shared rounds)"""
     X = text(300, 1)
     P1 = X + X[:40]          # repeats its own text: the model copies on (P168 finds it)
     P2 = chat(500, 2)        # no repeats: hash tokens
     want = {}
-    for mode, kw in (("plain", {}), ("draft", {"block": 4}), ("copy", {"block": 4, "copy": True})):
+    for mode, kw in (("plain", {}), ("draft", {"block": 4}), ("copy", {"block": 4, "copy": True}),
+                     ("copy_shared", {"block": 4, "copy": True, "copy_shared": True})):
         R = Run(**kw)
         cs = [R.ask(P1, 200), R.ask(P2, 150), R.ask(P2, 120, temp=0.8, seed=11)]
         got = [c.wait().out for c in cs]
@@ -207,6 +215,8 @@ def scene_same():
             check(c.fin == "length", f"{mode}: request {i} ended {c.fin}")
         if mode == "copy":
             check(R.calls("spec_copy"), "copy: no spec_copy round ran")
+        if mode == "copy_shared":  # (decode.copy_shared: the copy prompt copies while the others decode beside it)
+            check(any(any(c) for _, _, _, c in R.calls("spec_round_copy")), "copy_shared: no shared copy round ran")
         if mode != "plain":
             st = R.eng.stats
             check(R.calls("spec_round") and 0 < st["accepted"] < st["verified"],
@@ -1152,7 +1162,99 @@ def scene_big():
         check(got[0][i] == got[512][i], f"big: request {i} tokens differ from CHUNK_BIG 0 at {diff(got[0][i], got[512][i])}")
 
 
-SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
+def _drafts_by_slot(eng):
+    """record the fake drafter's drafts per slot (its _draft wrapped) → {slot: [drafts, …]}"""
+    out, f = {}, eng._draft
+
+    def rec(s, last, n, extra=()):
+        d = f(s, last, n, extra)
+        out.setdefault(eng.slots.index(s), []).append(d)
+        return d
+    eng._draft = rec
+    return out
+
+
+def scene_pack():
+    """server.prefill_pack: prompts arriving together share calls — fills of several sequences (each with its own next
+    token) and LAST steps of several (each one's first token from its own logit row; plain decoding: one run) — and every
+    request gets the tokens, drafts (an MTP-style drafter: its rows per sequence), checkpoints and reuse it gets with
+    each prompt read alone; plain decoding, draft rounds, draft + copy rounds"""
+    Ps = [chat(140, 61), chat(300, 62), chat(700, 63), chat(1700, 64, msgs=4), text(90, 65) * 2]
+    kws = [{}, {}, {"temp": 0.8, "seed": 5}, {}, {}]
+    E = Ps[3][:-200] + chat(150, 66, 1)  # the 1,700-token chat with another end: a checkpoint of its read restored
+    got = {}
+    for mode, kw in (("plain", {}), ("draft", {"block": 4, "mtp": True}), ("copy", {"block": 4, "copy": True})):
+        for pack in (False, True):
+            R = Run(slots=5, chunk=2048, checkpoints=32, pack=pack, **kw)
+            dr = _drafts_by_slot(R.eng)
+            R.eng.delay = 0.01  # (a step takes a while: the prompts are all there when the first is read)
+            cs = [R.ask(p, 60, **k) for p, k in zip(Ps, kws)]
+            for c in cs:
+                c.wait()
+            e = R.ask(E, 30).wait()
+            R.stop()
+            for i, c in enumerate(cs + [e]):
+                check(c.fin == "length", f"{mode} pack {pack}: request {i} ended {c.fin}")
+            check(e.r.reuse == "via checkpoint" and e.r.cached > 0, f"{mode} pack {pack}: resend {e.r.reuse} {e.r.cached}")
+            got[pack] = ([c.out for c in cs + [e]], e.r.cached, dr, sorted(p for p, _ in R.s.slots[3].ck.values()))
+            fills = [a for a in R.calls("fill") if a[0] == iface.PROMPT]
+            lasts = [a for n, a in R.eng.log if n in ("step", "run") and a[0] == iface.LAST]
+            many = [a for a in fills + lasts if len(a[3]) > 1]
+            if not pack:
+                check(not many, f"{mode}: a call of several prompts with prefill_pack off")
+                continue
+            check(any(len(a[3]) > 1 for a in fills) and any(len(a[3]) > 1 for a in lasts),
+                  f"{mode}: packed fills {sum(len(a[3]) > 1 for a in fills)}, last steps {sum(len(a[3]) > 1 for a in lasts)}")
+            check(all(len(a[1]) <= 2048 for a in fills), f"{mode}: a packed fill of {max(len(a[1]) for a in fills)} rows")
+        a, b = got[False], got[True]
+        for i in range(len(a[0])):
+            check(b[0][i] == a[0][i], f"{mode}: request {i} tokens differ from reading alone at {diff(b[0][i], a[0][i])}")
+        check(b[1] == a[1] and b[3] == a[3], f"{mode}: checkpoints {b[3]} / reuse {b[1]} (alone: {a[3]} / {a[1]})")
+        if mode == "draft":
+            check(b[2] == a[2], "draft: the drafter's drafts differ from reading alone (slot "
+                  f"{next((s for s in a[2] if a[2][s] != b[2].get(s)), '?')})")
+
+
+def scene_inside():
+    """server.checkpoint_inside: a planned checkpoint inside a fill is saved there by the engine (fill_ckpt) instead of
+    ending the fill — one prompt step fewer, the same checkpoint points, tokens and drafts (MTP-style drafter); an edited
+    resend restores it; a save the pool has no chunks for leaves the buffer free"""
+    A = chat(1800, 71, msgs=4)  # (planned: 776 = L − 1,024; its last message's start is too close to keep)
+    B = A[:-300] + chat(200, 72, 1)
+    got = {}
+    for inside in (False, True):
+        R = Run(slots=2, chunk=4096, checkpoints=16, block=4, inside=inside, mtp=True)
+        dr = _drafts_by_slot(R.eng)
+        a = R.ask(A, 40).wait()
+        na = sum(1 for x in R.calls("fill") if x[0] == iface.PROMPT)
+        b = R.ask(B, 40).wait()
+        R.stop()
+        got[inside] = (a.out, b.out, b.r.cached, dr)
+        check(b.r.reuse == "via checkpoint" and b.r.cached == len(A) - 1024,
+              f"inside {inside}: resend {b.r.reuse} {b.r.cached} (the point {len(A) - 1024})")
+        ins = R.calls("fill_ckpt")
+        check(bool(ins) == inside and na == (1 if inside else 2),
+              f"inside {inside}: {len(ins)} fill_ckpt, A read in {na} prompt fill(s)")
+    x, y = got[False], got[True]
+    check(x[0] == y[0] and x[1] == y[1], f"inside: tokens differ ({diff(x[0], y[0])}, {diff(x[1], y[1])})")
+    check(x[3] == y[3], "inside: the drafts differ from cutting the fill")
+    # the engine refuses the save (−1, its buffer emptied): the buffer free in the books, the prompt read on
+    R = Run(slots=1, chunk=4096, checkpoints=4, inside=True)
+    f = R.eng.fill_ckpt
+
+    def refuse(*a):
+        f(*a)
+        R.eng._ck_free(a[-1])
+        return -1
+    R.eng.fill_ckpt = refuse
+    c = R.ask(A, 10).wait()
+    R.stop()
+    held = sorted(p for p, _ in R.s.slots[0].ck.values())
+    check(c.fin == "length" and held == [len(A) - 1] and len(R.s.ck_free) == 3,
+          f"refused save: {c.fin}, checkpoints {held}, free buffers {len(R.s.ck_free)} of 4")
+
+
+SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim}

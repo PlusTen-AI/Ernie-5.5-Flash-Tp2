@@ -67,7 +67,9 @@ Heads, output groups and FFN intermediates are split; whatever feeds both halves
 - **lm_head** split by vocabulary rows; logits all-gathered. mHC runs replicated on identical inputs.
 - **Prefill** (8192-row chunks as lanes): the residual stream sequence-parallel (P261: per-row work on each rank's own
   rows, all-gather in / reduce-scatter out), attention output to the row owners by one o all-to-all (P703), whose peer
-  half lands straight in the owner's NIC-registered receive buffer (P707).
+  half lands straight in the owner's NIC-registered receive buffer (P707). The last layer of a chunk computes in full
+  only the rows read after the step — the logit rows and DSpark's context rows; the others write their KV and indexer
+  keys only (P4102; prompt log-probabilities finish the layer first).
 
 Per rank: 73.7 GiB of weights (+0.14 GiB for the split prefill: the peer's q_b rows and kv_b heads). Caches per
 token on one rank: DSA 6 × 724 B / 2 (split by position) + HCA 37 × 584 B / 128 (replicated, + window and compressor
@@ -117,13 +119,21 @@ collectives (q of all heads, the partials) and a merge — measured with those a
   round verifies the tokens that followed there — 7, then doubling while taken whole, up to `copy_rows` − 1 — instead
   of DSpark's drafts. Every row is drawn exactly as plain decoding draws that position (greedy argmax, or the request's
   sampling with the position's own counter) and a copied token is kept while the draw equals it, so the reply is plain
-  decoding's; wide steps are bitwise one-row steps (batch invariance; checked to 64 rows, 140K context). Rounds shared
-  by several requests never copy.
+  decoding's; wide steps are bitwise one-row steps (batch invariance; checked to 64 rows, 140K context). With
+  `[decode] copy_shared` (on) a round of several requests copies too (`spec_round_copy`): each request whose reply
+  repeats its history verifies its copy — by the same rule, cut to logit rows / requests − 1 tokens — in place of its
+  drafts in that round, accepted as a greedy draft (one-hot q): greedy requests keep plain decoding's tokens, sampled
+  ones its distribution.
 - **Prefix checkpoints** (P146, `[server] checkpoints`): before every prompt's last row (which then runs as a 1-row
   prompt chunk), at the start of its last message, 1,024 tokens before its end and every `checkpoint_every` prefill
   tokens, what cannot step back — each HCA layer's 128-row window ring, the compressor's open group, the draft's
   context rows — is copied into KV-pool chunks (2.9–21 MiB each; the positional rows stay where they are, the DSA rows
   each on its own rank), `server.checkpoints` (32) of them shared by all slots, least recently used first out; a
   prompt that leaves the history part-way restores the longest checkpoint below the common prefix and reads only the
-  rest (bitwise a full prefill's). `decode.draft = false` serves plain decoding.
+  rest (bitwise a full prefill's). A checkpoint that falls inside a prefill step is saved there by the engine
+  (`[server] checkpoint_inside`, `fill_ckpt`, at a multiple of 128) instead of ending the step. `decode.draft = false`
+  serves plain decoding.
+- **Prompts read together** (`[server] prefill_pack`): the fills of waiting prompts share one call of several
+  sequences and their last rows one step; a prompt row's bits do not depend on what shares the step (the prefill rule),
+  so each prompt gets the first token, drafts and caches it gets alone.
 

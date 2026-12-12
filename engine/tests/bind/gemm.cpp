@@ -313,6 +313,23 @@ void site(const std::string& k, const std::vector<int>& h, const std::vector<tor
   } else if (k == "hca.woa") {  // 1346 attn_own: wo_a of this rank's and of the peer's heads. T: qm, sm, qp, sp, t4m, t4p
     mm({{&L(0), P(T[4]), 4096}}, grp(gemm_aq(U(0), U(1), 4096), long(M) * 4096, long(M) * 32), M);
     mm({{&L(1), P(T[5]), 4096}}, grp(gemm_aq(U(2), U(3), 4096), long(M) * 4096, long(M) * 32), M);
+  } else if (k == "hca.own") {  // attn_own HCA: wo_a ×2 → z ⊙ gate as o_proj's activation — in each wo_a's store (P1020)
+    // or P1005's k_prep — → o_proj K halves, the 2nd + the 1st's partial. T: qm, sm, qp, sp, gm, gp, t4m, t4p, xq, xs, pm, aout
+    const GemmAct am = grp(gemm_aq(U(0), U(1), 4096), long(M) * 4096, long(M) * 32);
+    const GemmAct ap = grp(gemm_aq(U(2), U(3), 4096), long(M) * 4096, long(M) * 32);
+    if (gemm_epi_in_store(L(0), M, kEpiMulQ, W) && gemm_epi_in_store(L(1), M, kEpiMulQ, W)) {
+      uint8_t *q1 = U(8), *q2 = U(8) + size_t(M) * 4096, *s1 = U(9), *s2 = U(9) + size_t(M) * 32;
+      mm({{&L(0), nullptr, 4096, kEpiMulQ, P(T[4]), 4096, q1, s1}}, am, M);
+      mm({{&L(1), nullptr, 4096, kEpiMulQ, P(T[5]), 4096, q2, s2}}, ap, M);
+      mm({{&L(2), P(T[10]), 4096}}, gemm_aq(q1, s1, 4096), M);
+      mm({{&L(3), P(T[11]), 4096, kEpiAdd, P(T[10]), 4096}}, gemm_aq(q2, s2, 4096), M);
+    } else {
+      mm({{&L(0), P(T[6]), 4096}}, am, M);
+      mm({{&L(1), P(T[7]), 4096}}, ap, M);
+      mm({{&L(2), P(T[10]), 4096}}, gemm_ax(P(T[6]), 4096, U(8), U(9), 4096, kProMul, P(T[4]), 4096), M);
+      mm({{&L(3), P(T[11]), 4096, kEpiAdd, P(T[10]), 4096}},
+         gemm_ax(P(T[7]), 4096, U(8), U(9), 4096, kProMul, P(T[5]), 4096), M);
+    }
   } else if (k == "hca.oproj") {  // 1354: z ⊙ gate → o_proj K halves, the 2nd + the 1st's partial. T: t4m, t4p, gm, gp, xq, xs, pm, aout
     mm({{&L(0), P(T[6]), 4096}}, gemm_ax(P(T[0]), 4096, U(4), U(5), 4096, kProMul, P(T[2]), 4096), M);
     mm({{&L(1), P(T[7]), 4096, kEpiAdd, P(T[6]), 4096}},

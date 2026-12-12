@@ -1,7 +1,7 @@
 // gemm.cu — ERNIE's build of the format GEMM library (common kernels/gemm, contract gemm.h): FP8 block W8A8 with
 // power-of-two scales (kGemmFp8e8 and its schedules, gemm_e8*.cuh; fp8b / mxfp8_a8 not built) with ERNIE's own fused
 // ops as the library's hooks (fuse.cuh: its RMSNorm tree, SiTU, the side kv norm) and its switches for the schedules
-// (patches.def P1000–P1013 — every one keeps the bits).
+// (patches.def P1000–P1013, P1020–P1021 — every one keeps the bits).
 #define PLUS_GEMM_E8 1
 #define PLUS_GEMM_FB 0
 #include "kernels/gemm/fuse.cuh"
@@ -26,6 +26,8 @@ GemmModel gemm_model() {
   m.e8_act_epi = patch::on(patch::f8_situ_epi);   // P1011
   m.e8_mid = patch::on(patch::f8_mid);            // P1012
   m.e8_mid32 = patch::on(patch::f8_mid32);        // P1013
+  m.e8_mulq = patch::on(patch::f8_mulq);          // P1020
+  m.e8_eadd = patch::on(patch::f8_eadd);          // P1021
   m.tune = patch::on(patch::tune);                // P900
   return m;
 }

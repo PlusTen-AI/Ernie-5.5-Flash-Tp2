@@ -3,7 +3,8 @@
 // R_ — after a step that ran the SP table a row is right on its owner only, so the tile's rows are taken from their
 // owners as head() takes the logit rows (sp_rows: one row gather) — the final norm, lm_head through kernels/linear
 // (fp32), multimax; this rank's vocabulary half. Its own head rows [kLpTile][4096] and row lists (hbuf_ holds
-// logit_rows rows only).
+// logit_rows rows only). After a step that trimmed its last layer (P4102) the rows below its first kept row get that
+// layer first (model.cc trim_finish).
 #include "core/log.h"
 #include "kernels/glue/glue.h"
 #include "model/layer.h"
@@ -14,6 +15,7 @@ namespace e55 {
 LpOut Engine::prompt_lp(int row0, const std::vector<int>& targets, int top) {
   if (row0 < 0 || row0 + int(targets.size()) > M_)
     qlog::fail("lp", "rows %d … %zu of the last step's %d", row0, row0 + targets.size(), M_);
+  if (row0 < trim_k0_) trim_finish();  // P4102: the last layer of the rows the step left out first
   if (!lp_) {
     lp_ = std::make_unique<Lp>(*comm_, kVocab, kVocabHalf, c_.rank * kVocabHalf);
     void* p = nullptr;  // [2][kLpTile] int32 (the tile's rows, their owners), then [kLpTile][kHidden] bf16

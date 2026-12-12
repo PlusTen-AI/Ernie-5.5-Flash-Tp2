@@ -44,7 +44,8 @@ version `iface N+1`; optional calls (marked *opt*) and extra fact / stats keys a
 |---|---|---|
 | `init(cfg)` → facts | cfg (`iface.cfg`): `model` checkpoint dir, `table` tensor table, `rank`, **`world`**, `head_ip`, `port` (bootstrap; the transport uses port + 1, a second ring channel port + 17: §4), `slots`, `ctx` (positions a slot holds), `max_rows` (rows a step), `logit_rows`, `pool` (P125: the server will call `kv_pool_init`), `draft` (None, or `{kind, n}` for an engine that declares its drafter's caches at init), `links` (world > 2: this rank's rails, §4), `extra` (the model's dict, `model.init_extra`, with the server's own two keys laid over it: `prefill_8bit` and `prefill_attn_fp8`, §2). facts: `iface` (= 1), `world`, `vocab`, `verify_rows` (rows of one sequence in a verify step), `drafts` (most drafts a round, 0 = no drafter) + the model's keys. A world the binding does not build for (`model.WORLDS`) fails here | D |
 | `close()` | sync `s`, free the transport (RDMA proxy, QPs), NCCL, the GPU memory. Rank 0: `m.close()` (the others get `__close__`) then its own | M |
-| `fill(kind, ids, pos, slot, ss, nxt)` | a step without logits. kind PROMPT (a prompt chunk) or INJECT (forced tokens). `nxt`: [the token after the chunk] or [] — an engine whose drafter writes a row's state at once takes it (a checkpoint after the chunk then holds the drafter's state); others ignore it | M |
+| `fill(kind, ids, pos, slot, ss, nxt)` | a step without logits. kind PROMPT (a prompt chunk) or INJECT (forced tokens). `nxt`: [the token after the chunk] or [] — one a sequence (server.prefill_pack: several prompts' chunks in one fill, each with its own) — an engine whose drafter writes a row's state at once takes it (a checkpoint after the chunk then holds the drafter's state); others ignore it | M |
+| `fill_ckpt(kind, ids, pos, slot, ss, nxt, at, id)` → q | *opt*, server.checkpoint_inside: `fill` of one sequence (kind PROMPT) that also saves the slot's state at position q into checkpoint buffer `id` — q the largest point ≤ `at` the engine's state allows (e.g. a multiple of its compressor's groups), inside the fill's rows — with the bytes `ckpt_save` stores after a fill that ends at q (over what the buffer held, as `ckpt_save`). −1: no save (the point not inside the rows, no pool chunks for it, the engine's path without it) and buffer `id` empty — also when the call throws (KV pool full) | M |
 | `step(kind, ids, pos, slot, ss, all_logits, rows)` → logits | a step with logits: device fp32 tensor [R, vocab] — every row (all_logits), else `rows` (step rows, any order) when not empty, else each sequence's last row. kind LAST / INJECT / DECODE / VERIFY (PROMPT: tests). Keeps each sequence's last row's draft source for `spec_begin` | M |
 | `run(kind, ids, pos, slot, ss, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres)` → [B] | a step + sampling on the GPU of each sequence's last row (penalties, temperature, min_p, top-k, top-p; Philox counter `ctr` = the new token's position). kind LAST / DECODE. Per-sequence lists | M |
 | `verify(ids, pos, slot, ss)` → logits · `commit(slots, keep)` | *opt*, tests: a verify step that keeps its records / keep each sequence's first `keep` rows | M |
@@ -54,6 +55,7 @@ version `iface N+1`; optional calls (marked *opt*) and extra fact / stats keys a
 | `spec_begin(slot, temp, seed, lrow, top_k, top_p, min_p, rep, freq, pres, draft)` → tok | the first token from the last step's logit row `lrow` (counter = its position); `draft`: the first drafts from that row's source | M |
 | `spec_round(slots, draft_next, caps)` → [[tok]] | verify, accept, roll back, then (draft_next) draft the next round. `caps[i]`: the sequence emits at most caps[i] tokens (verifies ≤ caps[i] − 1 drafts; 0 = no cap); the engine's own rule may verify fewer (`spec_verified`). A sequence whose next block would pass its rows (the context's end) gets no drafts — the engine's rule | M |
 | `spec_copy(slot, copy, cap, follow, draft_next)` → [tok] | P168: `copy` rows verified in place of drafts; no drafter drafts when every copied token and then `follow` (≥ 0) came out | M |
+| `spec_round_copy(slots, draft_next, caps, copies)` → [[tok]] | *opt*, decode.copy_shared: `spec_round` with `copies[i]` (not empty) verified in place of sequence i's drafts, under the round's acceptance as a one-token draft distribution (greedy: plain decoding's tokens; sampled: its distribution), ≤ caps[i] − 1 of them; the round's rows ≤ logit_rows; every sequence's next drafts as `spec_round` | M |
 | `spec_draft(slots)` | drafts from the kept source (after `spec_copy`) | M |
 | `spec_last(slot, tok)` | the server put `tok` in place of the last token: last = tok; the drafts after it are the engine's (dropped, or drawn again) | M |
 | `spec_mask(slot, mask)` | *opt*, P808 tool_grammar (the server's call grammar, `server/grammar.py`): the slot's next draw — `run`, `spec_begin` (one row), or `spec_round`'s verify rows of that sequence (n ≤ drafts + 1 rows: row j's mask after its first j drafts, the rows past n unmasked — the server's masks end at the first draft its grammar refuses, and its cap at n; it runs no `spec_copy` for it) — only among the ids whose bit is set: `mask` = bytes, n rows of ⌈vocab / 32⌉ little-endian uint32 words, bit id & 31 of word id >> 5; every other logit −inf before the draw. Used once by that draw; `b""` clears (the server sends it when a request ends with a mask unused); `reset` clears too | M |
@@ -96,8 +98,8 @@ conc_prof.py prints its `[pick]` line when it finds `pick_rounds_mtp`, and reads
 
 | kind | rows | called by the server as |
 |---|---|---|
-| PROMPT | a prompt chunk that is not the prompt's last rows | `fill` |
-| LAST | a prompt's last rows (one sequence) | `step` (draft rounds) · `run` (plain decoding) |
+| PROMPT | a prompt chunk that is not the prompt's last rows (server.prefill_pack: several prompts' chunks) | `fill` |
+| LAST | a prompt's last rows (one sequence; server.prefill_pack: several prompts' last rows, then each one's `spec_begin` from its own logit row) | `step` (draft rounds) · `run` (plain decoding) |
 | INJECT | forced tokens: [last] + T | `step` (draft rounds) · `fill` (plain decoding) |
 | DECODE | one row a sequence | `run` (plain decoding) |
 | VERIFY | a verify step's rows | tests (`spec_round` verifies inside the engine) |
@@ -105,6 +107,10 @@ conc_prof.py prints its `[pick]` line when it finds `pick_rounds_mtp`, and reads
 A kind says what the rows are; which kernels run them is the binding's table, written at the top of its engine.cpp
 (e.g. GLM: `fill` → prefill kernels; `step` / `run` LAST and INJECT → prefill when one sequence of more than 16 rows,
 else decode; DECODE / VERIFY → decode). The server has no row threshold of its own.
+server.prefill_pack (default off; a model turns it on) packs prompts' PROMPT chunks into one `fill` and their LAST rows
+into one `step` / `run` (each sequence's rows consecutive, `ss`): the binding must give every row the bits it gets in a
+step of its own sequence alone, whatever rows and sequences share the step (its table by kind, not by the step's rows or
+sequences — e.g. lanes or row splits that a step's total rows switch on must keep each row's bits).
 
 ### 1.4 Call order
 
@@ -113,7 +119,8 @@ else decode; DECODE / VERIFY → decode). The server has no row threshold of its
    `m.draft_init(model.DRAFTER, model.draft_args(S))` → with the pool `m.kv_pool_init(memory_free_gib, kv_pool_gib,
    True)` → `Scheduler(...)`, which calls `m.ckpt_init(n)` when `peek.ckpt_on()` and n > 0 → serving.
 3. A request: placement (`ckpt_restore` / `ckpt_share` / `reset`) → (`pen_begin`) → `fill(PROMPT, …)` chunks
-   (`ckpt_save` at the planned points) → draft rounds: `step(LAST, …)` + `spec_begin`; plain: `run(LAST, …)` → rounds
+   (`ckpt_save` at the planned points; server.checkpoint_inside: `fill_ckpt` for a fill a planned point lies inside;
+   server.prefill_pack: several requests' chunks in one `fill`, their last rows in one `step` / `run`) → draft rounds: `step(LAST, …)` + `spec_begin`; plain: `run(LAST, …)` → rounds
    (`spec_round` / `spec_copy` / `run(DECODE, …)`); a forced token: `spec_last`; forced tool-call tokens: `step(INJECT)`
    + `spec_begin` (draft rounds) or `fill(INJECT)` (plain). LRU: `ckpt_drop`. Every 5 s: `mem_free` (below the floor:
    `mem_reclaim`, then `mem_free` again).

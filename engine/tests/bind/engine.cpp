@@ -5,8 +5,9 @@
 // mirrors rank 0's to rank 1, positional arguments only); the tokens rank 0 returns are the ones the server uses.
 //
 // Kind → kernels (iface 1 §1.3; core/step_kind.h): PROMPT, LAST, INJECT → the prefill kernels (a prompt's last row too,
-// 1 row included: the 2026-11-28 prefill rule, P2014 — chunk- and checkpoint-invariant); DECODE, VERIFY → the decode
-// kernels (a verify step of any size keeps the decode bits).
+// 1 row included: the 2026-11-28 prefill rule, P2014 — chunk- and checkpoint-invariant; several sequences in one fill or
+// LAST step, server.prefill_pack: each row the bits it gets alone); DECODE, VERIFY → the decode kernels (a verify step
+// of any size keeps the decode bits).
 //
 // What ERNIE 0.7.0's own scheduler did around the engine and the common server does not, kept here in the same order
 // (every rank alike), so the engine sees the calls 0.7.0 made:
@@ -443,6 +444,22 @@ void fill(int kind, const std::vector<int>& ids, const std::vector<int>& pos, co
   e55::ifb::check_kind(kind, e55::ifb::kFillKinds, "fill");
   fill_(ids, pos, slot, seq_start);
 }
+// *opt* server.checkpoint_inside: fill of one sequence that also saves its state at `at` (rounded down to the HCA
+// groups, inside its rows) into checkpoint buffer id → the position saved, or −1 (buffer id empty — also when the fill
+// throws, e.g. KV pool full: the server's books count it free)
+long fill_ckpt(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+               const std::vector<int>& seq_start, const std::vector<int>& nxt, long at, int id) {
+  (void)nxt;
+  e55::ifb::check_kind(kind, e55::ifb::kFillKinds, "fill_ckpt");
+  g_e->ckpt_inside(slot.size() == 1 ? slot[0] : -1, at, id);
+  try {
+    fill_(ids, pos, slot, seq_start);
+  } catch (...) {
+    g_e->ckpt_drop(id);
+    throw;
+  }
+  return g_e->ckpt_inside_done();
+}
 torch::Tensor step(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                    const std::vector<int>& seq_start, bool all_logits, const std::vector<int>& rows) {
   e55::ifb::check_kind(kind, e55::ifb::kStepKinds, "step");
@@ -519,6 +536,35 @@ std::vector<int> spec_copy(int slot, const std::vector<int>& copy, int cap, int 
   }
   return toks;
 }
+// *opt* decode.copy_shared (P168 copy drafts in shared rounds): spec_round with copies[i] (not empty) verified in place
+// of sequence i's drafts — under the round's accept as a greedy draft (a one-hot q: greedy sequences keep plain
+// decoding's tokens, sampled ones its distribution), no confidences (the verify-length rule takes them whole,
+// ≤ cap − 1); the round drafts every sequence's next drafts as spec_round does
+std::vector<std::vector<int>> spec_round_copy(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps,
+                                              const std::vector<std::vector<int>>& copies) {
+  if (!e55::patch::on(e55::patch::copy_draft)) qlog::fail("spec", "spec_round_copy with P168 copy_draft off");
+  if (copies.size() != slots.size()) qlog::fail("spec", "spec_round_copy: %zu copies for %zu slots", copies.size(), slots.size());
+  auto v = seqs_of(slots);
+  long rows = 0;
+  for (size_t i = 0; i < v.size(); i++) {
+    e55::SpecSeq& q = *v[i];
+    if (!copies[i].empty()) {
+      if (g_spec->gm_on(q.slot)) qlog::fail("spec", "spec_round_copy: slot %d is constrained (P808)", q.slot);
+      if (i < caps.size() && caps[i] > 0 && int(copies[i].size()) > caps[i] - 1)
+        qlog::fail("spec", "spec_round_copy: %zu copied tokens, cap %d", copies[i].size(), caps[i]);
+      q.drafts = copies[i], q.conf.clear(), q.qp.clear(), q.src_ok = true;
+      g_spec->qd.at(q.slot) = e55::Spec::QDraw{};  // (one-hot q: not drawn)
+    }
+    rows += 1 + long(q.drafts.size());
+  }
+  if (rows > g_e->cfg().logit_rows) qlog::fail("spec", "spec_round_copy: %ld rows > logit_rows %d", rows, g_e->cfg().logit_rows);
+  if (!caps.empty()) return spec_round(slots, draft_next, caps);
+  std::vector<int> c(v.size());  // (no caps — tests: each sequence's rows, so the room rule sees a copy's)
+  for (size_t i = 0; i < v.size(); i++) c[i] = copies[i].empty() ? g_block + 1 : int(copies[i].size()) + 1;
+  auto out = spec_round(slots, draft_next, c);
+  for (auto* q : v) q->cap = 0;  // (these caps were the rows only: later rounds uncapped, as before)
+  return out;
+}
 // the server put tok in place of the last token: the drafts are drawn again from it (0.7.0's _redraft)
 void spec_last(int slot, int tok) {
   auto v = seqs_of({slot});
@@ -581,6 +627,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("nxt") = VI{}, nogil());
   m.def("step", &step, py::arg("kind"), py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"),
         py::arg("all_logits"), py::arg("rows") = VI{}, nogil());
+  m.def("fill_ckpt", &fill_ckpt, nogil());  // *opt* server.checkpoint_inside
   m.def("run", &run, nogil());
   m.def("reset", &reset, nogil());
   m.def("pen_begin", &pen_begin, nogil());
@@ -594,6 +641,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("spec_round", &spec_round, py::arg("slots"), py::arg("draft_next") = true, py::arg("caps") = VI{}, nogil());
   m.def("spec_copy", &spec_copy, py::arg("slot"), py::arg("copy"), py::arg("cap") = 0, py::arg("follow") = -1,
         py::arg("draft_next") = true, nogil());
+  m.def("spec_round_copy", &spec_round_copy, py::arg("slots"), py::arg("draft_next"), py::arg("caps"), py::arg("copies"),
+        nogil());
   m.def("spec_draft", &spec_draft, nogil());
   m.def("spec_last", &spec_last, py::arg("slot"), py::arg("token"), nogil());
   m.def("spec_drafts", [](int s) { return g_sq.at(s).drafts; });

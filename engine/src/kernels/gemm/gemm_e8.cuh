@@ -220,7 +220,7 @@ inline void act_quant(const bf16* x, int ldx, int M, int k, int G, uint8_t* q, i
 }
 
 // P1012: does mid take weight L at M rows alone — switch on, the shape runs, and the measured rule (B, cold µs,
-// 2026-11-28, ERNIE results/runs/2026-11-28-session1/fp8mid.md): always where the choice would be the base kernel (pf
+// 2026-11-28, ERNIE): always where the choice would be the base kernel (pf
 // off or not taking the shape: the split-4 q / kv / fc1 / shared gate-up at ≤ 64 rows); against pf at ≤ 64 rows where
 // a CTA's chain is long (split 1, or k / split ≥ 2048: pf wins the split-2 chains of 512 / 1024 k), at 65 … 128 rows
 // only k / split ≥ 3072 (dense down, DSA o_proj, dense gate/up). Several weights in one call: one mid launch where
@@ -298,7 +298,7 @@ inline bool tile_epi(const GemmLin& L, int M, const GemmOut& o, const XAct* x, l
   if (seq::epi_ok(L, o.epi, md.e8_act_epi) && seq_takes(L, M, x ? *x : d, gx, gs, md)) return true;
   if (o.epi == kEpiActQ) return false;  // (seq only)
   if (!md.e8_tile || !tile::epi_ok(L, o.epi, o.e, o.lde)) return false;
-  if (o.epi == kEpiMulQ && ((o.e == nullptr && x) || M < 2048)) return false;  // (see tile::epi_ok)
+  if (o.epi == kEpiMulQ && ((o.e == nullptr && x) || M < (md.e8_mulq ? 256 : 2048))) return false;  // (tile::epi_ok)
   return tile::ok(L, M, x ? *x : d, gx, gs, ws);
 }
 // a GEMM on the tiled kernels with its epilogue o (if any) in the store (tile_epi said yes) or a P1009 chain member:
@@ -307,7 +307,7 @@ inline void tiled(const GemmLin& L, const XAct& x, int M, void* y, int ldy, floa
                   const GemmOut* o, bool late, const GemmModel& md) {
   if (seq_takes(L, M, x, gx, gs, md) && (!o || seq::epi_ok(L, o->epi, md.e8_act_epi)))
     return seq::forward<false>(L, x, M, y, ldy, s, gx, gs, md.e8_pdl, o, late);
-  tile::forward<false>(L, x, M, y, ldy, ws, s, gx, gs, md.e8_pdl, o, late);
+  tile::forward<false>(L, x, M, y, ldy, ws, s, gx, gs, md.e8_pdl, o, late, md.e8_mulq, md.e8_eadd);
 }
 
 // P1005: one or more weights on one activation, with the activation op (XAct::pro), the side op (aux) and each

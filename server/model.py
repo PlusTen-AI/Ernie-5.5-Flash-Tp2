@@ -97,7 +97,8 @@ def draft_args(S):
         raise ValueError(f"decode.verify must be \"cost\" or \"gate\", got {dc['verify']!r}")
     if dc["verify"] == "gate":
         return {"block": n, "gate": float(dc["gate"])}
-    rmax = slots * (n + 1)
+    # (decode.copy_shared: a shared round's copies reach the logit rows — max(slots × (drafts + 1), copy_rows))
+    rmax = max(slots * (n + 1), dc["copy_rows"] if dc.get("copy") and dc.get("copy_shared") else 0)
     tab = round_cost(slots, rmax)
     return {"block": n, "gate": -1.0, "round_cost": tab, "rmax": rmax, "cost": tab[1:n + 2]}
 

@@ -185,6 +185,10 @@ class Caches {
   void ckpt_drop(int id);
   long ckpt_pos(int id) const { return ck_.at(id).pos; }    // −1: empty
   int ckpt_slot(int id) const { return ck_.at(id).slot; }   // its holder (−1: empty)
+  // device bytes of state kind `kind`'s layer `layer` inside buffer id (its live page as ckpt_save copied it) — for a
+  // model that writes a saved checkpoint's state itself (e.g. a state taken inside a step, at a row before its end);
+  // null: the buffer is empty or the kind is not a state kind. Valid until the buffer is saved over, dropped or freed.
+  uint8_t* ckpt_state(int id, int kind, int layer) const;
   size_t share_maps(long q) const;
   size_t share_copies(long q) const;
 

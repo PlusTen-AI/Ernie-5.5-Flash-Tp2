@@ -35,6 +35,7 @@ constexpr int kMaxChunks = 64;
 constexpr size_t kLLMaxCap = size_t(512) << 10;  // largest LL call (data bytes); LL lines take twice that
 constexpr size_t kLLRegion = 2 * kLLMaxCap;     // per parity, send and recv
 constexpr size_t kFusedMax = size_t(1) << 20;   // data bytes ≤: one fused kernel (copy · signal · spin · add)
+constexpr size_t kFusedMax2 = size_t(2) << 20;  // P133 ar_fused2: the all-reduce's fused path up to this
 constexpr size_t kAgLL8 = size_t(16) << 10;     // 8-byte aligned all-gathers: LL up to this (Comm::ag_flat's limit)
 constexpr size_t kAuto = ~size_t(0);           // a small-call plan setting left to P120
 constexpr size_t kBigChunk = size_t(1) << 20;
@@ -1279,12 +1280,14 @@ void ar_run(RdmaAR::Impl& I, const bf16* src, bf16* buf, size_t n, cudaStream_t 
     a.mode = patch::on(patch::ar_bf_post) ? 1 : 0;
     const size_t bytes = a.n * 2;
     const Plan pl = small_plan(I);
+    // P133 ar_fused2: an all-reduce (src = buf; not P261's reduce-scatter) up to 2 MiB takes the fused path too
+    const size_t fmax = src == buf && patch::on(patch::ar_fused2) ? kFusedMax2 : kFusedMax;
     const unsigned long long seq = call_seq(I, a, s, bytes <= pl.ll);  // (P119 / P131: the one count)
-    if (bytes > kFusedMax) a.seq = 0;  // (the large path counts on the device)
+    if (bytes > fmax) a.seq = 0;  // (the large path counts on the device)
     if (bytes <= pl.ll) {  // LL: ll_block of data per block (≤ 16 blocks), one chunk per block; one block → 2 rails
       const int G = ll_plan(I, a, bytes, pl.ll_block);
       launch_first(k_ll<F32>, G, s, a);
-    } else if (bytes <= kFusedMax) {
+    } else if (bytes <= fmax) {
       // fused: 8 or 16 KiB per block (the plan; 2–32 blocks), each block's slice is its own chunk (no cross-block sync;
       // the NIC starts on a slice as soon as its writes have drained), chunks alternate rails
       // (fused_chunks > 0: at most that many chunks — a chunk's blocks counted, its last one rings)

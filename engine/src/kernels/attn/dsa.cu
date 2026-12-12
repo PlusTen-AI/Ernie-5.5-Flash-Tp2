@@ -763,9 +763,10 @@ bool dsa_bmm_f8(const bf16* x, long xm, long xh, const uint8_t* w8, const float*
 
 void dsa_idx_prep(const bf16* kw, const bf16* qi, const bf16* knw, const bf16* knb, const RowMeta* meta,
                   const float* inv8, int M, DsaCache c, uint8_t* qf4, uint8_t* qs, float* wts, cudaStream_t s,
-                  int ldqi) {
+                  int ldqi, bool k_only) {
   if (M <= 0) return;
-  k_idx_prep<<<dim3(M, 65), 128, 0, s>>>(kw, qi, knw, knb, meta, inv8, c, qf4, qs, wts, ldqi);  // (y = 0: K, weights)
+  // (y = 0: K, weights; k_only: those blocks alone)
+  k_idx_prep<<<dim3(M, k_only ? 1 : 65), 128, 0, s>>>(kw, qi, knw, knb, meta, inv8, c, qf4, qs, wts, ldqi);
   CUDA_CHECK(cudaGetLastError());
 }
 

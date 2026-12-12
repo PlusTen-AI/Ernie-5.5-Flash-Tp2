@@ -313,6 +313,8 @@ struct Args {
   bool vec, evec;  // y / e rows 16-byte aligned
   float* ws32;     // split > 1: the partials' exchange, ≥ ws_bytes()
   bool late;       // P1009: griddepcontrol.wait after the main loop instead of before the activation
+  bool mqs;        // P1020 (kEpiMulQ, y null): e's block staged in shared memory, h ⊙ e formed in registers
+  bool eas;        // P1021 (kEpiAdd, e rows 16-byte aligned): the same for h + e
 };
 
 // the token half's two warps (named barriers 1 / 2 by immediate: a barrier id in a register makes ptxas reserve all
@@ -447,6 +449,21 @@ __global__ void __launch_bounds__(NTH, 2) k_tile(Args a) {
   // P1009: a sibling GEMM on the previous one's activation (nothing of it read or written) ran its main loop under the
   // previous GEMM's last wave; it waits here, before its first write, so it cannot complete before its predecessor
   if (a.late) asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // P1020 (mqs) / P1021 (eas): the epilogue's operand e (kEpiMulQ: ⊙, kEpiAdd: +) — an owner warp's 64 tokens × 64
+  // rows of it copied into its own staging tile now (the pipeline is drained; the copies land under the split
+  // exchange), instead of global loads in the epilogue's dependent passes
+  const bool mqs = !F32 && a.mqs, eas = !F32 && a.eas;
+  if ((mqs || eas) && (S == 1 || (S == 2 ? wt : warp) == z)) {
+    bf16* Pe = reinterpret_cast<bf16*>(sm) + warp * 64 * PW;
+    const int c = lane & 7, r = r0 + 64 * wr + 8 * c;
+#pragma unroll
+    for (int it = 0; it < 16; it++) {
+      const int tl = 4 * it + (lane >> 3), m = t0 + 64 * wt + tl;
+      const bool ok = r < a.n && m < a.M;
+      cp16(Pe + tl * PW + 8 * c, ok ? a.e + (size_t)m * a.lde + r : a.e, ok);  // (zeros outside: v = 0)
+    }
+    cp_commit();
+  }
 
   if constexpr (S > 1) {  // the cluster's chains → each owner warp: p0 + p1 + … in split order
     // owner of warp w's subtile: S = 2 — rank w >> 1 (token half), S = 4 — rank w. The other ranks' warps w write their
@@ -513,16 +530,31 @@ __global__ void __launch_bounds__(NTH, 2) k_tile(Args a) {
     return;
   } else {
     bf16* Ps = reinterpret_cast<bf16*>(sm) + warp * 64 * PW;  // [64 tokens][PW]
+    if (mqs || eas) {  // P1020 / P1021: v = bf16(h ⊙ e) / bf16(h + e) over the staged e, in place (each element read
+      cp_wait<0>();    // and written by its own lane)
+      __syncwarp();    // every lane's copies landed
 #pragma unroll
-    for (int i = 0; i < MI; i++)
+      for (int i = 0; i < MI; i++)
 #pragma unroll
-      for (int j = 0; j < NJ; j++) {
-        const int rr = i * 16 + g, tt = j * 8 + 2 * t;
-        Ps[tt * PW + rr] = __float2bfloat16_rn(acc[i][j][0]);
-        Ps[(tt + 1) * PW + rr] = __float2bfloat16_rn(acc[i][j][1]);
-        Ps[tt * PW + rr + 8] = __float2bfloat16_rn(acc[i][j][2]);
-        Ps[(tt + 1) * PW + rr + 8] = __float2bfloat16_rn(acc[i][j][3]);
-      }
+        for (int j = 0; j < NJ; j++)
+#pragma unroll
+          for (int e = 0; e < 4; e++) {
+            bf16* p = Ps + (j * 8 + 2 * t + (e & 1)) * PW + i * 16 + g + (e >> 1) * 8;
+            const float h = bf16r(acc[i][j][e]), ev = __bfloat162float(*p);
+            *p = __float2bfloat16_rn(mqs ? h * ev : h + ev);
+          }
+    } else {
+#pragma unroll
+      for (int i = 0; i < MI; i++)
+#pragma unroll
+        for (int j = 0; j < NJ; j++) {
+          const int rr = i * 16 + g, tt = j * 8 + 2 * t;
+          Ps[tt * PW + rr] = __float2bfloat16_rn(acc[i][j][0]);
+          Ps[(tt + 1) * PW + rr] = __float2bfloat16_rn(acc[i][j][1]);
+          Ps[tt * PW + rr + 8] = __float2bfloat16_rn(acc[i][j][2]);
+          Ps[(tt + 1) * PW + rr + 8] = __float2bfloat16_rn(acc[i][j][3]);
+        }
+    }
     __syncwarp();
     const int c = lane & 7, r = rw + 8 * c;  // lane: 8 consecutive rows (16 B) of token 4·it + (lane >> 3)
     const bool rok = r < a.n;
@@ -533,7 +565,11 @@ __global__ void __launch_bounds__(NTH, 2) k_tile(Args a) {
         const int tl = 4 * it + (lane >> 3), m = tw + tl;
         const uint4 hv = *reinterpret_cast<const uint4*>(Ps + tl * PW + 8 * c);
         float mx = 0.f;
-        if (m < a.M && rok) {
+        if (mqs) {  // v staged (0 outside the rows / tokens)
+          const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w};
+#pragma unroll
+          for (int u = 0; u < 4; u++) mx = fmaxf(mx, fmaxf(fabsf(bf16_lo(hw[u])), fabsf(bf16_hi(hw[u]))));
+        } else if (m < a.M && rok) {
           const uint4 ev = *reinterpret_cast<const uint4*>(a.e + (size_t)m * a.lde + r);  // (evec checked on the host)
           const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w}, ew[4] = {ev.x, ev.y, ev.z, ev.w};
 #pragma unroll
@@ -557,7 +593,7 @@ __global__ void __launch_bounds__(NTH, 2) k_tile(Args a) {
         bf16* h = reinterpret_cast<bf16*>(&hv);
 #pragma unroll
         for (int u = 0; u < 8; u++) h[u] = ops::sigmoid_bf16(h[u]);
-      } else if (a.epi == kEpiAdd) {
+      } else if (a.epi == kEpiAdd && !eas) {  // (P1021: added in the staging)
         uint4 ev = make_uint4(0, 0, 0, 0);
         if (ok) {
           if (a.evec) {
@@ -592,12 +628,18 @@ __global__ void __launch_bounds__(NTH, 2) k_tile(Args a) {
       } else if (a.epi == kEpiMulQ) {  // v = bf16(h ⊙ e), quantized over the 128 rows of the warp pair
         float f[8];
         if (ok) {
-          const uint4 ev = *reinterpret_cast<const uint4*>(a.e + (size_t)m * a.lde + r);
-          const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w}, ew[4] = {ev.x, ev.y, ev.z, ev.w};
+          const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w};
+          if (mqs) {  // (v staged)
 #pragma unroll
-          for (int u = 0; u < 4; u++)
-            f[2 * u] = bf16r(bf16_lo(hw[u]) * bf16_lo(ew[u])),
-            f[2 * u + 1] = bf16r(bf16_hi(hw[u]) * bf16_hi(ew[u]));
+            for (int u = 0; u < 4; u++) f[2 * u] = bf16_lo(hw[u]), f[2 * u + 1] = bf16_hi(hw[u]);
+          } else {
+            const uint4 ev = *reinterpret_cast<const uint4*>(a.e + (size_t)m * a.lde + r);
+            const uint32_t ew[4] = {ev.x, ev.y, ev.z, ev.w};
+#pragma unroll
+            for (int u = 0; u < 4; u++)
+              f[2 * u] = bf16r(bf16_lo(hw[u]) * bf16_lo(ew[u])),
+              f[2 * u + 1] = bf16r(bf16_hi(hw[u]) * bf16_hi(ew[u]));
+          }
           const uint32_t ex = act_scale_e8(fmaxf(am[tl], am[64 + tl]), 1e-10f);
           uint32_t qw[2] = {0, 0};
 #pragma unroll
@@ -669,7 +711,8 @@ inline bool ok(const GemmLin& L, int M, const XAct& x, long gx, long gs, const f
 inline bool prefer(const GemmLin& L, int M) { return !(L.split == 2 && L.k <= 1024 && M < 2048); }
 // with P1008's epilogue op (bf16 out): kEpiQ32 needs n % 32, kEpiMulQ n % 128 (the 128-row group in one CTA), the
 // ⊙ operand's rows 16-byte aligned. (gemm_e8.cuh takes kEpiMulQ only at M ≥ 2048: wo_a → o_proj measured 0.326 / 0.561
-// → 0.346 / 0.585 ms at M = 512 / 1024 against P1007 + P1005's k_prep, 1.135 / 2.235 → 1.111 / 2.135 at 2048 / 4096.)
+// → 0.346 / 0.585 ms at M = 512 / 1024 against P1007 + P1005's k_prep, 1.135 / 2.235 → 1.111 / 2.135 at 2048 / 4096 —
+// the epilogue's e read by global loads in two dependent passes; P1020 stages e in shared memory and takes M ≥ 256.)
 inline bool epi_ok(const GemmLin& L, int epi, const bf16* e, int lde) {
   if (epi == kEpiQ32) return L.n % 32 == 0;
   if (epi == kEpiMulQ)
@@ -679,7 +722,7 @@ inline bool epi_ok(const GemmLin& L, int epi, const bf16* e, int lde) {
 
 template <bool F32>
 void forward(const GemmLin& L, const XAct& x, int M, void* y, int ldy, float* ws, cudaStream_t s, long gx, long gs,
-             bool pdl, const GemmOut* o = nullptr, bool late = false) {
+             bool pdl, const GemmOut* o = nullptr, bool late = false, bool mulq = false, bool eadd = false) {
   const size_t es = F32 ? 4 : 2;
   Args a{};
   a.w = L.w, a.ws = L.s, a.n = L.n, a.k = L.k, a.split = L.split, a.rows_per_group = L.n / L.groups;
@@ -690,6 +733,8 @@ void forward(const GemmLin& L, const XAct& x, int M, void* y, int ldy, float* ws
     a.epi = o->epi, a.e = o->e, a.lde = o->lde, a.q = o->q, a.qs = static_cast<uint8_t*>(o->qs);
     a.ldq = o->ldq ? o->ldq : o->ldy;
     a.evec = o->e && reinterpret_cast<uintptr_t>(o->e) % 16 == 0 && (o->lde * 2) % 16 == 0;
+    a.mqs = mulq && !F32 && a.epi == kEpiMulQ && !y;  // P1020 (the staging tile holds v, not h: no y beside it)
+    a.eas = eadd && !F32 && a.epi == kEpiAdd && a.evec;  // P1021
   }
   if (L.split == 2) launch<F32, 2>(a, s, pdl);
   else launch<F32, 1>(a, s, pdl);

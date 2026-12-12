@@ -21,9 +21,10 @@ Content matters: a repeated prompt drafts far better than real text — the fill
 decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
 --content C,…   the contents, each in turn in one run (every line of a content labelled <name>/…; without it: the one
                 unlabelled code content above): 'code' = the code request on doc_long; 'name=FILE' = FILE's json (a
-                path relative to the tree root, or absolute): "request" (the user message; none: the code request) and
+                path relative to the tree root, or absolute): "request" (the user message; none: the code request),
                 "filler" (text, or a list of paragraphs joined by blank lines; tokenized here by the server's tokenizer;
-                none: doc_long). Each content: the slots reset and prefilled again, then its rounds and parts; the width
+                none: doc_long) and "thinking" (false: the request without thinking, as a client's enable_thinking
+                false; none: CHAT_THINKING). Each content: the slots reset and prefilled again, then its rounds and parts; the width
                 steps and [vcost] on the first content only.
 --variants      'name[@scope]=toggles;…', each on top of the defaults: toggles '+patch,-patch', 'th=a,b,…' (the stopping
                 thresholds of drafts 2, 3, … — the binding's spec_rule th, the built ones restored after) and 'fixed=N' (the
@@ -31,10 +32,12 @@ decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
                 sequences and in greedy ones — P684); 'dfl=auto|mtp|dflash' (an engine with a second drafter: the
                 binding's dfl_force — its chooser, or every sequence on one drafter; with any dfl= variant the others
                 run auto; a [pick] line follows each [round] line: sequence-rounds, rows and tokens by drafter);
-                'copy=R' (--replies only: the server's copy drafts beside the drafter — server/copy_draft.py's
-                matcher with decode.copy_rows R and the default decode.copy_match, driven as the scheduler drives it:
-                a round whose reply repeats its history verifies the copied tokens instead, engine spec_copy /
-                spec_draft; a [copy] line follows the [replies] line); 'dth=0' / 'dth=NAME' / 'dth=t2/t3/…' (--replies, a binding
+                'copy=R' (the server's copy drafts beside the drafter — server/copy_draft.py's matcher with
+                decode.copy_rows R and the default decode.copy_match, driven as the scheduler drives it: a round whose
+                reply repeats its history verifies the copied tokens instead, engine spec_copy / spec_draft; --replies:
+                a [copy] line follows the [replies] line; the rounds of B > 1 sequences: decode.copy_shared — each
+                sequence's copy cut to logit rows / B − 1 tokens, the binding's spec_round_copy — and a [copy] line
+                follows the [round] line); 'dth=0' / 'dth=NAME' / 'dth=t2/t3/…' (--replies, a binding
                 with dfl_th — a block drafter's own stopping thresholds: all 0 = every draft verified through the
                 rule's pieces, or core/spec.h's formula on the acceptance rates variant NAME measured earlier in this
                 run — th_j = θ / r_j, r_j = a_j / a_{j−1} from NAME's emitted-length histogram (all contents), θ the
@@ -104,12 +107,14 @@ def floor_block():
     return m
 
 
-def request(model_dir, text=None, ch=None):
-    """a thinking request (default: the code one) as the server renders it (server/chat.py), and the serving sampling"""
+def request(model_dir, text=None, ch=None, thinking=None):
+    """a thinking request (default: the code one) as the server renders it (server/chat.py), and the serving sampling
+    (thinking False: without thinking)"""
     if ch is None:
         from chat import Chat
         ch = Chat(model_dir)
-    ids = ch.encode_chat(ch.render([{"role": "user", "content": text or CODE}], thinking=CHAT_THINKING))
+    th = CHAT_THINKING if thinking is None else bool(thinking) and CHAT_THINKING
+    ids = ch.encode_chat(ch.render([{"role": "user", "content": text or CODE}], thinking=th))
     return ids, ch.defaults
 
 
@@ -136,7 +141,8 @@ def contents(spec, model_dir, doc_long):
         fl = j.get("filler")
         if isinstance(fl, list):
             fl = "\n\n".join(fl)
-        out.append((name, request(model_dir, j.get("request"), ch)[0], ch.encode(fl) if fl else doc_long))
+        out.append((name, request(model_dir, j.get("request"), ch, j.get("thinking"))[0],
+                    ch.encode(fl) if fl else doc_long))
     return out, ch.defaults
 
 
@@ -271,8 +277,9 @@ def main(a, say):
     dfl_on = any(v[5] is not None for v in variants)
     if dfl_on and not hasattr(E, "dfl_force"):
         raise SystemExit("--variants dfl=…: this engine's binding has no dfl_force (no second drafter)")
-    if any(v[6] for v in variants) and not getattr(a, "replies", 0):
-        raise SystemExit("--variants copy=R: the fresh replies' (--replies)")
+    if any(v[6] for v in variants) and not getattr(a, "replies", 0) and max(seqs) > 1 and \
+            not hasattr(E, "spec_round_copy"):
+        raise SystemExit("--variants copy=R in rounds of B > 1: the binding's spec_round_copy (decode.copy_shared)")
     # dth=: a block drafter's thresholds (the binding's dfl_th; the built ones kept for the variants without it)
     dth_on = any(v[7] is not None for v in variants)
     if dth_on and not (hasattr(E, "dfl_th") and getattr(a, "replies", 0)):
@@ -299,6 +306,7 @@ def main(a, say):
         return (th + [th[-1]] * len(dth0))[:len(dth0)]
 
     BASE = ("", None, [], None, None, None, None, None)
+    cpz = {"rq": {}, "cp": {}}  # copy=R in rounds: per slot its history / last token (a request as the matcher sees it)
 
     def prefill(lab, code, d):
         t0 = time.perf_counter()
@@ -314,7 +322,10 @@ def main(a, say):
                     E.fill(iface.PROMPT, ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], [ids[c0 + n]])
                 else:
                     E.step(iface.LAST, ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], False, [])
-            E.spec_begin(b, T, 1000 + b, 0, tk, tp, 0.0, 1.0, 0.0, 0.0, True)
+            t0b = E.spec_begin(b, T, 1000 + b, 0, tk, tp, 0.0, 1.0, 0.0, 0.0, True)
+            cpz["rq"][b] = types.SimpleNamespace(slot=types.SimpleNamespace(i=b, hist=list(ids)), last=t0b, cp=None,
+                                                 nodraft=False)
+        cpz["cp"] = {}  # copy=R: a matcher per R (its index per slot), made at the first round that needs it
         fx["drafted"] = fx["now"]
         E.sync()
         m3 = E.mem_free()
@@ -507,17 +518,81 @@ def main(a, say):
 
     gen_toks = collections.defaultdict(list)  # slot → its emitted tokens (the width steps' tokens)
 
-    def rounds(sl, n, hist=None):
+    def copies(sl, cpr):
+        """copy=R: each sequence's copy as the scheduler offers it (B = 1: _copy_round; B > 1: decode.copy_shared's
+        _copy_shared, cut to logit rows / B − 1) → (the matcher, [(source, tokens, follow) or None])"""
+        from copy_draft import MIN_COPY, Copier
+        cp = cpz["cp"].get(cpr)
+        if cp is None:
+            cp = cpz["cp"][cpr] = Copier(cpr, COPY_MATCH)
+        w = cp.wmax if len(sl) == 1 else min(cp.wmax, LR // len(sl) - 1)
+        out = []
+        for b in sl:
+            rq = cpz["rq"][b]
+            st = getattr(rq, "cps", {}).get(cpr)  # (each R its own state on the request)
+            rq.cp = st
+            m = cp.propose(rq) if w >= MIN_COPY else None
+            if not hasattr(rq, "cps"):
+                rq.cps = {}
+            rq.cps[cpr] = rq.cp
+            k = min(len(m[1]) - 1, w) if m else 0
+            if not m or k < MIN_COPY:
+                if m:
+                    cp.stop(rq)
+                out.append(None)
+                continue
+            out.append((m[0], m[1][:k], m[1][k]))
+        return cp, out
+
+    def rounds(sl, n, hist=None, cpr=None, cst=None):
         ws = []
         for _ in range(n):
-            t = time.perf_counter()
-            out = E.spec_round(sl, True, [])
+            t = time.perf_counter()  # (the matcher's host time counts, as in the server's round)
+            cp, cx = copies(sl, cpr) if cpr else (None, None)
+            if cx is not None and not any(cx):
+                cx = None
+            if cpr:  # a solo copy that went on made no drafts: from its verify row now, unless it copies on
+                nd = [b for j, b in enumerate(sl) if cpz["rq"][b].nodraft and not (cx and cx[j])]
+                for b in nd:
+                    cpz["rq"][b].nodraft = False
+                if nd:
+                    E.spec_draft(nd)
+            if cx and len(sl) == 1:
+                src, cop, follow = cx[0]
+                out = [E.spec_copy(sl[0], cop, 0, follow, True)]
+            elif cx:
+                for b, x in zip(sl, cx):
+                    cpz["rq"][b].nodraft = False
+                out = E.spec_round_copy(sl, True, [], [x[1] if x else [] for x in cx])
+            else:
+                out = E.spec_round(sl, True, [])
             ws.append((time.perf_counter() - t) * 1e3)
-            for b, toks in zip(sl, out):
+            for j, (b, toks) in enumerate(zip(sl, out)):
                 gen_toks[b].extend(toks)
-                if hist is not None:
+                rq = cpz["rq"][b]
+                rq.slot.hist.append(rq.last)
+                rq.slot.hist += toks[:-1]
+                rq.last = toks[-1]
+                if cx and cx[j]:  # a copy: the matcher's books (as the scheduler's)
+                    src, cop, follow = cx[j]
+                    go = len(toks) == len(cop) + 1 and toks[-1] == follow
+                    rq.cp = rq.cps[cpr]
+                    cp.after(rq, src, len(cop), toks, go)
+                    rq.nodraft = go and len(sl) == 1
+                    if cst is not None:
+                        cst[0] += 1
+                        cst[1] += len(cop) + 1
+                        cst[2] += len(toks)
+                        cst[3] += len(toks) == len(cop) + 1
+                elif hist is not None:
                     hist[min(len(toks), NR)] += 1
             fx["drafted"] = fx["now"]
+        if cpr:  # (the drafts in hand for the next variant: a copy that went on made none)
+            nd = [b for b in sl if cpz["rq"][b].nodraft]
+            for b in nd:
+                cpz["rq"][b].nodraft = False
+            if nd:
+                E.spec_draft(nd)
         return ws
 
     reps_at = {int(k): int(v) for k, v in (x.split("=") for x in getattr(a, "reps_at", "").split(",") if x.strip())}
@@ -531,28 +606,28 @@ def main(a, say):
             out = []
             for var in vs:
                 apply(var)
-                rounds(sl, 6)  # warm (graphs captured)
+                rounds(sl, 6, cpr=var[6])  # warm (graphs captured)
                 E.spec_stats(True)
-                hist = [0] * (NR + 1)
-                ws = rounds(sl, reps(len(sl)), hist)
-                out.append((var[0], ws, hist, E.spec_stats(True)))
+                hist, cst = [0] * (NR + 1), [0, 0, 0, 0]
+                ws = rounds(sl, reps(len(sl)), hist, var[6], cst)
+                out.append((var[0], ws, hist, E.spec_stats(True), cst))
             return out
-        acc = [(var, [], [0] * (NR + 1), {}, [reps(len(sl))]) for var in vs]
+        acc = [(var, [], [0] * (NR + 1), {}, [reps(len(sl))], [0, 0, 0, 0]) for var in vs]
         for var in vs:  # warm each (its graphs captured)
             apply(var)
-            rounds(sl, 6)
+            rounds(sl, 6, cpr=var[6])
         while any(x[4][0] for x in acc):
-            for var, ws, hist, st, left in acc:
+            for var, ws, hist, st, left, cst in acc:
                 k = min(a.turns, left[0])
                 if k:
                     apply(var)
-                    rounds(sl, 1)  # (its drafts were made under the variant before: not counted)
+                    rounds(sl, 1, cpr=var[6])  # (its drafts were made under the variant before: not counted)
                     E.spec_stats(True)
-                    ws += rounds(sl, k, hist)
+                    ws += rounds(sl, k, hist, var[6], cst)
                     for key, x in E.spec_stats(True).items():
                         st[key] = st.get(key, 0.0) + x
                     left[0] -= k
-        return [(var[0], ws, hist, st) for var, ws, hist, st, _ in acc]
+        return [(var[0], ws, hist, st, cst) for var, ws, hist, st, _, cst in acc]
 
     def split(pr, n):
         """prof rows → (verify parts, drafting parts) by name, ms per call"""
@@ -648,7 +723,7 @@ def main(a, say):
         prefill(lab, code, dl)
         for B in seqs:
             sl = list(range(B))
-            for name, ws, hist, st in measure(sl, [v for v in variants if runs_at(v, B, lab)]):
+            for name, ws, hist, st, cst in measure(sl, [v for v in variants if runs_at(v, B, lab)]):
                 R = st["rounds"]
                 tok = st["emitted"] / st["seqs"]
                 rm, mean = statistics.median(ws), statistics.mean(ws)
@@ -663,6 +738,13 @@ def main(a, say):
                     f"{row['commit']:.2f} · draft {row['draft']:.2f}) · tokens/round/seq {tok:.2f} (drafts accepted "
                     f"{row['acc']:.3f}; emitted 1…{NR}: {'/'.join(str(x) for x in hist[1:])}) · {row['tps']:.1f} tok/s "
                     f"(all {B}) · walls {'/'.join(f'{x:.0f}' for x in ws)}")
+                if vmap[name][6]:  # copy=R: the sequence-rounds that copied (the histogram counts the others)
+                    sr = max(1.0, st["seqs"])
+                    say(f"[copy] B {B} {L(name)}: copying sequence-rounds {cst[0]} of {sr:.0f} (≤ "
+                        f"{vmap[name][6] if B == 1 else min(vmap[name][6], LR // B)} rows a sequence, match {COPY_MATCH})"
+                        + (f" · rows {cst[1] / cst[0]:.2f} · tokens {cst[2] / cst[0]:.2f} a copy · taken whole {cst[3]} · "
+                           f"the other sequence-rounds: tokens {(st['emitted'] - cst[2]) / max(1.0, sr - cst[0]):.2f}"
+                           if cst[0] else ""))
                 if "pick_rounds_mtp" in st:  # a second drafter (the binding's keys): the sequence-rounds by drafter
                     pm, pd = st["pick_rounds_mtp"], st["pick_rounds_dflash"]
                     say(f"[pick] B {B} {L(name)}: sequence-rounds MTP {pm:.0f} (rows {st['pick_rows_mtp'] / max(1, pm):.2f}"

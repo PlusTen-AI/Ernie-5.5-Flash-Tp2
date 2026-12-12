@@ -292,7 +292,7 @@ class FakeEngine:
                 self._bad(f"{what}: slot {i} row {p[-1]} ≥ ctx {self.ctx}")
         self._map([(i, pos[ss[b + 1] - 1] + 1) for b, i in enumerate(slot)], f"{what} ({len(ids)} rows)")
         for b, i in enumerate(slot):
-            self.slots[i].extend(ids[ss[b]:ss[b + 1]], nxt if b == len(slot) - 1 else ())
+            self.slots[i].extend(ids[ss[b]:ss[b + 1]], nxt[b:b + 1])
             self.seqs.pop(i, None)  # (a step leaves the round loop: spec_begin starts it again)
         self.step_rows = [(i, p) for b, i in enumerate(slot) for p in pos[ss[b]:ss[b + 1]]]  # (prompt_lp's rows)
 
@@ -319,10 +319,34 @@ class FakeEngine:
 
     def fill(self, kind, ids, pos, slot, ss, nxt):
         self._rec("fill", (kind, ids, pos, slot, ss, nxt))
-        if not isinstance(nxt, list) or len(nxt) > 1:
-            self._bad(f"fill: next {nxt!r}")
+        if not isinstance(nxt, list) or (nxt and len(nxt) != len(slot)):
+            self._bad(f"fill: next {nxt!r} for {len(slot)} sequence(s)")
         self._rows(kind, ids, pos, slot, ss, (iface.PROMPT, iface.INJECT), "fill", nxt)
         self.last_rows = []
+
+    def fill_ckpt(self, kind, ids, pos, slot, ss, nxt, at, k):
+        """*opt* server.checkpoint_inside: fill of one sequence that saves its state at `at` (inside its rows: the
+        scheduler's planned point — this stand-in saves it as given) into buffer k → at; −1: no pool chunks for it
+        (buffer k empty). Throws as fill does (KV pool full: buffer k emptied first)."""
+        self._rec("fill_ckpt", (kind, ids, pos, slot, ss, nxt, at, k))
+        self._id(k, "fill_ckpt")
+        if kind != iface.PROMPT or len(slot) != 1 or not pos or not pos[0] < at < pos[-1] + 1:
+            self._bad(f"fill_ckpt: kind {kind}, slots {slot}, point {at} not inside rows {pos[:1]}…{pos[-1:]}")
+        try:
+            self.fill(kind, ids, pos, slot, ss, nxt)
+        except RuntimeError:
+            self._ck_free(k)
+            raise
+        s = self.slots[slot[0]]
+        need = self.ckpt_need(at)
+        old = self.ck[k]
+        if self.pool_on and need > self._free() + (len(old["chunks"]) if old else 0):
+            self._ck_free(k)
+            return -1
+        self._ck_free(k)
+        # (the drafter's rows below at, row at − 1 holding the token at `at`: what a fill ending there with it leaves)
+        self.ck[k] = {"slot": slot[0], "q": at, "chunks": [self._alloc() for _ in range(need)], "dr": list(s.dr[:at])}
+        return at
 
     def step(self, kind, ids, pos, slot, ss, all_logits, rows):
         self._rec("step", (kind, ids, pos, slot, ss, all_logits, rows))
@@ -504,6 +528,32 @@ class FakeEngine:
         # the copy goes on (every copied token, then follow, came out): no drafter drafts (spec_draft later)
         return self._verify([(slot, list(copy), cap)], lambda i, out: draft_next and not (
             follow >= 0 and len(out) == len(copy) + 1 and out[-1] == follow), "spec_copy")[0]
+
+    def spec_round_copy(self, slots, draft_next, caps, copies):
+        """*opt* (decode.copy_shared): spec_round with copies[b] (not empty) verified in place of sequence b's drafts"""
+        self._rec("spec_round_copy", (slots, draft_next, caps, copies))
+        self._spec("spec_round_copy")
+        if len(copies) != len(slots) or (caps and len(caps) != len(slots)):
+            self._bad(f"spec_round_copy: caps {caps}, copies of {len(copies)} for slots {slots}")
+        items = []
+        for b, i in enumerate(slots):
+            q = self._seq(i, "spec_round_copy")
+            cap = caps[b] if caps else 0
+            if copies[b]:
+                if i in self.gmask:
+                    self._bad(f"spec_round_copy: slot {i} has a grammar mask (P808: no copy while constrained)")
+                if cap and len(copies[b]) > cap - 1:
+                    self._bad(f"spec_round_copy: {len(copies[b])} copied rows, cap {cap}")
+                d = list(copies[b])
+            else:
+                d = q.drafts[:cap - 1] if cap else list(q.drafts)
+            if len(self.slots[i].toks) + 1 + len(d) > self.ctx:
+                self._bad(f"spec_round_copy: slot {i} verify rows past ctx")
+            items.append((i, d, cap))
+        if sum(1 + len(d) for _, d, _ in items) > self.cfg["logit_rows"]:
+            self._bad(f"spec_round_copy: {sum(1 + len(d) for _, d, _ in items)} rows > logit_rows "
+                      f"{self.cfg['logit_rows']}")
+        return self._verify(items, lambda i, out: draft_next, "spec_round_copy")
 
     def spec_draft(self, slots):
         self._rec("spec_draft", (slots,))

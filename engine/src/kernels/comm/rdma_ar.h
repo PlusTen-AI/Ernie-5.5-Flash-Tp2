@@ -49,6 +49,10 @@
 // P120 ar_plan — the small-call plan: all-gathers LL only up to 8 KiB (fused above), LL calls with 4 KiB of data per
 // block, a gather's stream offsets by 32-bit division.
 // All three move the same bytes into the same places: results unchanged.
+// P133 ar_fused2 — an all-reduce (not P261's reduce-scatter) of 1–2 MiB takes the fused path (≤ 16 blocks, each its own
+// chunk) instead of the large one: a verify step's fp32 VHA partials of 33–64 rows (ERNIE: 32 KiB a row) are decode
+// calls on the critical path, where the large path's copies / doorbells / waits / adds cost more than the NIC time.
+// Prefill lanes' calls are larger. The same add (add_part) on the same bytes: results unchanged.
 // P708 rdma_replay_seq — the host's call count (P119 / P131's "one count") kept through CUDA-graph replays: a graph's
 // calls count on the device (ctl->seq + 1) and advance it at every launch, so without this the first captured call
 // switches P131's copy-engine path and P707's puts off for the rest of the process (the host could no longer name a

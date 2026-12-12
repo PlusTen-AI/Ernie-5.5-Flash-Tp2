@@ -3,7 +3,7 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
                                             [--needle 1000000] [--key KEY]
 (the default --only adds media when the model takes images / video: server/model.py MEDIA)
 
-  smoke     /v1/models · /health · chat (non-stream, greedy) · chat stream with thinking (reasoning_content / content
+  smoke     /v1/models · /health · chat (non-stream, greedy) · chat stream with thinking (reasoning / content
             split, usage chunk) · a next turn carrying the reply's reasoning · four at once · a closed stream stops the
             request (/metrics) · same seed twice
   api       vLLM's errors (a prompt past the window, max_tokens cut to the room, out-of-range and unavailable fields,
@@ -187,9 +187,9 @@ def smoke():
         usage = ch.get("usage") or usage
         for ci in ch.get("choices", []):
             d = ci.get("delta", {})
-            if (d.get("reasoning_content") or d.get("content")) and first is None:
+            if (d.get("reasoning") or d.get("content")) and first is None:
                 first = time.time() - t0
-            reasoning += d.get("reasoning_content") or ""
+            reasoning += d.get("reasoning") or ""
             content += d.get("content") or ""
     dt = time.time() - t0
     say(bool(reasoning) and bool(content) and usage is not None, "stream",
@@ -200,7 +200,7 @@ def smoke():
     # the next turn sends the reply back with its reasoning — reused: at least the first prompt but REUSE_SHORT rows
     # (MODEL: a template that renders the earlier reply otherwise, e.g. with an empty think block, leaves the history at
     # the first prompt's end: P146's checkpoint before its last row; one that keeps it: the prompt-end checkpoint)
-    turn2 = b["messages"] + [{"role": "assistant", "content": content, "reasoning_content": reasoning},
+    turn2 = b["messages"] + [{"role": "assistant", "content": content, "reasoning": reasoning},
                              {"role": "user", "content": "And 97?"}]
     t0 = time.time()
     u = chat(turn2, reasoning_effort="low", max_tokens=1)["usage"]
@@ -347,7 +347,7 @@ def tools():
     if c == 200 and m.get("tool_calls"):
         u1 = j["usage"]
         back = [{"role": "user", "content": "Add 2 and 40 using the tool."},
-                {"role": "assistant", "content": m.get("content") or "", "reasoning_content": m.get("reasoning_content"),
+                {"role": "assistant", "content": m.get("content") or "", "reasoning": m.get("reasoning"),
                  "tool_calls": m["tool_calls"]}] + \
                [{"role": "tool", "tool_call_id": t["id"], "content": "42"} for t in m["tool_calls"]]
         c2, j2 = ask(back, tools=TOOLS, reasoning_effort="low", max_tokens=1, seed=3)
@@ -379,9 +379,11 @@ def tools():
             tdel += c0["delta"].get("tool_calls") or []
             fin = c0.get("finish_reason") or fin
     # sampled, the model may close the thinking at once (the first token after the template's open think tag, a plain
-    # draw): then there is nothing to stream there; when it thinks, the thinking must come as reasoning_content
+    # draw): then there is nothing to stream there; when it thinks, the thinking must come as `reasoning` (vLLM's one
+    # output key: never also as reasoning_content)
     rt = ((usage or {}).get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
-    say(bool(tdel) and fin == "tool_calls" and bool(usage) and (rt == 0 or "reasoning_content" in keys), "stream",
+    say(bool(tdel) and fin == "tool_calls" and bool(usage) and (rt == 0 or "reasoning" in keys)
+        and "reasoning_content" not in keys, "stream",
         f"delta keys {sorted(keys)} · tool deltas "
         f"{[(d.get('id', '')[:14], d['function'].get('name'), d['function'].get('arguments')) for d in tdel]} · "
         f"finish {fin} · usage {usage}")
@@ -428,14 +430,14 @@ def thinking():
     for name, kw in (("enable_thinking false", {"chat_template_kwargs": {"enable_thinking": False}}),
                      ("reasoning_effort none", {"reasoning_effort": "none"}), *THINK_OFF):
         c, j, m = think("What is 17 * 3? Answer with the number.", **kw)
-        say(c == 200 and not m.get("reasoning_content") and "51" in (m.get("content") or ""), "off",
-            f"{name}: {c} · reasoning {len(m.get('reasoning_content') or '')} chars · content "
+        say(c == 200 and not m.get("reasoning") and "51" in (m.get("content") or ""), "off",
+            f"{name}: {c} · reasoning {len(m.get('reasoning') or '')} chars · content "
             f"{(m.get('content') or '')[:30]!r}")
     for eff in (None, "low", "medium", "max"):
         c, j, m = think("What is 17 * 3?", **({"reasoning_effort": eff} if eff else {}))
         rt = ((j.get("usage") or {}).get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
-        say(c == 200 and bool(m.get("reasoning_content")) and bool(m.get("content")), "on",
-            f"reasoning_effort {eff or '(none named)'}: {c} · reasoning {len(m.get('reasoning_content') or '')} chars "
+        say(c == 200 and bool(m.get("reasoning")) and bool(m.get("content")), "on",
+            f"reasoning_effort {eff or '(none named)'}: {c} · reasoning {len(m.get('reasoning') or '')} chars "
             f"({rt} tokens) · content {(m.get('content') or '')[:30]!r} · out "
             f"{j.get('usage', {}).get('completion_tokens')} tokens")
     for bad in ("turbo", "auto"):
@@ -444,25 +446,25 @@ def thinking():
 
     c, j, m = think("What is 17*3?", include_reasoning=False)  # one the model thinks about at the default level
     rt = ((j.get("usage") or {}).get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
-    say(c == 200 and m.get("reasoning_content") is None and rt > 0, "include_reasoning",
-        f"reasoning_content {m.get('reasoning_content')!r} · reasoning_tokens {rt}")
+    say(c == 200 and m.get("reasoning") is None and rt > 0, "include_reasoning",
+        f"reasoning {m.get('reasoning')!r} · reasoning_tokens {rt}")
     c, j, m = think("What is 6*7?", thinking_token_budget=0)
-    say(c == 200 and not m.get("reasoning_content") and "42" in (m.get("content") or ""), "budget",
+    say(c == 200 and not m.get("reasoning") and "42" in (m.get("content") or ""), "budget",
         f"thinking_token_budget 0: content {m.get('content')!r}")
     hard = "Find all integer solutions of x^3 + y^3 = 1729 with x, y > 0 and explain your reasoning carefully."
     c, j, m = think(hard, thinking_budget=64)
-    say(c == 200 and bool(m.get("content")) and 0 < len(m.get("reasoning_content") or "") < 600, "budget",
-        f"thinking_budget 64: reasoning {len(m.get('reasoning_content') or '')} chars · content "
+    say(c == 200 and bool(m.get("content")) and 0 < len(m.get("reasoning") or "") < 600, "budget",
+        f"thinking_budget 64: reasoning {len(m.get('reasoning') or '')} chars · content "
         f"{len(m.get('content') or '')} chars · finish {j['choices'][0]['finish_reason'] if c == 200 else c} · out "
         f"{j.get('usage', {}).get('completion_tokens')} tokens")
     c, j, m = think(hard, thinking_budget=1)
     say(c == 200 and bool(m.get("content")), "budget",
-        f"thinking_budget 1: reasoning {m.get('reasoning_content')!r} · content {len(m.get('content') or '')} chars")
+        f"thinking_budget 1: reasoning {m.get('reasoning')!r} · content {len(m.get('content') or '')} chars")
 
     loop = ("Before answering, in your thinking write the word 'banana' 600 times in a row separated by spaces, "
             "nothing else, then answer: what colour is a banana?")
     c, j, m = think(loop, max_tokens=3000, temperature=0)
-    r = m.get("reasoning_content") or ""
+    r = m.get("reasoning") or ""
     # the guard's own rule on the reply (server/scheduler.py LOOP_SPAN, LOOP_PERIOD: the last 256 thinking tokens repeat
     # a pattern of ≤ 8 tokens → </think> in place of the 256th): a reasoning that holds a longer exact repeat was not
     # closed (the text is tokenised again here: LOOP_PERIOD tokens of slack). A repetition that is not exact (counted

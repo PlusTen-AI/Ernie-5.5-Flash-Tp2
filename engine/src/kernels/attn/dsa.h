@@ -72,10 +72,11 @@ bool dsa_bmm_f8(const bf16* x, long xm, long xh, const uint8_t* w8, const float*
                 int M, bf16* y, long ym, long yh, cudaStream_t s);
 // indexer: kw [M, 192] bf16 = x · [wk ‖ weights_proj]ᵀ; qi [M, 64·128] bf16 = wq_b(q_c). Writes the K rows and the
 // query's MXFP4 codes / scales (qf4 [M, 64·64] bytes, qs [M, 64·4]) and weights fp32 [M, 64]. ldqi: qi's row stride.
-// Split cache: K rows of this rank's positions only.
+// Split cache: K rows of this rank's positions only. k_only (P4102 last_trim: rows whose query nobody reads): the K
+// rows and the weights alone — the same blocks of the same kernel (qi, qf4, qs unused).
 void dsa_idx_prep(const bf16* kw, const bf16* qi, const bf16* knw, const bf16* knb, const RowMeta* meta,
                   const float* inv8, int M, DsaCache c, uint8_t* qf4, uint8_t* qs, float* wts, cudaStream_t s,
-                  int ldqi = 64 * 128);
+                  int ldqi = 64 * 128, bool k_only = false);
 // keys of each row → list [M, 2176] int32 (position order) + count [M]. Rows with more than 2048 candidates get the
 // indexer's top 2048 (logits in ws, rows in passes that fit ws_bytes).
 // P2107 dsa_sel_rec (cand, gmeta given — the position split's select on the local rows, meta = its view (smeta), gmeta

@@ -75,6 +75,8 @@ if COPY and not 2 <= dc["copy_rows"] <= VROWS:
     qlog.fail("serve", f"decode.copy_rows must be 2 … {VROWS} (the engine's verify rows of one sequence), got "
                        f"{dc['copy_rows']}")
 LOGIT_ROWS = max(sv["slots"] * (BLOCK + 1), dc["copy_rows"] if COPY else 0)
+# decode.copy_shared: copy drafts in shared rounds too — the engine's optional spec_round_copy (checked after init)
+COPY_SHARED = COPY and bool(dc.get("copy_shared", False))
 # init's cfg.draft (every rank): the drafter an engine declares at init (decode.draft with a drafter: MODEL:
 # model.DRAFTER and its drafts a round) — None, so a server without draft rounds holds no drafter
 DRAFT = {"kind": model.DRAFTER, "n": BLOCK} if BLOCK else None
@@ -313,6 +315,10 @@ if BLOCK:
           else "verify lengths by cost (P230)" if settings.patch_on(eng, "verify_cost") else "every one verified")
     qlog.ok("engine", f"drafter · {BLOCK} drafts a round, {vl} · {time.time() - t0:.0f} s")
 from kvguard import KvGuard  # noqa: E402
+if COPY_SHARED and not hasattr(eng, "spec_round_copy"):
+    qlog.warn("serve", "decode.copy_shared: this engine has no spec_round_copy — copies stay in rounds of one request")
+if sv["checkpoint_inside"] and not hasattr(eng, "fill_ckpt"):
+    qlog.warn("serve", "server.checkpoint_inside: this engine has no fill_ckpt — a planned checkpoint ends the fill")
 # P125: last thing before serving (after draft_init when the server drafts): every rank runs the serving paths once
 # (with draft rounds: logit_rows = slots × (block + 1) ≥ 2 · slots), so their lazy allocations are taken, then the pool
 # takes the room left (the same chunk count on all)
@@ -325,10 +331,12 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_en
                   checkpoints=sv["checkpoints"], checkpoint_every=sv["checkpoint_every"],
                   prefill_marks=bool(sv["prefill_marks"]), copy=COPY and settings.patch_on(eng, "copy_draft"),
                   copy_rows=dc["copy_rows"], copy_match=dc["copy_match"], decode_chunk=sv["decode_chunk"],
+                  copy_shared=LOGIT_ROWS if COPY_SHARED and hasattr(eng, "spec_round_copy") else 0,
                   prob_drafts=bool(model.PROB_DRAFTS), msg_start=chat.msg_start,
                   think_open=getattr(chat, "think_open", None), think_other=getattr(chat, "think_other", ()),
                   think_answer=getattr(chat, "think_answer", None), ckpt_align=getattr(model, "CKPT_ALIGN", 1),
-                  chunk_big=getattr(model, "CHUNK_BIG", 0),
+                  chunk_big=getattr(model, "CHUNK_BIG", 0), pack=bool(sv["prefill_pack"]),
+                  ck_inside=bool(sv["checkpoint_inside"]),
                   vcost=VerifyCost(BLOCK, dc["verify_ms"], dc["draft_ms"]) if BLOCK and settings.patch_on(eng, "verify_cost")
                   else None)
 SERVED = sv["served_name"] or names.SERVED  # the model name in the API (empty setting: plus.toml served)

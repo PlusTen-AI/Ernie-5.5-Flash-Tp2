@@ -12,7 +12,9 @@ it, a copied token kept while the draw equals it — so a wrong copy costs rows,
 - Width (copied tokens a round): WIDTH0 first, 2w + 1 after a copy accepted whole (16 → 32 → 64 rows), at most
   decode.copy_rows − 1, back to WIDTH0 after a rejection. A copy goes on (no new lookup, no drafter drafts in between)
   while the model's tokens equal the source's; when it stops, the next round is a draft round (or a new match).
-- Only when one request decodes: rounds shared by several requests stay exactly the rounds of before.
+- Only when one request decodes: rounds shared by several requests stay exactly the rounds of before — unless
+  decode.copy_shared (the engine's spec_round_copy): then each request of a shared round is offered its copy the same
+  way, cut to its share of the engine's logit rows, and verified in that round beside the others' drafts.
 
 Index (per slot, over its history = the tokens its caches hold): table[hash(the 4 tokens ending at p)] = the latest p,
 chain[p] = the previous p of that bucket — 4 B a position (array 'i') + a 4 MiB table per slot. Extended as the history

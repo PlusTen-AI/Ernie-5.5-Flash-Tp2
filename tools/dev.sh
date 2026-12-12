@@ -1,6 +1,6 @@
 # dev.sh — (Mac, development, this site only — not part of the public recipe) reach the nodes. Sourced: defines
 # `on A|B <cmd>` (A = the head, B = the worker, reached through the head; the pair's own letters work too, e.g. on C|D
-# for a C–D site), to_head <cmd> (ssh to the head, stdin passed on), hsync <rsync args> (rsync with the head as
+# for a pair named CD), to_head <cmd> (ssh to the head, stdin passed on), hsync <rsync args> (rsync with the head as
 # $HEAD:path), HN / WN (the head's / worker's letter for messages) and HEAD_REPO, and the engine's names
 # (tools/names.sh: N_SHORT, N_ENV, …, penv). site.local.sh PAIR (AB | CD) names the pair; JUMP (optional) is a host
 # this machine reaches that reaches the head (a pair not reachable from here directly) — empty: the head directly.

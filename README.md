@@ -58,7 +58,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.4.16** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.4.17** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves the [`ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) checkpoint (`de3ffd3e`)
 at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. The weights
 run as Baidu ships them: block FP8 linears and MXFP4 routed experts (W4A8), FP8 KV caches, an FP4 indexer. Rank 0
@@ -147,8 +147,10 @@ Decode depends on how predictable the text is (accepted = drafts the model kept)
 | 512K | 209.2 s | 2,506 |
 | 990K | **522.7 s** | **1,894** |
 
-- A prompt is read in 8,192-row chunks (2.1 s each at the start of a prompt); prompts that arrive together take turns, one chunk each (the one served longest ago first); requests
-  that are decoding run a round between chunks. Four cold 128K prompts at once read at 3,281 tok/s in total.
+- A prompt is read in 8,192-row chunks (2.1 s each at the start of a prompt); prompts that arrive together take turns, one chunk each (the one served longest ago first),
+  and the others whose rest fits in the chunk are read in the same call (`server.prefill_pack`: their fills in one call,
+  their last rows in one step, each prompt's bits as alone); requests that are decoding run a round between chunks.
+  Four cold 128K prompts at once read at 3,281 tok/s in total.
 - A conversation that continues at 1M tokens (+8,028 new tokens, 99% reused) gets its first token in 9.0 s (0.5.0: 10.8 s).
 - Copy drafts: a 1,591-token file rewritten with one edit goes from 92.9 to 311 tok/s (5.4 to 39 tokens a round),
   the same tokens; over HTTP at the default sampling 306.7 tok/s, the file exact.
@@ -279,9 +281,12 @@ defaults and its own settings; put only what differs in `serve.local.toml`
 | `server.decode_chunk` | `0` | Prompt rows a prefill step reads while others decode (0 = the whole chunk; ≥ 512: smoother streams, slower prompt) |
 | `server.memory_free_gib`, `server.kv_pool_gib` | `12`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
 | `server.checkpoints`, `server.checkpoint_every` | `32`, `8192` | Prefix checkpoints all slots share (least recently used go first), and how often a prefill takes one at a chunk end |
+| `server.checkpoint_inside` | `true` | A planned checkpoint inside a prefill step is saved by the engine inside that step (at a multiple of 128) instead of ending the step there: the same checkpoint, one step fewer a prompt |
+| `server.prefill_pack` | `true` | Prompts being read together share prefill calls: their fills in one call, their last rows in one step; each prompt's bits as alone |
 | `decode.draft`, `decode.drafts` | `true`, `7` | DSpark, and draft tokens a round, 1 … 15 (`false`: plain decoding, the draft not loaded); were `decode.dspark`, `decode.block` |
 | `decode.verify` | `cost` | How many drafts a round verifies: by the measured round cost, or `gate` (confidence ≥ `decode.gate`) |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `64`, `8` | Copy drafts for a request decoding alone |
+| `decode.copy_shared` | `true` | Copy drafts in rounds of several requests too: each request whose reply repeats its history verifies its copy in place of its drafts |
 | `thinking.budget_low` / `_medium` / `_high` | `0` | Thinking-token budget per effort level (0 = none); a request's `thinking_budget` wins |
 | `thinking.loop_guard` | `true` | Close a looping thinking (a ≤ 8-token pattern over the last 256) once per reply |
 | `[patches]` | `patches.def` | Engine patches by name, `true` / `false` (also `E55_PATCHES="+name,-name"`) |
@@ -293,7 +298,7 @@ defaults and its own settings; put only what differs in `serve.local.toml`
 are shaped like vLLM's. A request that sends no sampling fields gets the checkpoint's `generation_config.json`
 (temperature 1.0, top_p 0.95).
 
-**Thinking.** On by default; the reasoning comes back as `reasoning_content` (and `reasoning`). Turn it off with
+**Thinking.** On by default; the reasoning comes back as `reasoning`. Turn it off with
 `chat_template_kwargs: {"enable_thinking": false}`. ERNIE's template has three effort levels; other names map to them:
 
 ```
@@ -313,7 +318,7 @@ looks like a special token is encoded as text, so only the template's own marker
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 105 numbered patches, one line each, 101 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 111 numbered patches, one line each, 105 on by
 default. Numbers are one list across the plus engines (common 1–999, formats 1000s, blocks 2000s, drafters 3000s,
 model-only 4000s); each renumbered line of patches.def ends with its earlier number (was P…). The base implementation
 always stays; a patch adds a variant and has an off switch. A patch that changes arithmetic must be bitwise equal to
@@ -329,19 +334,20 @@ decode, verify and draft steps keep their bits, and a step's kind, not its size,
 | 380, 670–671, 773 | The common layer's decode PDL, grouped linears and another decode-linear PDL order (off: ERNIE's step does not take these paths) |
 | 672–673 | The common frame's layer-program switches: side ops chained on their stream (none marked here), a whole op's all-reduce lane by lane as a reduce-scatter (P261's lanes) |
 | 700–707 | Split weights for small steps (up to 64 rows), the vocabulary-split embedding, attention output by all-to-all and its lane order, the shared expert sequence-parallel, a zero-copy attention exchange |
+| 708–709 | The common layer's copy-engine call count kept through CUDA-graph replays, the ring's bulk calls (off: ERNIE's step captures no graphs and runs on two nodes) |
 | 770–772 | 12-bit copies of the attention projections and of lm_head only (no bf16 copy), small-step linears up to 64 rows |
 | 800–805 | Candidate records instead of logit all-gathers, the NVFP4 draft lm_head (drafts only), the DSpark confidence gate, caps and the joint verify length |
 | 900 | Kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`): among candidates with the same bits, the faster tile, warp count or GEMM path; other shapes keep the rule |
-| 1000–1018 | FP8 block GEMMs: decode and prefill kernels, 128×128 tiles and their epilogues, fused activation quantization and ops, PDL launches, several GEMMs of one input in one launch, verify-size shapes (17 … 128 rows), o_proj's input quantized by the VHA gate |
+| 1000–1021 | FP8 block GEMMs: decode and prefill kernels, 128×128 tiles and their epilogues, fused activation quantization and ops, PDL launches, several GEMMs of one input in one launch, verify-size shapes (17 … 128 rows), o_proj's input quantized by the VHA gate; in prefill HCA's z ⊙ gate straight from wo_a's store into o_proj's FP8 input and o_proj's partial add, their operands staged in shared memory (1020–1021) |
 | 2000–2014 | HCA and DSA attention: tensor-core and warp-specialized kernels for decode and prefill, W_UK / W_UV, long-context HCA; P2014 runs prefill HCA attention as one online softmax over a row's keys (the prefill rule) |
 | 2100–2107 | The DSA indexer select: decode, prefill, wide and long-context rows, verify steps of 17 … 64 rows, selection records |
 | 2200–2204 | The HCA compressor and VHA, the HCA chain in three launches |
 | 2400–2406 | mHC kernels for decode, verify (up to 64 rows) and prefill |
 | 2600, 2700–2705 | MoE W4A8: fast routing, decode and prefill kernels, combine in the down epilogue, the decode MoE as one persistent launch (up to 64 rows) |
 | 3100–3106 | DSpark draft: Markov weights as a low-precision copy, draft attention and chain, the sampled draft pass, draft q rows in place |
-| 4101 | Prefill DSA under the position split: the next lane's selection ahead |
+| 4101–4102 | Prefill DSA under the position split: the next lane's selection ahead; the last layer of a prompt chunk in full only for the rows read after it (the logit rows and DSpark's context rows; the others write their KV only) |
 
-Off by default: the common layer's paths ERNIE's step does not take (380, 670, 671). Patches measured as noise or a
+Off by default: the common layer's paths ERNIE's step does not take (380, 670, 671, 708, 709, 773). Patches measured as noise or a
 loss with no use left were removed (the plus tree keeps their record).
 
 ## Layout

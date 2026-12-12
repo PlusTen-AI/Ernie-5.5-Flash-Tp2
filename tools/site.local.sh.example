@@ -1,10 +1,10 @@
 # site.local.sh — this site's addresses for the development tools (tools/dev.sh, sync.sh, preflight.sh,
 # check_public.sh, agent.sh, tp2.sh, tpn.sh, build.sh, watch.sh). Copy to tools/site.local.sh (git ignores it) and
 # fill it in. The serving recipe itself (./start.sh) does not use this file: its settings are serve.local.toml. One
-# file describes one pair (+ NODES: a ring of them); keep one per pair (e.g. site.local.sh for A–B and another copied
-# over it for C–D work).
+# file describes one pair (+ NODES: a ring of them); keep one per pair (e.g. site.local.sh for one pair and another copied
+# over it for work on a second pair).
 PAIR=AB                      # the pair these lines describe: two node letters (the tools' messages; tools/pair.sh
-                             # names AB / CD); a C–D site: PAIR=CD, the C node as the head, D as the worker
+                             # names AB / CD); a second pair: PAIR=CD, the C node as the head, D as the worker
 JUMP=""                      # optional: a host this machine reaches by ssh that reaches HEAD ("" = HEAD directly)
 HEAD=head-node               # how this machine (or JUMP) reaches the head by ssh
 WORKER=worker-node           # how the head reaches the worker by ssh

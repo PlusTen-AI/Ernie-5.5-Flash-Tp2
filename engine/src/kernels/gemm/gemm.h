@@ -100,7 +100,7 @@ enum GemmEpi : int {
   kEpiQ32 = 6,      // y = h, and h quantized by the UE8M0 rule at G 32 (an MXFP8 activation: ERNIE's MoE latent) into q
                     // e4m3 [M, ldy] / qs UE8M0 bytes [M, ldy / 32] (ldq 0 or ldy)
   kEpiMulQ = 7,     // bf16(h ⊙ e) quantized as the next GEMM's activation (G 128) into q [M, ldq] / qs [M, ldq / 128]
-                    // (y = h only when given; M ≥ 2048 on tile's store — gemm_epi_in_store)
+                    // (y = h only when given; M ≥ 2048 on tile's store, P1020 e8_mulq ≥ 256 — gemm_epi_in_store)
   kEpiActQ = 8,     // gate/up weight [gate n/2 ‖ up n/2]: bf16(act(gate, up)) (the model's gated activation, GemmHooks)
                     // quantized as the next GEMM's activation (G 128) into q [M, n/2] / qs; no y (seq's store only)
 };
@@ -141,6 +141,8 @@ struct GemmModel {
   bool e8_act_epi = true;   // P1011: kEpiActQ in seq's store
   bool e8_mid = true;       // P1012: 33 … 128 rows (dec's kernel, 32 / 64-row token tiles)
   bool e8_mid32 = true;     // P1013: mid from 17 rows (the shapes dec cannot stage)
+  bool e8_mulq = false;     // P1020: kEpiMulQ (y null) with e staged in shared memory, on tile's store from 256 rows
+  bool e8_eadd = false;     // P1021: kEpiAdd in tile's store with e staged in shared memory
 };
 GemmModel gemm_model();
 

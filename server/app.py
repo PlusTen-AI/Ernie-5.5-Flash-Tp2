@@ -1,6 +1,6 @@
 """OpenAI-compatible HTTP front (rank 0), shaped like vLLM's: /v1/models, /v1/chat/completions, /v1/completions,
 /health. Sampling: request value → generation_config default → OpenAI default (vLLM's priority). Streaming is SSE with
-reasoning_content / content / tool_calls deltas, opened by the role chunk when the first token is generated (vLLM's: with
+reasoning / content / tool_calls deltas, opened by the role chunk when the first token is generated (vLLM's: with
 the engine's first output — not before the prefill; a reply whose first tokens the parser hides still marks its first
 token); `stream_options.include_usage` adds a usage chunk (completion_tokens = every generated token: hidden ones and
 the end token too, as vLLM); usage carries prompt_tokens_details.cached_tokens (prefix reuse: the prompt tokens not read
@@ -599,8 +599,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
                         if r.t_sse is None:
                             r.t_sse = time.time()
                             timing(r)
-                        if show_reasoning:  # vLLM 0.32 names it `reasoning`; older clients read `reasoning_content`
-                            yield f"data: {json.dumps(chunk({'reasoning': v, 'reasoning_content': v}), ensure_ascii=False)}\n\n"
+                        if show_reasoning:  # vLLM's one output key (`reasoning_content` is an input name only)
+                            yield f"data: {json.dumps(chunk({'reasoning': v}), ensure_ascii=False)}\n\n"
                     elif kind == "content":
                         if r.t_sse is None:
                             r.t_sse = time.time()
@@ -637,7 +637,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
         if r.cancelled and fin != "stop":
             return err(499, "client closed request")
         rs = (reasoning or None) if show_reasoning else None
-        msg = {"role": "assistant", "content": content or (None if calls else ""), "reasoning": rs, "reasoning_content": rs}
+        msg = {"role": "assistant", "content": content or (None if calls else ""), "reasoning": rs}
         if calls:
             msg["tool_calls"], fin = calls, ("tool_calls" if fin == "stop" and tc != "named" else fin)
         if tc in ("required", "named"):

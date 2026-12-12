@@ -97,6 +97,12 @@ prefill_attn_fp8 = false
 # same bits for any chunk size); the prompt takes longer (smaller steps) and the replies' total wait stays about the
 # same, so 0 is the most throughput; set it for smoother streams.
 decode_chunk = 0
+# Prompts being read together share prefill calls: the prompt whose piece runs next takes along the others whose rest
+# fits in a chunk (fewest left first) — their fills in one call of several sequences, their last rows in one step that
+# gives each its first token — up to `chunk` rows (decode_chunk while others decode). Each prompt gets the pieces,
+# checkpoints and tokens it gets alone; several prompts arriving at once wait for one call instead of one each. Needs an
+# engine whose prompt rows have the same bits whatever rows share the step (docs/iface.md §1.3): the model turns it on.
+prefill_pack = false
 # KV pool: after a warm-up of the serving paths at start, the pool takes all the memory left on the node with less of
 # it, less memory_free_gib (kept for the system; MemAvailable counts — GB10's driver takes page cache back for CUDA
 # memory), at most kv_pool_gib (0 = no cap); every node takes the same. A request is placed when the pool holds its
@@ -129,6 +135,11 @@ memory_wait_seconds = 30
 # slot: the caches below it are shared, not read or stored again. 0 = none (every such prompt reads from 0).
 checkpoints = 128
 checkpoint_every = 8192
+# A planned checkpoint (the last message's start, 1,024 tokens before the end) that falls inside a prefill step is saved
+# by the engine inside that step (its optional fill_ckpt, at the largest point ≤ it its state allows) instead of ending
+# the step there — the same checkpoint bytes, one step fewer a prompt. false (or an engine without the call): the step
+# ends at the point. The model turns it on.
+checkpoint_inside = false
 # Measurement: wait for every prefill chunk and log one [prefill] line a request — the time to first token a cold
 # prompt of 8K / 32K / 128K / 256K / 512K / its own length would take (one long read gives the whole curve).
 # Costs a sync a chunk; off for serving.
@@ -162,8 +173,14 @@ draft = true
 # already holds (a file rewritten with an edit, code echoed back, a tool call quoting earlier text), the tokens that
 # followed that text there are verified in place of the drafter's — each verify row drawn as plain decoding draws it, so
 # the reply is the one it gets without copying; a wrong copy only costs rows. Rounds shared by several requests are
-# never copy rounds. false = drafter rounds only.
+# never copy rounds (but see copy_shared). false = drafter rounds only.
 copy = true
+# Copy drafts also in rounds shared by several requests (with copy; the engine's optional spec_round_copy — a model
+# turns it on in its serve.model.toml): each request whose reply repeats its history verifies its copied tokens in
+# that round in place of its drafts, the others their drafts — under the round's speculative acceptance (a copied
+# token as a one-token draft distribution), so greedy requests keep plain decoding's tokens and sampled ones its
+# distribution. A request's copy ≤ the engine's logit rows / the round's requests − 1 tokens. false = as before.
+copy_shared = false
 # Verify rows of a copy round at most: 2 … 64, within server/model.py VERIFY_ROWS (one sequence's rows in a verify
 # step); the engine keeps max(slots × (drafts + 1), this) logit rows.
 copy_rows = 64

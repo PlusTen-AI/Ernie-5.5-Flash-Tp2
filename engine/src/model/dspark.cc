@@ -244,6 +244,7 @@ struct Engine::Dsp {
   bf16* aux = nullptr;          // [maxK, 12288]
   uint8_t *xq = nullptr, *xs = nullptr;
   int *d_rows = nullptr, *d_pos = nullptr, *d_slot = nullptr;
+  int* d_zero = nullptr;  // [kDspCtx] zeros: server.checkpoint_inside's rows go to slot 0 of the buffer's draft ring
   // verify rollback
   DspRoll roll{};
   int* d_cross = nullptr;
@@ -291,7 +292,7 @@ void Engine::dsp_delete(Dsp* d) {
   gemm_free(d->fproj), gemm_free(d->ckv);
   lin_free(d->lm4);
   dfree(d->fnorm, d->head.fn, d->head.sb, d->norm, d->w1t, d->w2, d->cw, d->w2q, d->w2s, d->inv);
-  dfree(d->aux, d->xq, d->xs, d->d_rows, d->d_pos, d->d_slot);
+  dfree(d->aux, d->xq, d->xs, d->d_rows, d->d_pos, d->d_slot, d->d_zero);
   dfree(d->roll.ring, d->roll.state, d->roll.ape, d->roll.bk_ring, d->roll.bk_state, d->roll.stash);
   dfree(d->d_cross, d->d_info, d->qh, d->q2, d->qf, d->part, d->exch, d->exs, d->mcnt);
   dfree(d->prev, d->dtok, d->last, d->it, d->rseq, d->ridx, d->conf);
@@ -377,11 +378,14 @@ void Engine::dspark_init() {
   const int S = c_.slots;
   d.ring = cache_->state(k_dring_, 0).base;  // (the kind's 3 layers in one allocation: [3][slots][256][584])
   d.depth.assign(S, 4), d.gate.assign(S, 0.f);
-  d.maxK = std::min(c_.max_rows, kDspCtx * S);
+  // (each sequence's last kDspCtx rows; + kDspCtx: server.checkpoint_inside's rows of its point)
+  d.maxK = std::min(c_.max_rows, kDspCtx * (S + 1));
   d.aux = dmalloc<bf16>(size_t(d.maxK) * kDspAux);
   d.xq = dmalloc<uint8_t>(size_t(d.maxK) * kDspAux);
   d.xs = dmalloc<uint8_t>(size_t(d.maxK) * kDspAux / 32);
   d.d_rows = dmalloc<int>(d.maxK), d.d_pos = dmalloc<int>(d.maxK), d.d_slot = dmalloc<int>(d.maxK);
+  d.d_zero = dmalloc<int>(kDspCtx);
+  CUDA_CHECK(cudaMemsetAsync(d.d_zero, 0, kDspCtx * sizeof(int), s_));
   // rollback: HCA layers in step order
   const int maxr = c_.logit_rows;
   std::vector<uint8_t*> rings;
@@ -443,9 +447,19 @@ void Engine::dsp_step_begin(const std::vector<RowMeta>& meta, const std::vector<
   Dsp& d = *dsp_;
   const int B = int(slot.size()), M = int(meta.size());
   std::vector<int> rows, pos, sl;
-  for (int b = 0; b < B; b++)
-    for (int r = std::max(seq_start[b], seq_start[b + 1] - kDspCtx); r < seq_start[b + 1]; r++)
-      rows.push_back(r), pos.push_back(meta[r].pos), sl.push_back(slot[b]);
+  for (int b = 0; b < B; b++) {
+    // each sequence's last ≤ kDspCtx rows; server.checkpoint_inside (one sequence, its rows from 0): also the saved
+    // point's rows [ra, rb) ahead of them (ascending, each row once) — list indices [i0, i0 + nck) go to the buffer's
+    // draft ring, the ones in [s0, s1) (the saved rows before the last kDspCtx) not to the slot's
+    const int e0 = std::max(seq_start[b], seq_start[b + 1] - kDspCtx);
+    if (ci_.on) {
+      ci_.nck = ci_.rb - ci_.ra;
+      ci_.s0 = ci_.s1 = ci_.i0 = int(rows.size()) + std::max(0, ci_.ra - e0);
+      for (int r = ci_.ra; r < std::min(ci_.rb, e0); r++, ci_.s1++)
+        rows.push_back(r), pos.push_back(meta[r].pos), sl.push_back(slot[b]);
+    }
+    for (int r = e0; r < seq_start[b + 1]; r++) rows.push_back(r), pos.push_back(meta[r].pos), sl.push_back(slot[b]);
+  }
   d.K = int(rows.size());
   if (d.K > d.maxK) qlog::fail("dspark", "%d context rows > %d", d.K, d.maxK);
   ctx_rows_ = rows;
@@ -522,7 +536,17 @@ void Engine::dsp_context(int K) {
   mm({{&d.ckv, t3_, 3 * kHeadDim}}, b, K);
   for (int i = 0; i < kDspStages; i++)
     rmsnorm(t3_ + i * kHeadDim, 3 * kHeadDim, d.st[i]->h.kvn, K, kHeadDim, t4_ + i * kHeadDim, 3 * kHeadDim, s_);
-  dsp_ctx_rows(t4_, 3 * kHeadDim, d.d_pos, d.d_slot, K, d.inv, d.ring, c_.slots, s_);
+  if (!ci_.on) {
+    dsp_ctx_rows(t4_, 3 * kHeadDim, d.d_pos, d.d_slot, K, d.inv, d.ring, c_.slots, s_);
+    return;
+  }
+  // server.checkpoint_inside: the slot's rows but [s0, s1); the saved point's [i0, i0 + nck) into the buffer's draft
+  // ring (its 3 stage pages one after another: a ring of one slot)
+  const size_t ld = 3 * kHeadDim;
+  dsp_ctx_rows(t4_, int(ld), d.d_pos, d.d_slot, ci_.s0, d.inv, d.ring, c_.slots, s_);
+  dsp_ctx_rows(t4_ + ci_.s1 * ld, int(ld), d.d_pos + ci_.s1, d.d_slot + ci_.s1, K - ci_.s1, d.inv, d.ring, c_.slots, s_);
+  dsp_ctx_rows(t4_ + ci_.i0 * ld, int(ld), d.d_pos + ci_.i0, d.d_zero, ci_.nck, d.inv,
+               cache_->ckpt_state(ci_.id, k_dring_, 0), 1, s_);
 }
 
 // the draft's context ring [3][slots][256][584] as a state kind of the target's caches (declared whether or not the
@@ -938,7 +962,14 @@ std::vector<int> Engine::spec_lengths(const std::vector<SpecSeq*>& seqs) const {
     float p = 1.f;
     for (int j = 0; j < k[b]; j++) p *= j < int(q.conf.size()) ? sigm(q.conf[j]) : 1.f, E += p;
   }
-  if (jb.empty() || R > rcost_rmax_) return k;
+  if (jb.empty()) return k;
+  if (R > rcost_rmax_) {  // (rows the table does not reach — a shared round's copies: each sequence alone, B = 1's rule)
+    for (int b : jb) {
+      const SpecSeq& q = *seqs[b];
+      k[b] = std::min(verify_len(q, -1.f, &spec_cost_), n[b]);
+    }
+    return k;
+  }
   const float* ms = rcost_.data() + size_t(B - 1) * W;
   std::vector<float> p(jb.size(), 1.f);
   std::vector<int> nx(jb.size(), 0), pick;

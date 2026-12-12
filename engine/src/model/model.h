@@ -116,6 +116,12 @@ class Engine {
   size_t ckpt_need(long q) const { return cache_->ckpt_need(q); }
   size_t ckpt_chunks(int id) const { return cache_->ckpt_chunks(id); }
   size_t ckpt_held(int slot) const { return cache_->ckpt_held(slot); }
+  // server.checkpoint_inside (the binding's fill_ckpt): the next step — a prompt chunk of slot's sequence alone —
+  // also saves the slot's state at `at` rounded down to kRatio (a multiple of the HCA groups: no open compressor group
+  // or compressed row) into buffer id, when that point lies in its rows [p0, end); ckpt_inside_done() after it: the
+  // position saved, or −1 (buffer id empty). The bytes a chunk ending there leaves (ci_begin / ci_hca, dsp_step_begin).
+  void ckpt_inside(int slot, long at, int id) { ci_req_ = CiReq{slot, at, id}; }
+  long ckpt_inside_done() const { return ci_done_; }
 
   // ---- DSpark speculative decoding (model/dspark.cc) ---------------------------------------------------------------
   // dspark_init: load the draft (model.mtp.*; the tensor table must place them) and its state. From then on every step
@@ -191,6 +197,28 @@ class Engine {
   RowMeta* d_smeta_ = nullptr;
   std::vector<RowMeta> smeta_;  // (its host copy: kept until the upload ran — pinned-free async copy of a member)
   std::vector<int> hist_;
+  // server.checkpoint_inside (ckpt_inside): the request for the next step, and this step's save — ckpt_save at d before
+  // the step's kernels (the state pages as the step finds them), then the HCA window rows of positions [max(p0, d −
+  // 128), d) (step rows [ra, rb)) into the buffer's ring pages as each layer writes them (ci_hca: hca_post's ring store
+  // on the buffer's page) and, with DSpark, the draft's context rows of those positions into its draft ring
+  // (dsp_step_begin / dsp_context: list indices [i0, i0 + nck) to the buffer, [s0, s1) not to the slot's ring)
+  struct CiReq {
+    int slot = -1;
+    long at = 0;
+    int id = -1;
+  };
+  struct CiStep {
+    bool on = false;
+    int id = -1, ra = 0, rb = 0, i0 = 0, nck = 0, s0 = 0, s1 = 0;
+  };
+  CiReq ci_req_;
+  CiStep ci_;
+  long ci_done_ = -1;
+  RowMeta* d_cmeta_ = nullptr;   // the saved window rows' meta [kWindow] (slot 0: the buffer's one ring, pend d − 1)
+  std::vector<RowMeta> cmeta_;   // (its host copy: kept until the upload ran)
+  void ci_begin(const CiReq& q, const std::vector<int>& pos, const std::vector<int>& slot,
+                const std::vector<int>& seq_start, bool prefill);
+  void ci_hca(int il, const float* ape, int o, int n);
   std::unique_ptr<KvPool> pool_;  // P125 (null: off)
   std::unique_ptr<Caches> cache_;
   int k_mla_ = -1, k_idx_ = -1, k_comp_ = -1, k_ring_ = -1, k_cst_ = -1, k_dring_ = -1;
@@ -262,8 +290,17 @@ class Engine {
   // lanes without sequence parallel (P075 with P261 off). prog_sp_: the prefill lanes' table with P261 sp_resid (built
   // at load when P261 is on) — the replicated per-row work on this rank's half of each lane; P703 / P704 / P706 /
   // P4101 / P705 pick its ops at load. A step runs one plan of one table (step()).
-  Program prog_, prog_sp_;
+  Program prog_, prog_sp_, prog_spt_;  // prog_spt_: prog_sp_ with P4102's last layer (built with prog_sp_)
   bool sp_tab_ = false;          // prog_sp_ built
+  // P4102 last_trim: this step's first kept row k0 of the last layer (0: not trimmed; after the step, until prompt_lp
+  // finishes the layer: rows [0, k0) hold the residual / input / mHC coefficients before layer 42, on their owners)
+  int trim_k0_ = 0;
+  int* d_trow_ = nullptr;        // owners of the rows last_trim / trim_finish take from them [max_rows]
+  std::vector<int> trim_own_;    // (its host copy: kept until the upload ran)
+  void last_trim();              // the op of prog_spt_'s last layer (the step's lanes, SP state)
+  void trim_finish();            // prompt_lp: layer 42 for rows [0, trim_k0_) (the same calls as the base table's)
+  void trim_rows_in(int o, int n);  // rows [o, o + n) of R_ / inp_ / post_ / comb_ from their owners (d_trow_)
+  void layer_rows(int o, int n);    // the last layer's base-table calls (eager) on rows [o, o + n), both ranks
   bool sel_split_ = false;       // P4101 (prog_sp_): the DSA selection its own op, its records exchange the op's collective
   std::unique_ptr<PComm> pc_;
   Lanes lanes_;                  // this step's lanes (empty: one call)

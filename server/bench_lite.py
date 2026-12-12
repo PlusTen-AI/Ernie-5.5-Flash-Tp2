@@ -107,7 +107,7 @@ def stream(messages, max_tokens, seed, out, i):
         usage = ch.get("usage") or usage
         for c in ch.get("choices", []):
             d = c.get("delta", {})
-            piece = (d.get("reasoning_content") or "") + (d.get("content") or "")
+            piece = (d.get("reasoning") or "") + (d.get("content") or "")
             if piece and first is None:
                 first = time.time()
             txt += piece

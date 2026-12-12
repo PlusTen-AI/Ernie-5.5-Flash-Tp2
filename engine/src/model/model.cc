@@ -422,6 +422,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     sprt_ = u;  // + MR · 80 ≤ MR · 12288
   }
   d_own_ = dmalloc<int>(MR + c.logit_rows);
+  d_trow_ = dmalloc<int>(MR);  // P4102
   wts_ = dmalloc<float>(MR * 64);
   mw_ = dmalloc<float>(MR * kTopK);
   xq_ = dmalloc<uint8_t>(MR * 8192);
@@ -437,6 +438,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   d_moe_ids_ = dmalloc<int>(MR * kTopK);
   d_rows_ = dmalloc<int>(std::max(c.logit_rows, 1));
   d_meta_ = dmalloc<RowMeta>(MR);
+  d_cmeta_ = dmalloc<RowMeta>(kWindow);  // server.checkpoint_inside
   // the position split (attn_dsa_a): decode-kind steps up to dec_rows_ rows (verify / copy rounds ≤ logit_rows)
   d_smeta_ = dmalloc<RowMeta>(MR);
   d_cnt2_ = dmalloc<int>(2 * MR + 2);
@@ -485,7 +487,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
 // weights (P700 views are not owned), caches, activations, workspaces, taps, then the transports and the streams.
 Engine::~Engine() {
   if (s_) cudaStreamSynchronize(s_);
-  prog_.destroy(), prog_sp_.destroy();  // (their streams; before the comm and s_)
+  prog_.destroy(), prog_sp_.destroy(), prog_spt_.destroy();  // (their streams; before the comm and s_)
   comm_.reset();  // waits for its stream; RDMA proxy, QPs, pinned staging, NCCL
   dsp_.reset();
   for (auto& l : L_) {
@@ -518,7 +520,7 @@ Engine::~Engine() {
   dfree(R_, inp_, t1_, t2_, t3_, t4_, q_, o_, aout_, fout_);
   dfree(mix_, post_, comb_, ckv_, zp_, lgr_, part_, wts_, mw_);
   dfree(xq_, xs_, rows_, oq_, os_, qf4_, qs_);
-  dfree(d_ids_, d_list_, d_cnt_, d_moe_ids_, d_rows_, d_meta_);
+  dfree(d_ids_, d_list_, d_cnt_, d_moe_ids_, d_rows_, d_meta_, d_trow_, d_cmeta_);
   dfree(d_smeta_, d_cnt2_, dcand_, slab_, q576p_, lse_, lse_rx_);
   dfree(gws_.part, aws_, lg_half_, lg2_, lg_, sp_, hbuf_, cand_, cand2_);
   set_taps({});
@@ -771,6 +773,7 @@ void Engine::attn_hca_b(Layer& l, int il, const Span& ln) {
   if (patch::on(patch::hca_fuse)) {
     hca_post(ob, zp, h.V, meta, inv_hca_, at(rows_, o, kKvRowBytes), at(ckv_, o, 1024), h.ape, M, hc_[il], oq_, os_, s_);
     chk(s_, "hca_post", __LINE__);
+    ci_hca(il, h.ape, o, M);  // (server.checkpoint_inside)
   } else {
     hca_vha_out(ob, zp, h.V, meta, inv_hca_, M, oq_, os_, s_);
     chk(s_, "hca_vha_out", __LINE__);
@@ -1382,8 +1385,10 @@ void Engine::attn_own(Layer& l, int i, int k, bf16* g) {
   if (!l.dsa) {
     auto& h = l.h;
     const A2aW& p = a2h_.at(i);
-    if (!g)  // (P704: the op before ran them for every lane)
+    if (!g) {  // (P704: the op before ran them for every lane)
       hca_post_state(d_meta_ + lo, at(rows_, lo, kKvRowBytes), at(ckv_, lo, 1024), h.ape, lanes_.rows(k), hc_[i], s_);
+      ci_hca(i, h.ape, lo, lanes_.rows(k));  // (server.checkpoint_inside)
+    }
     chk(s_, "hca_post", __LINE__);
     const float* zp = at(zp_, o, size_t(kVhaRank) * kHeadDim);
     const bf16 *om = at(o_, o, 16384), *op = at(q_, o, 16384);  // o of this rank's heads · of the peer's (received)
@@ -1394,6 +1399,20 @@ void Engine::attn_own(Layer& l, int i, int k, bf16* g) {
     bf16 *t4m = t4_, *t4p = t4_ + size_t(M) * 4096, *pm = t2_;
     GemmAct am = gemm_aq(qm, sm, 4096), ap = gemm_aq(qp, sq, 4096);  // (wo_a's 4 row groups, as attn_hca_b)
     am.gx = ap.gx = long(M) * 4096, am.gs = ap.gs = long(M) * 32;
+    if (gemm_ops_ok(M) && gemm_epi_in_store(h.woa, M, kEpiMulQ, gws_) && gemm_epi_in_store(p.woa, M, kEpiMulQ, gws_)) {
+      // P1020 f8_mulq: z ⊙ gate quantized as o_proj's FP8 activation in each half's wo_a store (z not written; the
+      // gates first), the halves' activations side by side in xq_ / xs_
+      if (!g) attn_gate(l, i, me, g = t3_);
+      const bf16 *gm = g, *gp = g + size_t(M) * 4096;
+      uint8_t *q1 = xq_, *q2 = xq_ + size_t(M) * 4096, *s1 = xs_, *s2 = xs_ + size_t(M) * 32;
+      mm({{&h.woa, nullptr, 4096, kEpiMulQ, gm, 4096, q1, s1}}, am, M);
+      mm({{&p.woa, nullptr, 4096, kEpiMulQ, gp, 4096, q2, s2}}, ap, M);
+      chk(s_, "f8_forward", __LINE__);
+      mm({{&h.oproj, pm, kHidden}}, gemm_aq(q1, s1, 4096), M);
+      mm({{&p.oproj, aout, kHidden, kEpiAdd, pm, kHidden}}, gemm_aq(q2, s2, 4096), M);
+      chk(s_, "f8_forward", __LINE__);
+      return;
+    }
     mm({{&h.woa, t4m, 4096}}, am, M);
     mm({{&p.woa, t4p, 4096}}, ap, M);
     chk(s_, "f8_forward", __LINE__);
@@ -1455,6 +1474,88 @@ void Engine::sp_rows(void* buf, long ld, int w, const int* own, int n) {
   comm_->all_gather_rows(&pc, 1, n, s_);
   pick_rows(q_, 2L * w, w, own, n, buf, ld, s_);
   chk(s_, "comm_->all_gather_rows", __LINE__);
+}
+
+// ---- P4102 last_trim: the last layer for the rows read after the step -------------------------------------------
+// After a prompt chunk only the logit rows (the head) and the draft's context rows (dsp.aux of layer 42, dsp.ctx) of
+// the last layer's output are read — prompt_lp too, but it finishes the rest first (trim_finish). So prog_spt_'s last
+// layer is the SP front (q_a ‖ kv_a and the indexer's k ‖ weights of this rank's rows, gathered by the frame — the
+// bytes the base table's attention reads) and last_trim: every row's KV from those bytes (kv_a_layernorm → MLA rows,
+// the indexer's K rows: the kernels attn_dsa_a runs on them, P1005's side norm = rmsnorm's bits), then the whole layer
+// for the kept rows [k0, M) only, as the base table runs it (layer_rows: eager, every call on both ranks, the inputs
+// taken from their owners first). Rows below k0 keep the residual, the input and the mHC coefficients the layer reads.
+void Engine::last_trim() {
+  Layer& l = *L_[kLayers - 1];
+  auto& d = l.d;
+  const int id = int(dc_.size()) - 1, k0 = trim_k0_;
+  for (int k = 0; k < lanes_.n(); k++) {  // (lane by lane: attn_dsa_a's calls)
+    const int a = lanes_.off(k), n = std::min(lanes_.off(k + 1), k0) - a;
+    if (n <= 0) break;
+    const bf16* t1 = at(spq_, a, 1600);
+    bf16* t4 = at(t4_, a, kKvLora);
+    rmsnorm(t1 + kQLora, 1600, d.kvan, n, kKvLora, t4, kKvLora, s_);
+    chk(s_, "rmsnorm", __LINE__);
+    dsa_mla_rows(t4, kKvLora, t1 + 1536, 1600, d_meta_ + a, inv_dsa_, n, dc_[id], s_);
+    chk(s_, "dsa_mla_rows", __LINE__);
+    dsa_idx_prep(at(aout_, a, 192), nullptr, d.knw, d.knb, d_meta_ + a, inv_dsa_, n, dc_[id], nullptr, nullptr,
+                 at(wts_, a, 64), s_, 16384, true);
+    chk(s_, "dsa_idx_prep", __LINE__);
+  }
+  trim_rows_in(k0, M_ - k0);
+  layer_rows(k0, M_ - k0);
+}
+
+void Engine::trim_rows_in(int o, int n) {
+  const int step = std::max(1, c_.max_rows / 2);  // (sp_rows: q_ holds [rows][2][32 KiB] for max_rows / 2 rows)
+  for (int a = o; a < o + n; a += step) {
+    const int m = std::min(step, o + n - a);
+    trim_own_.resize(m);
+    for (int i = 0; i < m; i++) trim_own_[i] = owner(a + i);
+    CUDA_CHECK(cudaMemcpyAsync(d_trow_, trim_own_.data(), size_t(m) * 4, cudaMemcpyHostToDevice, s_));
+    sp_rows(at(R_, a, kHcDim), kHcDim * 2, kHcDim * 2, d_trow_, m);
+    sp_rows(at(inp_, a, kHidden), kHidden * 2, kHidden * 2, d_trow_, m);
+    sp_rows(at(post_, a, 4), 16, 16, d_trow_, m);
+    sp_rows(at(comb_, a, 16), 64, 64, d_trow_, m);
+  }
+}
+
+// the base table's ops of the last layer (dsa_moe: dsa.a, dsa.b, mhc.attn, moe.a, moe.b, mhc.ffn, dsp.aux) on rows
+// [o, o + n) as its eager plan runs them, each op's all-reduce after it (n ≤ kMaxAttn)
+void Engine::layer_rows(int o, int n) {
+  Layer& l = *L_[kLayers - 1];
+  const int id = int(dc_.size()) - 1;
+  const Span sp = span(o, n);
+  attn_dsa_a(l, id, sp, false, false, 0, false);
+  comm_->all_reduce_f32(at(zp_, o, size_t(kVhaRank) * kMlaV), size_t(n) * kVhaRank * kMlaV, s_);
+  chk(s_, "comm_->all_reduce_f32", __LINE__);
+  attn_dsa_b(l, id, sp);
+  comm_->all_reduce_bf16(at(aout_, o, kHidden), size_t(n) * kHidden, s_);
+  chk(s_, "comm_->all_reduce_bf16", __LINE__);
+  mhc_rows(&l.hf, aout_, o, n);
+  chk(s_, "mhc_post_pre attn", __LINE__);
+  ffn_a(l, sp);
+  if (dsp_ && trim_k0_) dsp_count(kLayers - 1, n);  // (in the step only)
+  comm_->all_reduce_bf16(at(reinterpret_cast<bf16*>(part_), o, 6144), size_t(n) * 6144, s_);
+  chk(s_, "comm_->all_reduce_bf16", __LINE__);
+  ffn_b(l, sp, false);
+  mhc_rows(nullptr, fout_, o, n);
+  chk(s_, "mhc_post_pre ffn", __LINE__);
+  if (dsp_) dsp_aux_rows(kLayers - 1, o, n, s_);
+}
+
+// prompt_lp after a trimmed step: layer 42 for rows [0, k0) — the same calls lane by lane (the KV rows written again
+// with the same bytes), the prefill kernels as in the step; then every row's final residual is there (on both ranks)
+void Engine::trim_finish() {
+  if (!trim_k0_) return;
+  const StepScope kind(true);
+  const int k0 = trim_k0_;
+  trim_k0_ = 0;
+  for (int k = 0; k < lanes_.n(); k++) {
+    const int a = lanes_.off(k), n = std::min(lanes_.off(k + 1), k0) - a;
+    if (n <= 0) break;
+    trim_rows_in(a, n);
+    layer_rows(a, n);
+  }
 }
 
 // mHC: the post of a sublayer's output + the next sublayer's pre (next null: the last post) on rows [o, o + n)
@@ -1525,6 +1626,8 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
                           const std::vector<int>& seq_start, bool all_logits, const std::vector<int>& rows,
                           bool gather, bool prefill) {
   chk_begin(s_);
+  const CiReq ciq = ci_req_;  // (server.checkpoint_inside: this step's only — a throw below leaves none pending)
+  ci_req_ = CiReq{}, ci_ = CiStep{}, ci_done_ = -1;
   const int M = int(ids.size()), B = int(slot.size());
   if (M < 1 || M > c_.max_rows || int(pos.size()) != M || int(seq_start.size()) != B + 1 || seq_start[B] != M)
     qlog::fail("step", "bad step shape (M %d, B %d)", M, B);
@@ -1549,6 +1652,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     for (int b = 0; b < B; b++) end[b] = long(pos[seq_start[b + 1] - 1]) + 1;
     cache_->reserve(slot, end, s_);
   }
+  if (ciq.id >= 0) ci_begin(ciq, pos, slot, seq_start, prefill);  // (before the drafter's context rows: its rows too)
   std::vector<int> lrows;
   if (!rows.empty()) {
     if (int(rows.size()) > c_.logit_rows) qlog::fail("step", "%zu logit rows > %d", rows.size(), c_.logit_rows);
@@ -1601,16 +1705,64 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     if (verify_ && lanes) qlog::fail("step", "a verify step of %d rows in lanes", M);
     dsp_step_begin(meta, slot, seq_start);
   }
+  // P4102 last_trim (a prompt chunk of one sequence in SP lanes): after the step only the logit rows and the draft's
+  // context rows of the last layer's output are read (the head, dsp.ctx; prompt_lp: trim_finish) — the last layer
+  // runs in full for rows [k0, M) only (prog_spt_, last_trim), when they fit one attention call
+  trim_k0_ = 0;
+  if (sp && prefill && B == 1 && patch::on(patch::last_trim)) {
+    int k0 = M;
+    for (int r : lrows) k0 = std::min(k0, r);
+    if (dsp_)
+      for (int r : ctx_rows_) k0 = std::min(k0, r);
+    if (k0 > 0 && M - k0 <= kMaxAttn) trim_k0_ = k0;
+  }
   last_rows_ = R;  // (the head op's rows)
-  Program& P = sp ? prog_sp_ : prog_;
+  Program& P = sp ? (trim_k0_ ? prog_spt_ : prog_sp_) : prog_;
   PMode m;
   m.lanes = lanes ? &lanes_ : nullptr, m.sp = sp;
   P.run(P.plan(M, m), nullptr, {}, 0);
   if (gather) logits_gather(R);  // else (P800) the caller samples from the halves' records, or calls gather_logits()
   chk(s_, "logits", __LINE__);
   sp_on_ = zr_on_ = false;
+  ci_.on = false;
   for (int b = 0; b < B; b++) hist_[slot[b]] += seq_start[b + 1] - seq_start[b];
   return gather ? lg_ : lg_half_;
+}
+
+// server.checkpoint_inside: this step's save (model.h CiStep). Refused — buffer q.id emptied — unless the step is a
+// prompt chunk of q.slot's sequence alone with P2201's fused HCA post (its ring stores: ci_hca) and P146, and d (q.at
+// rounded down to kRatio) lies in its rows' positions [p0, end) (d = p0: the state as the step finds it)
+void Engine::ci_begin(const CiReq& q, const std::vector<int>& pos, const std::vector<int>& slot,
+                      const std::vector<int>& seq_start, bool prefill) {
+  const long d = q.at - q.at % kRatio;
+  const bool one = slot.size() == 1 && slot[0] == q.slot;
+  const long p0 = one ? pos[0] : 0, end = one ? long(pos[seq_start[1] - 1]) + 1 : 0;
+  if (!(one && prefill && patch::on(patch::hca_fuse) && cache_->ckpt_on() && d >= std::max(1L, p0) && d < end) ||
+      !cache_->ckpt_save(q.slot, q.id, d, s_)) {
+    cache_->ckpt_drop(q.id);
+    return;
+  }
+  ci_done_ = d;
+  const long a = std::max(p0, d - kWindow);
+  if (a == d) return;  // (d = p0: nothing of this step in it)
+  ci_.on = true, ci_.id = q.id, ci_.ra = int(a - p0), ci_.rb = int(d - p0);
+  cmeta_.resize(size_t(d - a));
+  for (long p = a; p < d; p++) cmeta_[size_t(p - a)] = RowMeta{int(p), 0, 0, int(p0), int(d - 1)};
+  CUDA_CHECK(cudaMemcpyAsync(d_cmeta_, cmeta_.data(), cmeta_.size() * sizeof(RowMeta), cudaMemcpyHostToDevice, s_));
+}
+
+// server.checkpoint_inside: HCA layer il's window rows of the saved positions among step rows [o, o + n) — written by
+// the layer's hca_pre (rows_, ckv_), stored by hca_post's own ring store into the buffer's ring page as into a slot's
+// ring of a chunk ending at d (meta: slot 0, pend d − 1 — positions < d: no state writes)
+void Engine::ci_hca(int il, const float* ape, int o, int n) {
+  if (!ci_.on) return;
+  const int a = std::max(o, ci_.ra), b = std::min(o + n, ci_.rb);
+  if (a >= b) return;
+  HcaCache c = hc_[il];
+  c.ring = cache_->ckpt_state(ci_.id, k_ring_, il);
+  c.state = reinterpret_cast<float*>(cache_->ckpt_state(ci_.id, k_cst_, il));
+  hca_post_state(d_cmeta_ + (a - ci_.ra), at(rows_, a, kKvRowBytes), at(ckv_, a, 1024), ape, b - a, c, s_);
+  chk(s_, "ckpt inside", __LINE__);
 }
 
 // the head (layer kLayers' post op): the logit rows' contraction of the 4 streams (SP: each row as its owner has it),

@@ -418,6 +418,21 @@ bool Caches::ckpt_save(int slot, int id, long q, cudaStream_t s) {
   return true;
 }
 
+uint8_t* Caches::ckpt_state(int id, int kind, int layer) const {  // (move()'s layout at the buffer's position)
+  const Ck& e = ck_.at(id);
+  const Kind& t = k_.at(kind);
+  if (e.pos < 0 || e.id < 0 || !t.state || layer < 0 || layer >= t.layers) return nullptr;
+  size_t o = 0;
+  for (int j = 0; j < int(k_.size()); j++) {
+    const Kind& k = k_[j];
+    if (j == kind) return static_cast<uint8_t*>(pool_->ptr(e.id)) + o + size_t(layer) * k.row;
+    if (k.state) o += size_t(k.layers) * k.row;
+    else if (k.ring) o += size_t(k.layers) * ring_rows_bytes(k, e.pos);
+    else if (k.ratio > 1 && e.pos % k.ratio) o += size_t(k.layers) * open_bytes(k);
+  }
+  return nullptr;
+}
+
 void Caches::span(const Kind& k, long q, size_t& lo, size_t& hi) const {
   const long e0 = q / k.ratio, e1 = (q + k.ratio - 1) / k.ratio;  // the first entry a write at ≥ q touches; entries < q
   if (!k.page_rows) {

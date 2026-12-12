@@ -26,6 +26,12 @@ image = "ernie55-plus"
 
 [server]
 checkpoints = 32
+# prompts read together share prefill calls (serve.toml server.prefill_pack): the engine's prompt rows have the same
+# bits whatever rows share the step (the prefill rule P2014; checked packed vs alone 12-13)
+prefill_pack = true
+# a planned checkpoint inside a prefill step is saved inside it (serve.toml server.checkpoint_inside; the binding's
+# fill_ckpt, at a multiple of 128 — the HCA groups) instead of ending the step there
+checkpoint_inside = true
 
 [decode]
 drafts = 7              # draft tokens a round (the DSpark block), 1 … 15 (the engine keeps slots × (drafts + 1) logit rows)
@@ -37,6 +43,9 @@ drafts = 7              # draft tokens a round (the DSpark block), 1 … 15 (the
 #          ≥ gate; gate 0 = every draft
 verify = "cost"
 gate = 0.3
+# copy drafts in rounds of several requests too (serve.toml decode.copy_shared; the binding's spec_round_copy): on — a
+# file rewrite at 4 at once 256 → 405 tok/s; prose c4 134.5 against the logged 137.5 (12-13)
+copy_shared = true
 
 [thinking]
 # Reasoning efforts are the chat template's: low, medium, high (high when the request names none; minimal → low, xhigh
