@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.4.12 — 2026-12-12
+- common: latent prompt kernel form without bulk async copies (patch 2034, default off); server_check's loop line judged by the loop guard's own rule; conc_prof --replies
+- image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.11 — 2026-12-11
 - common: ring collectives (second channel, nap form of large calls), block-drafter library additions, wavefront lanes, op and collective trace points with timeline tools, build-lock takeover — all default off
 - image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

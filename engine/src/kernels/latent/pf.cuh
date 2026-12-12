@@ -15,6 +15,11 @@
 // on the tensor cores, a producer warp bringing key rows by TMA bulk copies (L2 evict_last) into 4 tile buffers
 // (full / empty mbarriers), FP8 rows (Pol::kFp8) expanded in place by two expander warps (ready mbarriers); the list
 // compacted at the start by all threads. QK warp = dims quarter × 16 keys × 16 heads, K / V fragments two steps ahead.
+// CPA (the third template argument; P2034 lat_pf_cpa at the engine's launch site, default false = the form above): the
+// producer brings a key row as 16-byte cp.async pieces (two lanes a row — lane l the even, lane l + 16 the odd pieces
+// of row l & 15 —, L2 evict_last) and every producer lane's copies arrive on the tile's full mbarrier (count 32)
+// instead of one TMA bulk copy a row: the same bytes in the same slots before any consumer reads them — the same
+// bits. Why: on sm_121 the bulk copy is a driver routine (dev.cuh cp_async16_hint), this form links none.
 //
 // The policy: dec.cuh's (Params, Row, Exp, kQk, kKeyPad, kFp8, kRowBytes, kScale, row, pairs, key, q, expand) and
 //   bool listed(P)                         the row's keys are a list (compacted) — else the policy's window
@@ -50,8 +55,8 @@ struct Smem {
 };
 }  // namespace pf
 
-// grid (row, 32-head pair) row-major; pf::threads<Pol>() threads
-template <class Pol, bool XP>
+// grid (row, 32-head pair) row-major; pf::threads<Pol>() threads. CPA: key rows by cp.async pieces (the head comment)
+template <class Pol, bool XP, bool CPA = false>
 __global__ void __launch_bounds__(pf::threads<Pol>(), 1) k_pf(typename Pol::Params P) {
   using namespace pf;
   using E = typename Pol::Exp;
@@ -65,7 +70,7 @@ __global__ void __launch_bounds__(pf::threads<Pol>(), 1) k_pf(typename Pol::Para
   if (tid == 0) {
 #pragma unroll
     for (int b = 0; b < NB; b++) {
-      mb_init(&S.full[b], 1), mb_init(&S.empty[b], 8);
+      mb_init(&S.full[b], CPA ? 32 : 1), mb_init(&S.empty[b], 8);  // (CPA: the 32 producer lanes' async arrives)
       if constexpr (Pol::kFp8) mb_init(&S.ready[b], 64);
     }
     mb_fence_init();
@@ -132,17 +137,34 @@ __global__ void __launch_bounds__(pf::threads<Pol>(), 1) k_pf(typename Pol::Para
           const int kk = n + i / (Pol::kQk / 8), part = i % (Pol::kQk / 8);
           *reinterpret_cast<uint4*>(&S.k[b][kk][part * 8]) = make_uint4(0, 0, 0, 0);
         }
-        fence_async_smem();
+        if constexpr (!CPA) fence_async_smem();
       }
       __syncwarp();
-      if (lane == 0) {
-        S.n[b] = n;
-        mb_expect(&S.full[b], uint32_t(n) * RB);
+      if constexpr (CPA) {  // row kk = lane & 15 by lanes kk (even 16-byte pieces) and kk + 16 (odd), then the arrives
+        constexpr int NP = RB / 16;
+        (void)code;
+        static_assert(RB % 16 == 0 && (kRS * 2) % 16 == 0, "key rows in 16-byte pieces at 16-byte slot offsets");
+        if (lane == 0) S.n[b] = n;
+        const int kk = lane & 15, odd = lane >> 4;
+        if (kk < n) {
+          const uint8_t* src =
+              static_cast<const uint8_t*>(Pol::key(P, rw, listed ? S.key[e + kk] : st + e + kk)) + 16 * odd;
+          uint8_t* dst = reinterpret_cast<uint8_t*>(&S.k[b][kk][0]) + (Pol::kFp8 ? kRS * 2 - RB : 0) + 16 * odd;
+#pragma unroll
+          for (int j = 0; 2 * j < NP; j++)
+            if (2 * j + odd < NP) cp_async16_hint(dst + 32 * j, src + 32 * j, pol);
+        }
+        cp_arrive(&S.full[b]);
+      } else {
+        if (lane == 0) {
+          S.n[b] = n;
+          mb_expect(&S.full[b], uint32_t(n) * RB);
+        }
+        __syncwarp();
+        if (lane < n)
+          bulk_row<RB>(reinterpret_cast<uint8_t*>(&S.k[b][lane][0]) + (Pol::kFp8 ? kRS * 2 - RB : 0),
+                       Pol::key(P, rw, code), &S.full[b], pol);
       }
-      __syncwarp();
-      if (lane < n)
-        bulk_row<RB>(reinterpret_cast<uint8_t*>(&S.k[b][lane][0]) + (Pol::kFp8 ? kRS * 2 - RB : 0),
-                     Pol::key(P, rw, code), &S.full[b], pol);
       if (n == 0) return;
     }
   }

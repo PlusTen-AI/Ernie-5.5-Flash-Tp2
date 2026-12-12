@@ -15,6 +15,7 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
             none and THINK_OFF (MODEL: server/model.py, the template's own off forms) ·
             on by reasoning_effort low / medium / max and none named (reasoning tokens shown: low / medium carry the
             server's budgets) · a bad effort → 400 · include_reasoning false · thinking budgets · a loop prompt
+            (fails when the reasoning holds an exact repeat the server's loop guard is meant to close)
   media     (MODEL: only when the model takes images / video, server/model.py MEDIA) test media made here, sent as data: URLs: a 448×224
             PNG with a code to read · a second image with another code, the same question → its own code, the first
             image's rows not reused · a 6 s clip (224×224, 2 fps) showing three digits in turn → the digits in order
@@ -400,6 +401,22 @@ def tools():
 
 
 # ---- thinking -----------------------------------------------------------------------------------------------------
+LOOP_SPAN, LOOP_PERIOD = 256, 8  # the server's loop guard (server/scheduler.py: the same two numbers)
+
+
+def repeat_run(ids):
+    """(tokens, period) of the longest stretch of ids that repeats a pattern of at most LOOP_PERIOD tokens exactly (a
+    stretch of n tokens with period p: its n − p pairs p apart are all equal); (0, 0): none."""
+    best = (0, 0)
+    for p in range(1, LOOP_PERIOD + 1):
+        run = 0
+        for i in range(p, len(ids)):
+            run = run + 1 if ids[i] == ids[i - p] else 0
+            if run and run + p > best[0]:
+                best = (run + p, p)
+    return best
+
+
 def thinking():
     def think(content, **kw):
         """A request with only what the case names (no effort named: the template's default)."""
@@ -446,9 +463,24 @@ def thinking():
             "nothing else, then answer: what colour is a banana?")
     c, j, m = think(loop, max_tokens=3000, temperature=0)
     r = m.get("reasoning_content") or ""
-    say(c == 200, "loop", f"reasoning {len(r)} chars ({r.count('banana')} × banana) · content "
-                          f"{(m.get('content') or '')[:60]!r} · out {j.get('usage', {}).get('completion_tokens')} "
-                          "tokens (see the server's req line: thinking closed (loop)?)")
+    # the guard's own rule on the reply (server/scheduler.py LOOP_SPAN, LOOP_PERIOD: the last 256 thinking tokens repeat
+    # a pattern of ≤ 8 tokens → </think> in place of the 256th): a reasoning that holds a longer exact repeat was not
+    # closed (the text is tokenised again here: LOOP_PERIOD tokens of slack). A repetition that is not exact (counted
+    # lines of the word, a longer pattern) is no loop by that rule — the line shows it (longest exact repeat, how the
+    # reasoning ends) and the case passes.
+    c2, j2 = call("/tokenize", {"prompt": r}) if c == 200 and r else (200, {})
+    n, p = repeat_run(j2.get("tokens") or [])
+    rt = ((j.get("usage") or {}).get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+    say(c == 200 and c2 == 200 and n < LOOP_SPAN + LOOP_PERIOD, "loop",
+        f"reasoning {len(r)} chars ({r.count('banana')} × banana, {rt} tokens) · longest exact repeat {n} tokens"
+        + (f" (period {p})" if n else "")
+        + (f" — the guard closes at {LOOP_SPAN}: not closed" if n >= LOOP_SPAN + LOOP_PERIOD else
+           " — not exact: no loop by the guard's rule" if r.count("banana") >= LOOP_SPAN + 64 else "")
+        + (f" · tokenize {c2}" if c2 != 200 else "")
+        + (f" · reasoning ends {r[-60:]!r}" if r.count("banana") >= 50 else "")
+        + f" · content {(m.get('content') or '')[:60]!r} · out {j.get('usage', {}).get('completion_tokens')} tokens"
+        + f" · finish {j['choices'][0]['finish_reason'] if c == 200 else c}"
+        + " (see the server's req line: thinking closed (loop)?)")
 
 
 # ---- media --------------------------------------------------------------------------------------------------------

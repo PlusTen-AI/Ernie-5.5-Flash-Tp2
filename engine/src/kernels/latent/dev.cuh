@@ -96,6 +96,14 @@ __device__ __forceinline__ void bulk_row(void* dst, const void* src, uint64_t* b
                ::"r"(sm(dst)), "l"(src), "n"(BYTES), "r"(sm(bar)), "l"(pol)
                : "memory");
 }
+// 16 B global → shared by cp.async with an L2 policy (pol_last): the piece-wise form of bulk_row — a thread's pieces
+// complete on an mbarrier through cp_arrive (count = the arriving threads). No driver routine: on sm_121 the bulk copy
+// above is linked as __cuda_syscall_cp_async_bulk_unicast, and the first launch of a kernel that has it raises the
+// context's per-thread stack limit to 15,984 B (device memory: stack × SMs × threads an SM — 1.1 GiB on GB10)
+__device__ __forceinline__ void cp_async16_hint(void* smem, const void* gmem, uint64_t pol) {
+  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(sm(smem)), "l"(gmem), "l"(pol)
+               : "memory");
+}
 // after generic-proxy writes to shared memory that a later bulk copy / async-proxy read must see
 __device__ __forceinline__ void fence_async_smem() { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
 

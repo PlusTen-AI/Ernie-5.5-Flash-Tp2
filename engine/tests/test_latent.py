@@ -13,6 +13,14 @@ one line a path, `same` or `DIFF` and the two modules' ms (median of 20 calls af
          (bf16 / FP8 cache), the defaults on FP8 (P2017 + fold, P2028), mla_merge (bf16 / fp32 partials), mla_merge_v
   ERNIE  hca_attn and dsa_attn base paths (the flat skeleton: final with the sink, f32 partial, o + lse partial)
   HY4    attn_core P2026 / P2025 (DSA partial, SWA final + exact_p; P2022 as well: the library's fold / final), merge2
+  GLM-5.3 (full)  mla_attn kPrefill with bf16 Q / P (pf.cuh k_pf: prompt rows at positions < 2048) at the engine's call
+         shapes — the gathered form (16 heads, every key) in 1024-row lanes of a 4096-row chunk, a 64-row prompt and a
+         run that ends at 2048; the split form (64 heads, this rank's pages: ranks 0 and 1 of 4, records)
+
+  python3 engine/tests/test_latent.py --patch <name> [--build]        one build of this tree; every path with the
+patch off, then on, in the same module (`same` = the patch is bitwise its base; ms off / on) — a library form an engine
+switches by a patch (P2034 lat_pf_cpa: k_pf's key rows by cp.async pieces instead of bulk copies). --build: compile
+only (no GPU work).
 """
 import argparse
 import contextlib
@@ -30,20 +38,27 @@ sys.path.insert(0, HERE)
 import ext  # noqa: E402  (this tree's build flags and names)
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--old", required=True, help="the engine's tree before (an export)")
+ap.add_argument("--old", help="the engine's tree before (an export)")
 ap.add_argument("--new", default=os.path.dirname(os.path.dirname(HERE)), help="the tree after (default: this one)")
 ap.add_argument("--reps", type=int, default=20)
+ap.add_argument("--patch", help="instead of --old: this tree once, every path with this patch off, then on")
+ap.add_argument("--build", action="store_true", help="compile only (no GPU work)")
 a = ap.parse_args()
+if bool(a.old) == bool(a.patch):
+    raise SystemExit("one of --old <tree> / --patch <name>")
 
 SOURCES = {
     "glm": ["src/kernels/mla/mla.cu", "src/model/patches.cc"],
     "ernie": ["src/kernels/attn/hca.cu", "src/kernels/attn/dsa.cu", "src/model/patches.cc"],
     "hy4": ["src/kernels/attn/attn.cu", "src/model/patches.cc"],
+    "glm53": ["src/kernels/mla/mla.cu", "src/model/patches.cc"],
 }
 
 
 def engine_of(tree):
     s = os.path.join(tree, "engine", "src", "kernels")
+    if os.path.exists(os.path.join(s, "mla", "q8g16.cuh")):
+        return "glm53"
     if os.path.exists(os.path.join(s, "mla", "mla.h")):
         return "glm"
     if os.path.exists(os.path.join(s, "attn", "dsa.h")):
@@ -74,10 +89,18 @@ def build(tree, tag, eng):
 
 
 eng = engine_of(a.new)
-if engine_of(a.old) != eng:
-    raise SystemExit("--old and --new are different engines")
-OLD, NEW = build(a.old, "old", eng), build(a.new, "new", eng)
-print(f"[latent] {eng}: built {OLD.__name__} ({a.old}) and {NEW.__name__} ({a.new})")
+if a.patch:  # one module: the "old" side is the patch off, the "new" side the patch on
+    OLD = NEW = build(a.new, "new", eng)
+    SIDES, TAGS = ((NEW, False), (NEW, True)), ("off", "on")
+    print(f"[latent] {eng}: built {NEW.__name__} ({a.new}); patch {a.patch} off / on")
+else:
+    if engine_of(a.old) != eng:
+        raise SystemExit("--old and --new are different engines")
+    OLD, NEW = build(a.old, "old", eng), build(a.new, "new", eng)
+    SIDES, TAGS = ((OLD, None), (NEW, None)), ("old", "new")
+    print(f"[latent] {eng}: built {OLD.__name__} ({a.old}) and {NEW.__name__} ({a.new})")
+if a.build:
+    sys.exit(0)
 dev = "cuda"
 g = torch.Generator(device=dev).manual_seed(20261202)
 torch.manual_seed(20261202)
@@ -115,18 +138,22 @@ def ms(fn):
 
 def case(name, outs, call):
     """outs: the output tensors (filled with a sentinel before each module's call); call(mod) runs the path."""
-    res = []
-    for mod in (OLD, NEW):
+    res, ts = [], []
+    for mod, on in SIDES:
+        if on is not None:
+            mod.patch(a.patch, on)
         for t in outs:
             t.view(torch.uint8).fill_(0xA5)
         call(mod)
         torch.cuda.synchronize()
         res.append([t.clone() for t in outs])
+        if on is not None:  # (one module: its ms while the patch is in this state)
+            ts.append(ms(lambda: call(mod)))
     same = all(torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for x, y in zip(*res))
     nan = any(torch.isnan(x.float()).any().item() for x in res[1] if x.is_floating_point())
-    t_old, t_new = ms(lambda: call(OLD)), ms(lambda: call(NEW))
+    t_old, t_new = ts if ts else (ms(lambda: call(OLD)), ms(lambda: call(NEW)))
     print(f"[latent] {name:<44} {'same' if same else 'DIFF'}{' (NaN in output)' if nan else ''}  "
-          f"old {t_old:.4f} ms  new {t_new:.4f} ms ({(t_new / t_old - 1) * 100:+.1f} %)")
+          f"{TAGS[0]} {t_old:.4f} ms  {TAGS[1]} {t_new:.4f} ms ({(t_new / t_old - 1) * 100:+.1f} %)")
     if not same:
         bad.append(name)
 
@@ -295,6 +322,49 @@ elif eng == "hy4":
     sink = randn(16, dtype=torch.float32)
     o, o32 = torch.empty(M, 16, 512, dtype=torch.bfloat16, device=dev), torch.empty(M, 16, 512, device=dev)
     case(f"attn_merge2 M{M}", [o, o32], lambda m: m.merge2(P(pa), P(pb), P(sink), M, P(o), P(o32)))
+
+# ---------------------------------------------------------------------------------------------------------------------
+elif eng == "glm53":
+    ROW, PAGE, LD, LAT, QK, REC = 656, 256, 2048, 512, 576, 16448
+    SLOTS, CTX, PF, QBF = 2, 4096, 1, 0
+    PAGES = CTX // PAGE
+    rows = torch.zeros(SLOTS * PAGES, PAGE, ROW, dtype=torch.uint8, device=dev)  # [512 e4m3][4 fp32 pow2][64 bf16]
+    n = SLOTS * CTX
+    rows.view(n, ROW)[:, :512] = e4m3(n * 512).view(n, 512)
+    sc = torch.pow(2.0, torch.randint(-9, -3, (n, 4), device=dev, generator=g).float())
+    rows.view(n, ROW)[:, 512:528] = sc.view(torch.uint8).view(n, 16)
+    rows.view(n, ROW)[:, 528:] = randn(n, 64).view(torch.uint8).view(n, 128)
+    perm = torch.randperm(SLOTS * PAGES, device=dev, generator=g).view(SLOTS, PAGES)  # pages in a random order
+    full = (rows.data_ptr() + perm.long() * PAGE * ROW).contiguous()
+
+    def table(split, rank):  # the table a rank sees: its own pages (page % split == rank), 0 elsewhere
+        own = (torch.arange(PAGES, device=dev) % split == rank)[None]
+        return torch.where(own, full, torch.zeros_like(full)).contiguous()
+
+    ws = torch.zeros(NEW.ws_bytes(), dtype=torch.uint8, device=dev)
+    # (form, slot, first position, rows): prompt rows at positions < 2048 list every earlier token and themselves
+    for form, slot, p0, M in (("gathered", 0, 0, 1024), ("gathered", 0, 1024, 1024), ("gathered", 1, 0, 64),
+                              ("gathered", 1, 1947, 101), ("split r0", 0, 0, 1024), ("split r1", 0, 0, 1024),
+                              ("split r0", 1, 1024, 1024)):
+        pos = torch.arange(p0, p0 + M, device=dev, dtype=torch.int32)
+        lst = torch.arange(LD, device=dev, dtype=torch.int32)[None].repeat(M, 1)
+        lst[lst > pos[:, None]] = -1
+        cnt = (pos + 1).contiguous()
+        rw = torch.stack([torch.full_like(pos, slot), pos], 1).contiguous()
+        if form == "gathered":  # 16 heads over every key → o
+            H, split, rank = 16, 1, 0
+            q = randn(M, H, QK, s=0.6)
+            o = torch.empty(M, H * LAT, dtype=torch.bfloat16, device=dev)
+            tab, outs = table(1, 0), [o]
+            args = (P(q), H, H * QK, 0, P(lst), LD, P(cnt), P(rw), M, P(tab), PAGES, 1, 0, 0, 0, 0, P(o), H * LAT)
+        else:  # 64 heads over this rank's pages → the four owners' records
+            H, split, rank = 64, 4, int(form[-1])
+            q = randn(M, H, QK, s=0.6)
+            x = torch.empty(M, 4 * REC, dtype=torch.uint8, device=dev)
+            tab, outs = table(4, rank), [x]
+            args = (P(q), H, H * QK, 16 * QK, P(lst), LD, P(cnt), P(rw), M, P(tab), PAGES, 4, rank, P(x), 4 * REC, REC,
+                    0, 0)
+        case(f"mla_attn kPrefill bf16 Q/P {form} H{H} M{M} @{p0}", outs, lambda m: m.attn(*args, P(ws), PF, QBF))
 
 print(f"[latent] {eng}: {'all same' if not bad else 'DIFF: ' + ', '.join(bad)}")
 sys.exit(1 if bad else 0)

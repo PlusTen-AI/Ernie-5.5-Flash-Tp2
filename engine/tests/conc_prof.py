@@ -38,6 +38,19 @@ decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
 --turns K       a B's variants measured in turns of K rounds each, round robin until each has --reps (every turn after
                 one uncounted round: the drafts in hand were made under the variant before), so the variants read the
                 same stretch of the generation; 0 (default): one variant after the other.
+--replies N     (default 0: off; --seqs with 1) instead of all the above, every variant on fresh replies, one sequence
+                at a time in slot 0 — a short chat request as a client sends it: for each variant, each content in
+                turn, each of the content's requests: the slot reset, the prompt prefilled (the filler up to --ctx,
+                then the request — --ctx 0: the request alone), the first token drawn (seed 1 + the request's index)
+                and draft rounds until N tokens (the last round capped, as the server's max_tokens) or an end token
+                (generation_config eos); one uncounted reply first (the variant's graphs). A content FILE may name
+                "requests" (a list — each a user text or a list of chat messages; none: its one request), "warm" (the
+                uncounted reply's request; none: the first request), "effort" (a named reasoning effort as the server
+                maps it; none: the template's default) and "sampling" ({temperature, top_k, top_p} over the serving
+                sampling). Lines: [reply] per reply (tok/s = its tokens after the first over the time after the first
+                — a streaming client's decode rate), [replies] per variant and content (tok/s mean, lowest – highest
+                of its replies; rows, wall and phases, tokens a round over all of them), [pick] with a second drafter.
+                No staged parts, width steps or tables.
 MODEL: server/model.py DRAFT_PREFIXES (the drafter's stage names), CHAT_THINKING (the request's thinking switch), the
 verify-kind step (the binding's verify(ids, pos, slot, seq_start) when it has one, else step(VERIFY, …): a step the
 engine schedules as a verify — P530), spec_rule (fixed=N variants only). Engine calls: iface 1 (docs/iface.md)."""
@@ -110,6 +123,38 @@ def contents(spec, model_dir, doc_long):
             fl = "\n\n".join(fl)
         out.append((name, request(model_dir, j.get("request"), ch)[0], ch.encode(fl) if fl else doc_long))
     return out, ch.defaults
+
+
+def reply_sets(spec, model_dir, cont, dflt):
+    """--replies: the contents of contents() with their requests → ([(name, [request ids, …], the uncounted reply's
+    request ids, filler ids, (T, top_k, top_p), effort or None)], the end tokens). A content FILE's "requests" (each a
+    user text or a list of chat messages; none: its one request), "warm", "effort" (server/chat.py EFFORT_LEVEL → the
+    template's level; none: the template's default) and "sampling" (over dflt, the serving sampling)."""
+    import chat
+    ch = chat.Chat(model_dir)
+    files = {}
+    for it in [x.strip() for x in spec.split(",") if x.strip()]:
+        name, _, path = it.partition("=")
+        if path:
+            with open(path if os.path.isabs(path) else os.path.join(ROOT, path)) as f:
+                files[name.strip()] = json.load(f)
+    out = []
+    for name, _ids, fill in cont:
+        j = files.get(name, {})
+        eff = j.get("effort")
+        if eff is not None and eff not in chat.EFFORT_LEVEL:
+            raise SystemExit(f"--content {name}: effort {eff!r} (one of {', '.join(chat.EFFORT_LEVEL)})")
+        kw = {} if eff is None else {"level": chat.EFFORT_LEVEL[eff]}
+
+        def enc(x, kw=kw):
+            msgs = [{"role": "user", "content": x}] if isinstance(x, str) else x
+            return ch.encode_chat(ch.render(msgs, thinking=CHAT_THINKING, **kw))
+        reqs = [enc(x) for x in (j.get("requests") or [j.get("request") or CODE])]
+        s = dict(dflt, **(j.get("sampling") or {}))
+        tk = int(s.get("top_k", -1) or 0)
+        out.append((name, reqs, enc(j["warm"]) if j.get("warm") else reqs[0], fill,
+                    (float(s.get("temperature", 1.0)), max(tk, 0), float(s.get("top_p", 1.0))), eff))
+    return out, set(ch.eos)
 
 
 def toggles(spec):
@@ -251,6 +296,77 @@ def main(a, say):
                 E.spec_rule(var[4], 0, 0)
         if dfl_on:  # (dfl=: the variant's drafter mode, auto without one)
             E.dfl_force(var[5] if var[5] is not None else -1)
+
+    if getattr(a, "replies", 0):  # --replies N: fresh replies, one sequence at a time (the docstring)
+        N = a.replies
+        if 1 not in seqs:
+            raise SystemExit("--replies: one sequence at a time (--seqs with 1)")
+        sets, eos = reply_sets(a.content, a.model, cont, dflt)
+        for name, reqs, warm, _fill, _smp, _eff in sets:
+            if max(a.ctx, max(len(x) for x in reqs + [warm])) + N + NR > a.ctx + CH:
+                raise SystemExit(f"--replies {N}: content {name or 'code'}'s prompt + reply + a round's rows are over "
+                                 f"the slot's {a.ctx + CH} positions (--ctx + --chunk)")
+
+        def reply(ids, fill, smp, seed):
+            """a fresh reply in slot 0 → (its tokens, s after the first token, emitted tokens by round, the rounds'
+            stats, prompt tokens)"""
+            ctx = (fill * (a.ctx // max(1, len(fill)) + 2))[:max(0, a.ctx - len(ids))] + ids
+            E.reset(0)
+            for c0 in range(0, len(ctx), CH):
+                k = min(CH, len(ctx) - c0)
+                if c0 + k < len(ctx):  # (as the server's prompt chunks: the token after it goes along)
+                    E.fill(iface.PROMPT, ctx[c0:c0 + k], list(range(c0, c0 + k)), [0], [0, k], [ctx[c0 + k]])
+                else:
+                    E.step(iface.LAST, ctx[c0:c0 + k], list(range(c0, c0 + k)), [0], [0, k], False, [])
+            out = [E.spec_begin(0, smp[0], seed, 0, smp[1], smp[2], 0.0, 1.0, 0.0, 0.0, True)]
+            E.spec_stats(True)
+            ns = []
+            t0 = time.perf_counter()
+            while len(out) < N and out[-1] not in eos:
+                toks = E.spec_round([0], True, [N - len(out)])[0]
+                k = next((i + 1 for i, x in enumerate(toks) if x in eos), len(toks))
+                out += toks[:k]
+                ns.append(len(toks))
+            dt = time.perf_counter() - t0
+            return out, dt, ns, E.spec_stats(True), len(ctx)
+
+        for var in variants:
+            for name, reqs, warm, fill, smp, eff in sets:
+                if not runs_at(var, 1, name):
+                    continue
+                apply(var)
+                lab = f"{name}/{var[0]}" if name else var[0]
+                reply(warm, fill, smp, 1)  # uncounted (the variant's graphs captured)
+                st, hist, rates, secs, lens = {}, [0] * (NR + 1), [], 0.0, []
+                for i, ids in enumerate(reqs):
+                    out, dt, ns, s1, n_p = reply(ids, fill, smp, 1 + i)
+                    for key, x in s1.items():
+                        st[key] = st.get(key, 0.0) + x
+                    for k in ns:
+                        hist[min(k, NR)] += 1
+                    rates.append((len(out) - 1) / dt if dt > 0 else 0.0)
+                    secs += dt
+                    lens.append(n_p)
+                    say(f"[reply] B 1 {lab} #{i}: prompt {n_p} tokens · {len(out)} tokens "
+                        f"({'end token' if out[-1] in eos else 'length'}) · {len(ns)} rounds · {dt:.2f} s after the "
+                        f"first token · {rates[-1]:.1f} tok/s")
+                R = max(1.0, st.get("rounds", 0.0))
+                say(f"[replies] B 1 {lab}: {len(reqs)} replies of ≤ {N} tokens · prompt {min(lens)}–{max(lens)} tokens "
+                    f"(--ctx {a.ctx}) · T {smp[0]} top_k {smp[1]} top_p {smp[2]} · effort {eff or 'the template default'}"
+                    f" · tok/s mean {statistics.mean(rates):.1f} (lowest {min(rates):.1f} – highest {max(rates):.1f}) · "
+                    f"rows/round {st['rows'] / R:.1f} · round wall mean {secs * 1e3 / R:.2f} ms (verify "
+                    f"{st['ms_verify'] / R:.2f} · accept {st['ms_accept'] / R:.2f} · commit {st['ms_commit'] / R:.2f} · "
+                    f"draft {st['ms_draft'] / R:.2f}) · tokens/round {st['emitted'] / max(1.0, st['seqs']):.2f} (drafts "
+                    f"accepted {st['accepted'] / max(1.0, st['verified']):.3f}; emitted 1…{NR}: "
+                    f"{'/'.join(str(x) for x in hist[1:])})")
+                if "pick_rounds_mtp" in st:  # a second drafter (the binding's keys): the sequence-rounds by drafter
+                    pm, pd = st["pick_rounds_mtp"], st["pick_rounds_dflash"]
+                    say(f"[pick] B 1 {lab}: sequence-rounds MTP {pm:.0f} (rows {st['pick_rows_mtp'] / max(1, pm):.2f}"
+                        f" · tokens {st['pick_tokens_mtp'] / max(1, pm):.2f} a round) · DFlash2 {pd:.0f} (rows "
+                        f"{st['pick_rows_dflash'] / max(1, pd):.2f} · tokens {st['pick_tokens_dflash'] / max(1, pd):.2f} a "
+                        f"round) · probes {st['pick_probes']:.0f} · takeovers {st['pick_takeovers']:.0f}")
+        E.close()
+        return
 
     gen_toks = collections.defaultdict(list)  # slot → its emitted tokens (the width steps' tokens)
 

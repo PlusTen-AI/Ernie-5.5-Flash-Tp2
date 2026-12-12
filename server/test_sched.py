@@ -15,7 +15,8 @@ Scenes:
   place    a request waiting for the one slot is placed ≤ 0.2 s after the slot frees (PLACE_RETRY_S); with MemFree
            below the floor requests wait and are placed when it comes back
   forced   thinking budget, loop guard and tool_choice forcing: </think> at the budget (plain and draft rounds; the
-           engine's spec_last), the call's tokens after it
+           engine's spec_last), the call's tokens after it; a thinking loop (a 5-token pattern, one token) is closed
+           at its 256th token in plain, draft and draft + copy rounds, the same reply
   grammar  P808 tool_grammar (a stand-in matcher): tool_choice forcing with the call's grammar — thinking off (the
            forced opening ends the prompt) and on (after </think>), plain and draft rounds: the reply is exactly the
            grammar's call, each constrained token drawn under its mask (spec_mask right before the draw; a round one
@@ -308,8 +309,9 @@ def scene_place():
 
 def scene_forced():
     """thinking budget / loop guard / tool_choice forcing"""
-    for block in (0, 4):
-        R = Run(block=block)
+    loops = {}
+    for block, copy in ((0, False), (4, False), (4, True)):
+        R = Run(block=block, copy=copy)
         # (budget n: n − 1 thinking tokens, then </think> in place of the n-th)
         a = R.ask(chat(300, 14), 30, thinking=True, budget=7).wait()
         check(a.out[6] == THINK_END and THINK_END not in a.out[:6] and len(a.out) == 30,
@@ -320,6 +322,17 @@ def scene_forced():
         loop = [MSG] + text(5, 16) * 80  # the model repeats a 5-token pattern: the guard closes the thinking
         c = R.ask(loop, 400, thinking=True).wait()
         check(c.r.forced == "loop" and THINK_END in c.out, f"block {block}: loop guard → forced {c.r.forced}")
+        # the same loops alone in plain, draft and draft + copy rounds (P168: the repetition comes out of copy rounds,
+        # their caps at the guard's first possible token): </think> in place of the 256th thinking token each time,
+        # the same reply — a one-token loop too (a word repeated)
+        d = R.ask([MSG] + text(40, 17) + [text(1, 18)[0]] * 8, 400, thinking=True).wait()
+        for name, x in (("5-token", c), ("one-token", d)):
+            check(x.r.forced == "loop" and x.out.index(THINK_END) == 255 and x.r.n_think == 256,
+                  f"block {block} copy {copy}: {name} loop → forced {x.r.forced}, </think> at "
+                  f"{x.out.index(THINK_END) if THINK_END in x.out else None}, {x.r.n_think} thinking tokens")
+            check(not copy or x.r.cpn[3] >= 200, f"{name} loop: copy rounds gave {x.r.cpn[3]} tokens ({x.r.cpn})")
+            want = loops.setdefault(name, x.out)
+            check(x.out == want, f"block {block} copy {copy}: {name} loop's reply differs at {diff(x.out, want)}")
         if block:
             check(R.calls("spec_last"), "draft rounds: no spec_last after a forced </think>")
             check(R.calls("step") and any(a[0] == iface.INJECT for a in R.calls("step")), "no step(INJECT)")

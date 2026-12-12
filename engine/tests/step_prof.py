@@ -31,6 +31,7 @@ the source rows step(DECODE) (the binding's kind table picks the kernels: e.g. G
 --seqs 1,4,8,16 (concurrency, engine/tests/conc_prof.py): max(seqs) slots, each prefilled to --ctx, then draft rounds
 over the first B slots for each B (rounds, phases, parts, verify widths, the verify_ms table); --content: several
 contents in one run (e.g. prose + code), --variants with fixed=N and a B / content scope, --turns: conc_prof.py.
+--replies N: instead of those rounds, each variant on fresh replies of N tokens, one sequence at a time (conc_prof.py).
 
 The group profile (engine/tests/group_prof.py: --steps / --verify / --prefill-at / --nsys; the modes above skipped):
   XX_TREE=<t> tools/tp2.sh prof python3 engine/tests/step_prof.py --ctx 64,9400 [--steps 32] [--verify 8 --vseqs 1,4]
@@ -94,6 +95,9 @@ ap.add_argument("--content", default="", help="--seqs: the contents in turn, 'co
                 "e.g. prose=engine/tests/prose_prompt.json,code (default: the code request on doc_long; conc_prof.py)")
 ap.add_argument("--turns", type=int, default=0, help="--seqs: a B's variants in turns of this many rounds, round robin "
                 "(default 0: one variant after the other; conc_prof.py)")
+ap.add_argument("--replies", type=int, default=0, help="--seqs: instead of the continued rounds, each variant on fresh "
+                "replies of this many tokens — one per request of each content, one sequence at a time (default 0: "
+                "off; conc_prof.py)")
 # the group profile (engine/tests/group_prof.py; its docstring)
 ap.add_argument("--steps", type=int, default=None, help="group profile: plain decode steps (run) a measurement, also the "
                 "--verify and --nsys repeats (default 32)")
@@ -125,8 +129,8 @@ def say(*x):
 
 
 a.ctxs = [int(x) for x in a.ctx.split(",") if x]
-if (a.content or a.turns) and not a.seqs:
-    raise SystemExit("--content / --turns: the concurrency profile's (with --seqs)")
+if (a.content or a.turns or a.replies) and not a.seqs:
+    raise SystemExit("--content / --turns / --replies: the concurrency profile's (with --seqs)")
 if a.steps is not None or a.verify or a.prefill_at or a.nsys:  # the group profile
     if a.rows is not None or a.ab or a.ab_env or a.pf or a.pf_ab or a.seqs:
         raise SystemExit("the group profile (--steps / --verify / --prefill-at / --nsys) takes --verify N, --pf-rows R, "
