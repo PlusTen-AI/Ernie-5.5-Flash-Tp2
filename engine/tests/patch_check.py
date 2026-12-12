@@ -311,6 +311,12 @@ def st_ckpt(R):
         return
     E.ckpt_init(2)
     q = E.history(1)
+    # init's pool holds the slots' contexts + a few chunks, not a checkpoint of a model with large per-slot states (e.g.
+    # GLM-5.3-Flash's KDA state + DFlash2 ring, ~46 chunks): the pool grows by what the checkpoint lacks (the server
+    # sizes its pool by memory and checks ckpt_need against the free chunks itself)
+    lack = E.ckpt_need(q) - E.kv_free()
+    if lack > 0:
+        E.kv_pool_init(4.0, (E.kv_total() + lack) * 2 / 1024, False)
     assert E.ckpt_save(1, 0)
     a1 = E.step(iface.LAST, R.T1[q:q + 10], list(range(q, q + 10)), [1], [0, 10], True, []).cpu()
     E.ckpt_restore(1, 0)
