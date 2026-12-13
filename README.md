@@ -58,7 +58,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.4.18** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.4.19** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves the [`ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) checkpoint (`de3ffd3e`)
 at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. The weights
 run as Baidu ships them: block FP8 linears and MXFP4 routed experts (W4A8), FP8 KV caches, an FP4 indexer. Rank 0
@@ -301,7 +301,7 @@ defaults and its own settings; put only what differs in `serve.local.toml`
 are shaped like vLLM's. A request that sends no sampling fields gets the checkpoint's `generation_config.json`
 (temperature 1.0, top_p 0.95).
 
-**Thinking.** On by default; the reasoning comes back as `reasoning`. Turn it off with
+**Thinking.** On by default; the reasoning comes back as `reasoning_content` (and `reasoning`). Turn it off with
 `chat_template_kwargs: {"enable_thinking": false}`. ERNIE's template has three effort levels; other names map to them:
 
 ```

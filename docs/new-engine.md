@@ -162,6 +162,11 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   before: else a restored prefix drafts differently and the same seed gives different sampled text.
 - Server exactness test: sampled alone = alone again; greedy alone = all at once = alone again. Sampled at once may
   differ by design when the draft count adapts per round (lone rounds vs rounds of several).
+- Drafting rule from the start: no fixed draft count — each sequence's length from the number of sequences in the round
+  and the drafts' own confidence (thresholds from the engine's measured round costs); one rule at every temperature;
+  a shared round's length priced by that round's own row cost; with two drafters, one drafter for the whole round (a
+  round that mixes them pays both passes). Judge on served sampled code and prose as well as the greedy lane, up to the
+  slots the engine serves.
 - The needle at ~1M needs a larger answer cap (~1K tokens): at that length the model may reason in its reply first.
 - README numbers: `server/bench_lite.py` on the final tree (the maintainer's choice; it mirrors the bench's settings). Rows
   that were not measured are left out, not written as TBD.

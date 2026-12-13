@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.4.19 — 2026-12-13
+- common: the reasoning text is sent under both keys again, reasoning and reasoning_content (one key dropped earlier thinking from clients that carry back reasoning_content); server.prefill_gather_ms (default 0) and the FP8 GEMM library switches e8_rast / e8_ilv (default off)
+- image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.18 — 2026-12-13
 - memory and decode, bitwise: the routed experts' UE8M0 weight scales are kept as 2-bit offsets on a per-row base, chosen at load and expanded to the same byte for the same MMA in every expert kernel (P1200 `moe_scale4`, on; a layer with a row whose scales differ by more than 3 keeps the bytes — DSpark stage 2): an expert 3,342,336 → 3,198,976 B (−4.29 %), 3.0 GiB a rank less; KV pool (8 slots, 12 GiB kept free) 16.2 → 19.1 GiB (≈ 7.41M → 8.75M tokens); rounds of 8 sequences 132.7 → 130.0 ms, 4 sequences 91.5 → 89.9, 1 sequence 58.5 → 57.4; 8192-row chunk @0 2,090.8 → 2,083.3 ms; the same tokens
 - prefill, bitwise: the short-K FP8 GEMMs (q_up, DSA q_b / iq / gate, HCA gate, shared down, fc2) rastered over all token tiles at once (each weight tile read from memory once) and their stage copies issued after each k32 step's operand reads instead of in one burst before them (P1022 `f8_rast`, P1024 `f8_ilv`, on) — 8192-row chunk @0 2,086.7 → 2,080.9 ms (3,926 → 3,937 tok/s)
