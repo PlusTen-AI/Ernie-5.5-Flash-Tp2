@@ -348,7 +348,7 @@ void Comm::rs_bf16(bf16* buf, size_t n, cudaStream_t s) {  // P261: NCCL — the
 void Comm::ag_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
   if (M <= 0) return;
   if (world_ > 2) return ring_gather(p, np, M, s, bg);
-  if (use_rdma() && patch::on(patch::rdma_gather)) return rd_->all_gather(p, np, M, s, bg);
+  if (use_rdma() && (patch::on(patch::rdma_gather) || rows_rdma_)) return rd_->all_gather(p, np, M, s, bg);  // P716
   // NCCL: this rank's pieces packed as rows of W bytes into scratch[rank], all-gather, then both parts placed
   if (np < 1 || np > kAgMaxPieces) qlog::fail("comm", "all_gather_rows: %d pieces", np);
   size_t W = 0;

@@ -46,6 +46,11 @@
 // ring's, unchanged); calls of one channel keep their issue order; between channels the caller orders by joins (the
 // frame joins a ticket before any call that touches its rows). Each channel's grids within 24 blocks.
 //
+// P716 rows_rdma — rows_rdma(true): all_gather_rows (and exchange_rows / all_to_all at world 2, which take its path) over
+// the RDMA transport even with P076 off, the flat all-gathers staying on NCCL — for an engine that keeps P076 off (Qwen:
+// NCCL's flat gathers and channels) but sends its prefill lanes' SP row gathers over RDMA. The same bytes. The caller's
+// patch picks it (core reads no patch for it); every rank alike, set between calls. Default off: nothing changes.
+//
 // XX_COMM_TRACE=<label> (measurement; read at every async issue, so a test switches it per window): a wall-time
 // timeline of the asynchronous collectives from timing events, no synchronization added — per call when s reaches it,
 // when the comm stream takes it and when it ends, per join the time s waits; mark() adds a point of s. Written at close
@@ -138,6 +143,7 @@ class Comm {
   Transport* transport() const { return rd_.get(); }
   int channels() const { return rd2_ ? 2 : 1; }  // P714
   void route(int n);  // P714 tests (every rank alike, nothing outstanding): 1 = every call on channel 0 (as one ring), 2 = gathers on 1
+  void rows_rdma(bool on) { rows_rdma_ = on; }  // P716 (above)
   RdmaAR* rdma_ar() const { return dynamic_cast<RdmaAR*>(rd_.get()); }  // tests (tuning; world 2)
 
  private:
@@ -166,6 +172,7 @@ class Comm {
   cudaStream_t cs_ = nullptr;
   cudaStream_t cs2_ = nullptr;      // P714: channel 1's comm stream
   int route_ = 1;                   // P714: 2 = gathers on channel 1
+  bool rows_rdma_ = false;          // P716
   cudaEvent_t ready_ = nullptr, done_[kTickets] = {};
   bool open_[kTickets] = {};
   int next_ = 0, n_open_ = 0;

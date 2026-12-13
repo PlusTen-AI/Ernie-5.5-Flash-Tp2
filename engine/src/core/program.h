@@ -154,6 +154,8 @@ struct POp {
   int defer = 0;           // the last `defer` lanes after the next kWhole op
   bool seg_end = false;    // its segment ends after it (every lane runs it before the next op's first lane)
   int whole_rows = 0;      // kWhole: one call only up to this many rows (0: any); a larger step runs it lane by lane
+  std::function<int()> whole_rows_at;  // kWhole: when set, read in its place as a plan is built (plans are keyed by the
+                                       // patch state: a model's patch may move the limit; unset: whole_rows)
   bool hoist = false;      // before the run of kWhole ops before it (lanes only)
   bool coll_lanes = false; // kWhole with a kGather / kCustom collective: issued lane by lane like P673's all-reduces
                            // (its pieces called with each lane's rows; off: one call over the step)

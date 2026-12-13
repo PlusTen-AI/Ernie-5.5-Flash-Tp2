@@ -410,8 +410,8 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   // while its patch is on)
   auto whole = [&](int i) {
     const POp& o = *insts_[i].op;
-    return o.rows == Rows::kWhole && (o.whole_rows <= 0 || M <= o.whole_rows) &&
-           !(o.by_lane && patch::on(patch::Id(o.by_lane)));
+    const int wr = o.whole_rows_at ? o.whole_rows_at() : o.whole_rows;
+    return o.rows == Rows::kWhole && (wr <= 0 || M <= wr) && !(o.by_lane && patch::on(patch::Id(o.by_lane)));
   };
   // which ops run sequence parallel
   std::vector<char> spon(N, 0);
