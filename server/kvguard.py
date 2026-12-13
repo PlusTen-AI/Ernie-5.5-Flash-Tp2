@@ -6,7 +6,8 @@ Pool (engine kv_*): the slots' growing caches share one pool of 2 MiB chunks tak
 on the node with less of it after the warm-up, less server.memory_free_gib, at most server.kv_pool_gib), mapped as a
 sequence grows. A request is placed only when the pool can hold its prompt + min(max_tokens, server.output_reserve) on
 top of what the running requests may still map within their reservations; the prefix checkpoints (P146, the buffers
-all slots share; one is taken only when the pool has its chunks beyond those reservations) and the idle slots (whose
+all slots share; a new one gets its chunks beyond those reservations as a request does — ckpt_room: chunk-end ones
+first, then for a prompt-end one the other idle slots and the other slots' prompt-end ones) and the idle slots (whose
 caches a later prompt could continue; an emptied slot's checkpoints go with it) give theirs back first, least recently
 used first (a checkpoint by its last save / restore / share, a slot by its last request; a slot whose caches are all
 shared with another frees nothing alone: after the others), then the placed slot's own checkpoints (its newest last;
@@ -113,9 +114,30 @@ class KvGuard:
                 sched.ck_evicted += 1
         return True
 
-    def ckpt_room(self, sched, need):
-        """P146: a checkpoint's `need` chunks free beyond the running requests' promises (nothing given back for it)"""
-        return not self.pool or self.eng.kv_free() - self.promised(sched) >= need
+    def ckpt_room(self, sched, need, s, must=True, avoid=()):
+        """P146: slot s's new checkpoint's `need` chunks free beyond the running requests' promises — what the pool
+        keeps gives them back as for a request, as many as it takes: (a) the chunk-end checkpoints, oldest first;
+        must (a prompt-end one: before the last row, a planned point) then (b) the other idle slots' caches (with their
+        checkpoints), least recently used first, and (c) the other slots' prompt-end checkpoints, least recently used
+        first. Never s's own, `avoid` (the buffer it saves over) or a running request's reservation → whether it fits"""
+        if not self.pool:
+            return True
+        while self.eng.kv_free() - self.promised(sched) < need:
+            c = [(sched.ck_t.get(k, 0.0), k) for k in sched.ck_mid
+                 if k not in avoid and sched.ck_of.get(k) not in (s, None)]
+            if not c and must:
+                c = [(x.used + (0 if self.eng.kv_sole(x.i) or x.ck else 1e12), -1, x.i) for x in sched.slots
+                     if x.req is None and x is not s and (self.eng.kv_held(x.i) > 0 or x.ck)]
+                if c:
+                    sched._reset(sched.slots[min(c)[2]])
+                    continue
+                c = [(t, k) for k, t in sched.ck_t.items() if k not in avoid and sched.ck_of.get(k) not in (s, None)]
+            if not c:
+                return False
+            k = min(c)[1]
+            sched._ck_drop(sched.ck_of[k], k)
+            sched.ck_evicted += 1
+        return True
 
     def admit(self, sched, r, s, keep, src=None, ck=None):
         """Before r takes slot s, which keeps the first `keep` positions of its history (all: continuing it; fewer: P146,

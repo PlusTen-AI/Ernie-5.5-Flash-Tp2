@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.4.21 — 2026-12-13
+- common: prompt-end prefix checkpoints make room in a full pool (warm long prompts reuse len − 1 again); chunk-end checkpoints thinned; /metrics prefix_ckpt counters
+- image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.20 — 2026-12-13
 - common: Comm::rows_rdma and POp::whole_rows_at (common, default off)
 - image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

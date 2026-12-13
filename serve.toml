@@ -136,10 +136,15 @@ memory_wait_seconds = 30
 # row then runs as a step of its own: the same prompt sent again reads one row), at the start of its last message,
 # 1,024 tokens before its end and after a prefill chunk checkpoint_every tokens past the slot's last one. All slots
 # share `checkpoints` of them, kept by recency (a new one is saved over the least recently used — never a slot's
-# newest); each takes the model's per-sequence state of the KV pool (serve.model.toml), only when the pool has it
-# beyond the running requests' reservations, and given back (least recently used first, with the idle slots) when a
-# request needs the room. A checkpoint a busy slot holds also starts another request with the same text on a free
-# slot: the caches below it are shared, not read or stored again. 0 = none (every such prompt reads from 0).
+# newest); each takes the model's per-sequence state of the KV pool (serve.model.toml) beyond the running requests'
+# reservations, the pool giving room back for it as for a request: chunk-end checkpoints first (oldest first), then for
+# a prompt-end one (before the last row, the last message, 1,024 before the end: always kept) the other idle slots'
+# caches and the other slots' prompt-end checkpoints (least recently used first); a chunk-end one finding no room is
+# not taken. A slot's chunk-end checkpoints below a newer one keep one a doubling of position (checkpoint_every × 1, 2,
+# 4, …). All are given back (least recently used first, with the idle slots) when a request needs the room;
+# /metrics <short>_prefix_ckpt_{saved,skipped,evicted,thinned}_total count them. A checkpoint a busy slot holds also
+# starts another request with the same text on a free slot: the caches below it are shared, not read or stored again.
+# 0 = none (every such prompt reads from 0).
 checkpoints = 128
 checkpoint_every = 8192
 # A planned checkpoint (the last message's start, 1,024 tokens before the end) that falls inside a prefill step is saved

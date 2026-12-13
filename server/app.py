@@ -396,7 +396,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
         """Prometheus text with vLLM's names for what the bench reads (requests running / waiting, token counters,
         speculative counters — also per draft position), the drafter rounds per draft position and slot and by verify
         rows (the engine's GPU-timed parts), P168 copy lookups / rounds, decode steps by sequences (count, ms inside
-        the step, ms between step starts and its count) and the tokens each slot's caches hold."""
+        the step, ms between step starts and its count), the tokens each slot's caches hold and the P146 checkpoints
+        (saved, not saved for want of room, given back for room or saved over, chunk-end ones thinned)."""
         run, wait = sched.counts()
         st, lab = sched.stats, f'{{model_name="{served}"}}'
         rows = [("gauge", "vllm:num_requests_running", run), ("gauge", "vllm:num_requests_waiting", wait),
@@ -434,6 +435,9 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
             txt += f'{names.METRIC}slot_tokens{{slot="{i}",busy="{int(busy)}"}} {n}\n'
         if getattr(sched, "kv", None) is not None:  # KV pool chunks, MemAvailable per node
             txt += sched.kv.metrics()
+        if getattr(sched, "ck_n", 0):  # P146 checkpoints: saved, not saved (no room), given back / saved over, thinned
+            txt += "".join(f"# TYPE {names.METRIC}prefix_ckpt_{k} counter\n{names.METRIC}prefix_ckpt_{k}_total "
+                           f"{getattr(sched, 'ck_' + k, 0)}\n" for k in ("saved", "skipped", "evicted", "thinned"))
         if METRICS is not None:  # MODEL: the model's own lines (e.g. names an earlier release of it exported)
             txt += METRICS(sched)
         return PlainTextResponse(txt)

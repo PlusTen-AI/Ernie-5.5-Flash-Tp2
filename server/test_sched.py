@@ -59,6 +59,10 @@ Scenes:
            with HTTP 503 + Retry-After (a stream: an error event), naming the node's MemAvailable and the floor; the
            request already running goes on
   norecl   an engine without mem_reclaim: the same wait, then 503; placed again once the memory is back
+  ckroom   P146 in a pool full of idle slots' caches and checkpoints (Ergo's sizes, checkpoints growing with their
+           position up to rings' size, 8 slots): a prompt-end checkpoint makes room as a request does — a long prompt
+           sent twice and every warm request of a cold / warm series 8K … 256K reuse len − 1, the same tokens; chunk-end
+           checkpoints thinned
 Every scene also checks the fake engine's contract (positions, kinds, caps, pool books) and kvguard's throws == 0."""
 import contextlib
 import os
@@ -1326,10 +1330,67 @@ def scene_inside():
           f"refused save: {c.fin}, checkpoints {held}, free buffers {len(R.s.ck_free)} of 4")
 
 
+class _RingCk(FakeEngine):
+    """a checkpoint that grows with its position up to rings' size (Ergo: 48 sliding rings × 1 KiB × min(q, 576) +
+    5 drafter rings × 768 B × min(q, 32,896), 2 MiB chunks) — up to 2.3 × the positional KV of checkpoint_every tokens"""
+    def ckpt_need(self, q):
+        return -(-(48 * 1024 * min(q, 576) + 5 * 768 * min(q, 32896)) // (2 << 20))
+
+
+def scene_ckroom():
+    """P146 prompt-end checkpoints in a pool full of idle slots' caches and checkpoints (Ergo's sizes: 256-token
+    chunks, 5,067 of them, 8 slots, checkpoints up to 74 chunks): a checkpoint makes room as a request does (chunk-end
+    checkpoints first, then idle slots' caches, then other slots' prompt-end checkpoints) — a long prompt sent twice
+    reuses len − 1, and so does every warm request of a cold / warm series 8K · 32K · 64K · 128K · 256K (the bench's
+    order); the same tokens; chunk-end checkpoints below a newer one thinned to one a doubling"""
+    old = fake_engine.CHUNK
+    fake_engine.CHUNK = 256
+    try:
+        eng = _RingCk("rank0")
+        R = Run(slots=8, ctx=1 << 20, chunk=4096, pool_gib=5067 / fake_engine.GIB_CHUNKS, checkpoints=128, every=8192,
+                reserve=32768, eng=eng)
+        seed, bad, short = 300, [], [0]
+        room = R.kv.ckpt_room
+
+        def counted(sched, need, *a):  # (the checkpoints that found the pool short: room had to be given back)
+            short[0] += eng.kv_free() - R.kv.promised(sched) < need
+            return room(sched, need, *a)
+        R.kv.ckpt_room = counted
+        for n in (8192, 8192, 8192, 8192, 7666, 3568, 2512, 3059, 3122, 1931, 1313, 1295, 1331, 1310, 1323):
+            seed += 1  # short chats with long replies: idle slots' caches and checkpoints fill the pool
+            R.ask(text(130, seed), n).wait(120)
+
+        def pair(L, tag):
+            nonlocal seed
+            seed += 1
+            P = text(L, seed)
+            a = R.ask(P, 8).wait(120)
+            b = R.ask(P, 8).wait(120)
+            if b.r.reuse != "via checkpoint" or b.r.cached != L - 1 or b.out != a.out:
+                bad.append(f"{tag} {L // 1024}K: {b.r.reuse} {b.r.cached:,} (want {L - 1:,}), same tokens "
+                           f"{b.out == a.out}")
+
+        for L in (8192, 32768, 65536):
+            for _ in range(3):
+                pair(L, "fill")
+        pair(196608, "(i)")  # a long prompt twice, the pool full
+        for L in (8192, 32768, 65536, 131072, 262144):  # (ii) the bench's series
+            for _ in range(2):
+                pair(L, "(ii)")
+        R.stop()
+        check(short[0], "no checkpoint found the pool short (the scene did not fill it)")
+        check(not bad, f"{len(bad)} warm request(s) not from len − 1: " + "; ".join(bad[:4]))
+        mids = [sorted(p for k, (p, _) in s.ck.items() if k in R.s.ck_mid) for s in R.s.slots]
+        check(all(len(m) <= 7 for m in mids), f"chunk-end checkpoints not thinned: {max(mids, key=len)}")
+        check(R.s.ck_saved and R.s.ck_evicted, f"counters: saved {R.s.ck_saved}, evicted {R.s.ck_evicted}")
+    finally:
+        fake_engine.CHUNK = old
+
+
 SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "gather": scene_gather, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
-          "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim}
+          "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

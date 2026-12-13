@@ -15,11 +15,15 @@ inside a chunk ends that fill there (a prompt's rows give the same bits however 
 what reading on from a checkpoint relies on too) — or, with server.checkpoint_inside and an engine with fill_ckpt, the
 fill reads on and the engine saves the state at that point (at most its own alignment below it) inside the step, the
 bytes a fill ending there leaves; planned points closer than CKPT_GAP to the reuse start, to the
-prompt's last row or to another of the slot's checkpoints are not taken. A checkpoint takes a free buffer when the
-pool has its chunks (the engine's ckpt_need, KV pool chunks) beyond the running requests' reservations; else it is
+prompt's last row or to another of the slot's checkpoints are not taken. A checkpoint takes a free buffer, else it is
 saved over the least recently used one (saved, restored or shared longest ago, whichever slot holds it; never a slot's
 newest — a resent or edited prompt returns to the newest checkpoint below its end), the engine keeping that one's
-chunks (no unmap / map), if they and the free room hold it. Such a prompt restores the longest checkpoint of a free
+chunks (no unmap / map); its chunks (the engine's ckpt_need, KV pool chunks) beyond the running requests'
+reservations are given back for it as for a request (kvguard.ckpt_room): the chunk-end checkpoints, oldest first —
+and for a prompt-end one (before the last row, a planned point: these are always kept) then the other idle slots'
+caches and the other slots' prompt-end checkpoints, least recently used first; a chunk-end one that finds no room is
+not taken. A slot's chunk-end checkpoints below a newer one keep one a doubling of position (the lowest in each
+[checkpoint_every · 2^j, checkpoint_every · 2^(j+1))). Such a prompt restores the longest checkpoint of a free
 slot at or below the common prefix (that slot's entries above it go) and reads the rest — or, when a busy slot holds a
 longer one (the same text sent again while it is still read or answered), the free slot idle longest is emptied and
 takes it over (engine ckpt_share: the positional caches below it are the busy slot's memory mapped again, as a prefix
@@ -547,6 +551,9 @@ class Scheduler:
         self.kstats = {}
         self._prevk = None  # ((B, k), start) of the last drafter round, None after anything else
         self.ck_evicted = 0  # P146: checkpoints saved over or dropped for room (MODEL: model.metrics)
+        # P146 /metrics: checkpoints saved, not saved for want of room, chunk-end ones dropped below a newer one
+        self.ck_saved = self.ck_skipped = self.ck_thinned = 0
+        self.ck_mid = set()  # P146: the buffers that hold chunk-end checkpoints (not a planned point / the last row)
         self._media_busy = False  # media.idle has work left (MODEL)
         self.draining, self.deadline, self.error = False, None, None
 
@@ -715,6 +722,7 @@ class Scheduler:
         del s.ck[k]
         self.ck_of.pop(k, None)
         self.ck_t.pop(k, None)
+        self.ck_mid.discard(k)
         self.ck_free.append(k)
 
     def _ck_drop(self, s, k):
@@ -731,39 +739,75 @@ class Scheduler:
         k = min(c)[1]
         return self.ck_of[k], k
 
-    def _ck_take(self, s):
-        """A checkpoint of slot s at its history (before a prompt's last row, a planned point, a prefill chunk's end):
-        a free buffer when the pool has its chunks beyond the running requests' reservations, else saved over the least
-        recently used one (never a slot's newest: a resent or edited prompt returns to the newest checkpoint below its
-        end) when its chunks and the free room hold it (the engine keeps them: no unmap / map); else none"""
+    def _ck_take(self, s, mid=False):
+        """A checkpoint of slot s at its history: a prompt-end one (before a prompt's last row, a planned point) or,
+        mid, a prefill chunk's end — its buffer and chunks as _ck_buf finds them (a prompt-end one gets room as a
+        request does; a chunk-end one only from older chunk-end ones); else none. Then s's chunk-end checkpoints below
+        it are thinned (_ck_thin)."""
         q = len(s.hist)
         # (any length: a short prompt's end is where its next turn leaves the history — the template drops the
         # reply's reasoning unless thinking is preserved — and the chunks come back first when the pool is short)
         if not self.ck_n or q < 1 or any(p == q for p, _ in s.ck.values()):
             return
-        k = self._ck_buf(self.peek.ckpt_need(q))
+        k = self._ck_buf(self.peek.ckpt_need(q), s, not mid)
         if k is None:
             return
         if self.eng.ckpt_save(s.i, k):
-            s.ck[k] = (q, self.peek.ckpt_chunks(k))
-            self.ck_of[k], self.ck_t[k] = s, time.time()
+            self._ck_new(s, k, q, mid)
         else:  # (the buffer is empty)
             self.ck_of.pop(k, None)
             self.ck_t.pop(k, None)
             self.ck_free.append(k)
+            self.ck_skipped += 1
 
-    def _ck_buf(self, need):
-        """a buffer for a checkpoint of `need` pool chunks: a free one when the pool has them beyond the running
-        requests' reservations, else the least recently used one (never a slot's newest) when its chunks and the free
-        room hold it — taken out of its slot's books (the engine saves over it) → its id, or None"""
-        if self.ck_free and (self.kv is None or self.kv.ckpt_room(self, need)):
-            return self.ck_free.pop()
-        v = self._ck_lru()
-        if v is None or (self.kv is not None and not self.kv.ckpt_room(self, max(0, need - v[0].ck[v[1]][1]))):
+    def _ck_new(self, s, k, q, mid=False):
+        """buffer k holds slot s's checkpoint at q now (the engine's save done): the books, then the thinning"""
+        s.ck[k] = (q, self.peek.ckpt_chunks(k))
+        self.ck_of[k], self.ck_t[k] = s, time.time()
+        if mid:
+            self.ck_mid.add(k)
+        self.ck_saved += 1
+        self._ck_thin(s, q)
+
+    def _ck_thin(self, s, q):
+        """P146: slot s's chunk-end checkpoints below its new one at q keep one a doubling of position — the lowest in
+        each [checkpoint_every · 2^j, checkpoint_every · 2^(j+1)) — the others dropped: a long read keeps about
+        log2(length / checkpoint_every) of them, not one every checkpoint_every (the planned and last-row ones stay)"""
+        seen = set()
+        for k, (p, _) in sorted(s.ck.items(), key=lambda e: e[1][0]):
+            if k in self.ck_mid and p < q:
+                j = (p // self.ck_every).bit_length()
+                if j in seen:
+                    self._ck_drop(s, k)
+                    self.ck_thinned += 1
+                seen.add(j)
+
+    def _ck_buf(self, need, s, must=True):
+        """a buffer for slot s's checkpoint of `need` pool chunks → its id, or None (counted skipped). The buffer: a
+        free one, else the least recently used one (never a slot's newest: a resent or edited prompt returns to the
+        newest checkpoint below its end; server.checkpoints is the count) saved over — taken out of its slot's books,
+        the engine keeping its chunks (no unmap / map). The chunks beyond the running requests' reservations: given
+        back as for a request (kvguard.ckpt_room: chunk-end checkpoints, oldest first; must — a prompt-end one — then
+        the other idle slots' caches and the other slots' prompt-end checkpoints, least recently used first; never s's
+        own nor a running request's reservation)."""
+        k, v, back = None, None, 0
+        if not self.ck_free:
+            v = self._ck_lru()
+            if v is None:
+                self.ck_skipped += 1
+                return None
+            k, back = v[1], v[0].ck[v[1]][1]
+        if self.kv is not None and not self.kv.ckpt_room(self, max(0, need - back), s, must, {k}):
+            self.ck_skipped += 1
             return None
-        del v[0].ck[v[1]]  # (saved over: the engine replaces it)
+        if k is None or k in self.ck_free:  # (a free one — or the one to save over went with its idle slot's caches)
+            return self.ck_free.pop()
+        del v[0].ck[k]  # (saved over: the engine replaces it)
+        self.ck_of.pop(k, None)
+        self.ck_t.pop(k, None)
+        self.ck_mid.discard(k)
         self.ck_evicted += 1
-        return v[1]
+        return k
 
     def _ck_plan(self, r, s):
         """P146 points this read takes a checkpoint at besides its chunk ends and its last row: the start of its last
@@ -946,7 +990,8 @@ class Scheduler:
             r.ck_plan.remove(plan)
         if plan or end1 or (self.ck_n and c1 == r.cend and
                             c1 - max((p for p, _ in s.ck.values()), default=0) >= self.ck_every):
-            self._ck_take(s)  # P146: a planned point, every checkpoint_every prefill tokens, and at len(P) − 1
+            # P146: a planned point, every checkpoint_every prefill tokens (mid: a chunk-end one), and at len(P) − 1
+            self._ck_take(s, mid=not (plan or end1))
 
     def _first(self, r, c0, c1, t):
         """the books after r's last rows [c0, c1) ran: its history, the first token t out (thinking, forcing)"""
@@ -971,7 +1016,7 @@ class Scheduler:
         s, P = r.slot, r.prompt
         args = (iface.PROMPT, P[c0:c1], list(range(c0, c1)), [s.i], [0, c1 - c0], [P[c1]])
         r.ck_plan.remove(at)
-        k = self._ck_buf(self.peek.ckpt_need(at))
+        k = self._ck_buf(self.peek.ckpt_need(at), s)
         if k is None:
             self.eng.fill(*args)
             return
@@ -980,13 +1025,13 @@ class Scheduler:
         self.ck_free.append(k)
         q = self.eng.fill_ckpt(*args, at, k)
         if q < 1:
+            self.ck_skipped += 1
             return
         if any(p == q for p, _ in s.ck.values()):  # (the engine's point is one the slot holds already)
             self.eng.ckpt_drop(k)
             return
         self.ck_free.remove(k)
-        s.ck[k] = (q, self.peek.ckpt_chunks(k))
-        self.ck_of[k], self.ck_t[k] = s, time.time()
+        self._ck_new(s, k, q)
 
     def _read_many(self, g):
         """server.prefill_pack: one call over several prompts' pieces (g = (requests, their _piece), all fills or all
