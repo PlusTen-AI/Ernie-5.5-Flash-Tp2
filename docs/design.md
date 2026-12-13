@@ -7,7 +7,7 @@ The model's math is [model.md](model.md). This page is how the engine computes i
 | tensors | stored | how they run |
 |---|---|---|
 | attention / dense / shared / latent projections | FP8 e4m3, 128×128 power-of-two scales | `kernels/gemm` (the GEMM library's e8b): activation → e4m3 with 1×128 UE8M0 scales (the reference's rule), `mma.sync kind::mxf8f6f4.block_scale` e4m3 × e4m3, the 128-block scale as UE8M0 per 32 (exact) |
-| routed experts | MXFP4 (e2m1 + UE8M0 per 32) | `kernels/moe/moe.cu`: W4A8 — activations MXFP8 (e4m3, UE8M0 per 32), `kind::mxf8f6f4` e2m1 × e4m3 |
+| routed experts | MXFP4 (e2m1 + UE8M0 per 32) | `kernels/moe/moe.cu`: W4A8 — activations MXFP8 (e4m3, UE8M0 per 32), `kind::mxf8f6f4` e2m1 × e4m3; in memory the weight scales are 2-bit offsets on a per-row base (P1200: a 16-row tile's 16 bases, then 4 B a k32 step instead of 16; a layer with a row whose scales differ by more than 3 keeps the bytes), expanded to the same UE8M0 byte before the MMA |
 | DSA indexer | MXFP4 query and keys | `kernels/attn/dsa.cu`: `kind::mxf8f6f4` e2m1 × e2m1 |
 | KV caches | HCA: e4m3 (UE8M0 per 64) + bf16 rope · DSA: e4m3 (pow2 per 128) + bf16 rope | attention dequantizes rows to bf16 (exact) and runs bf16 tensor cores, fp32 softmax |
 | embedding, lm_head, routers, compressor, indexer wk / weights_proj | bf16 | bf16 tensor cores (`kernels/linear`) |
@@ -71,7 +71,7 @@ Heads, output groups and FFN intermediates are split; whatever feeds both halves
   only the rows read after the step — the logit rows and DSpark's context rows; the others write their KV and indexer
   keys only (P4102; prompt log-probabilities finish the layer first).
 
-Per rank: 73.7 GiB of weights (+0.14 GiB for the split prefill: the peer's q_b rows and kv_b heads). Caches per
+Per rank: 70.7 GiB of weights in memory (73.7 GiB before P1200's 2-bit expert scales; +0.14 GiB for the split prefill: the peer's q_b rows and kv_b heads). Caches per
 token on one rank: DSA 6 × 724 B / 2 (split by position) + HCA 37 × 584 B / 128 (replicated, + window and compressor
 state per slot) — 2,341 B a token (0.6.0, both replicated: 4,513 B), so a 1M-token slot is ~2.3 GB. The HCA
 compressed entries (7 % of those bytes) stay replicated: split by position each of the 37 layers would add two
@@ -135,5 +135,9 @@ collectives (q of all heads, the partials) and a merge — measured with those a
   serves plain decoding.
 - **Prompts read together** (`[server] prefill_pack`): the fills of waiting prompts share one call of several
   sequences and their last rows one step; a prompt row's bits do not depend on what shares the step (the prefill rule),
-  so each prompt gets the first token, drafts and caches it gets alone.
+  so each prompt gets the first token, drafts and caches it gets alone. Prompts arriving together are read together
+  (`[server] prefill_gather_ms`, 30): while the HTTP front is still making the prompt of a request that came in, no
+  prompt's first read starts — at most 30 ms after the first waiting prompt came — so a burst's first prompt is not
+  read alone with the others behind it, and a packed last step's first drafts come from one draft pass (`spec_draft`)
+  instead of one each; only the calls change.
 

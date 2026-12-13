@@ -14,7 +14,12 @@
    repeat doc_long), both ranks, bf16 and fp32 outputs bitwise; ms per call (median of 12, warm: the 1.7 GB expert
    set does not fit L2). P2705 (moe_fused64, with P2703) as P2703 at 33 … 64 rows: bitwise vs the base, timed on real
    routing as 5–8 DSpark-like blocks (--only moe_fused64).
-   The timed parts read the ref v3 dumps' routing (--ref-dir, default /work/results/ref/v3: en_tools, doc_long)"""
+   The timed parts read the ref v3 dumps' routing (--ref-dir, default /work/results/ref/v3: en_tools, doc_long)
+5. --only moe_scale4 (P1200, its own run: E55_MOE_SC_BOTH=1 keeps both scale forms): every expert kernel regime —
+   P2703 / P2705 fused (1 … 64 rows), P2700 (≤ 8), the base at 5 … 64 / > 64, P2701, P2701 + P2702, the default prefill
+   P2701 + P2704 (300, 8192) — the 2-bit form vs the byte form, both ranks: ids, w, fp32 and bf16 outputs bitwise; ms per
+   call with the defaults, cold: fused M 1 / 4 / 20 / 40 / 64 (route + experts) and prefill M 8192 (warm, as P2704's),
+   routing by the layer's router on random hidden states"""
 import argparse
 import json
 import os
@@ -47,6 +52,8 @@ ap.add_argument("--skip-ref", action="store_true", help="only the base-vs-patch 
 ap.add_argument("--only", default="", help="patches to compare (default: all of the family)")
 ap.add_argument("--ref-dir", default="/work/results/ref/v3", help="ref dumps with the real routing (timed parts)")
 a = ap.parse_args()
+if "moe_scale4" in a.only.split(","):  # P1200: both scale forms uploaded, the patch then switches per call
+    os.environ["E55_MOE_SC_BOTH"] = "1"
 m = ext.load("moe", ["src/kernels/moe/moe.cu", "tests/bind/moe_aq.cu", "src/core/weights.cc", "src/model/patches.cc"])
 m.open(a.model, a.table)
 wm = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
@@ -194,6 +201,79 @@ SIZES = {"moe_decode": (1, 2, 4, 8, 9), "moe_prefill": (65, 300, 4096), "moe_com
 TIMED = {"moe_decode": (1, 4, 8), "moe_prefill": (128, 4096), "moe_combine": (128, 4096)}
 for p in only:
     good = True
+    if p == "moe_scale4":  # P1200: the same call with the 2-bit scale form (on) and the byte form (off)
+        def setp(on_list):
+            base()
+            for q in on_list:
+                m.set_patch(q, True)
+
+        def arms(f):
+            m.set_patch(p, False)
+            r0 = f()
+            m.set_patch(p, True)
+            return r0, f()
+
+        def same(x, y):
+            return all(torch.equal(u, v) for u, v in zip(x, y))
+        ALL = list(PATCHES)
+        # (regime, patches on, sizes, fused?)
+        REG = [("P2703 / P2705 fused", ALL, (1, 4, 8, 9, 20, 32, 33, 40, 64), True),
+               ("default experts: P2700 ≤ 8 · base 9 … 64 · P2701 + P2704 > 64", ALL, (1, 8, 20, 64, 300, 8192), False),
+               ("P2701 + P2702", ["moe_prefill", "moe_combine"], (300,), False),
+               ("P2701", ["moe_prefill"], (300,), False),
+               ("base (k_up / k_down MT 8 / 16 / 64)", [], (1, 5, 64, 300), False)]
+        for name, pon, sizes, fz in REG:
+            ok_r = True
+            for MM in sizes:
+                g = torch.Generator(device="cuda").manual_seed(900 + MM)
+                lt = (torch.randn(MM, 4096, device="cuda", generator=g) * 0.3).bfloat16().float() @ wr.t()
+                lat = (torch.randn(MM, 2048, device="cuda", generator=g) * 0.5).bfloat16()
+                for r in (0, 1):
+                    setp(pon)
+                    if fz:
+                        preq = MM <= 8
+                        x0, x1 = arms(lambda: m.fused(h[r], lt, bias, scale, lat, False, preq) +
+                                      m.fused(h[r], lt, bias, scale, lat, True, preq)[2:])
+                    else:
+                        ids, w = m.route(lt, bias, scale)
+                        q, s = quant(lat, 32)
+                        x0, x1 = arms(lambda: [m.experts(h[r], q, s, ids, w), m.experts(h[r], q, s, ids, w, True)])
+                    if not same(x0, x1):
+                        print(f"    {name} M={MM} rank {r}: NOT bitwise equal (fp32 max diff "
+                              f"{(x0[-2] - x1[-2]).abs().max().item():.3e})")
+                        ok_r = False
+            print(f"  [{name}] M {', '.join(map(str, sizes))} · both ranks: {'bitwise equal' if ok_r else 'FAIL'}")
+            good &= ok_r
+        setp(ALL)
+        EXB0, EXB1 = 3342336, 3198976  # an expert a rank: byte form, 2-bit form
+        for MM in (1, 4, 20, 40, 64):
+            g = torch.Generator(device="cuda").manual_seed(77 + MM)
+            lg = torch.stack([(torch.randn(MM, 4096, device="cuda", generator=g) * 0.3).bfloat16().float() @ wr.t()
+                              for _ in range(8)])
+            lat = (torch.randn(MM, 2048, device="cuda", generator=g) * 0.5).bfloat16()
+            nexp = sum(m.route(lg[i], bias, scale)[0].unique().numel() for i in range(8)) / 8
+            preq = MM <= 8
+            m.set_patch(p, False)
+            t0 = m.bench_dec(h[0], lg, bias, scale, lat, 30, preq)
+            m.set_patch(p, True)
+            t1 = m.bench_dec(h[0], lg, bias, scale, lat, 30, preq)
+            print(f"    moe_scale4 fused M={MM}: {t0 * 1e3:.1f} µs → {t1 * 1e3:.1f} µs ({(t1 / t0 - 1) * 100:+.1f} %) · "
+                  f"{nexp:.0f} experts · {nexp * EXB0 / t0 / 1e6:.0f} → {nexp * EXB1 / t1 / 1e6:.0f} GB/s cold")
+        MM = 8192
+        g = torch.Generator(device="cuda").manual_seed(8192)
+        lt = (torch.randn(MM, 4096, device="cuda", generator=g) * 0.3).bfloat16().float() @ wr.t()
+        ids, w = m.route(lt, bias, scale)
+        q, s = quant((torch.randn(MM, 2048, device="cuda", generator=g) * 0.5).bfloat16(), 32)
+        m.set_patch(p, False)
+        t0 = m.bench_cold(h[0], q, s, ids[None], w[None], 12, False)
+        m.set_patch(p, True)
+        t1 = m.bench_cold(h[0], q, s, ids[None], w[None], 12, False)
+        print(f"    moe_scale4 prefill M={MM}: {t0:.3f} ms → {t1:.3f} ms ({(t1 / t0 - 1) * 100:+.1f} %) per call "
+              f"(P2701 + P2704, {ids.unique().numel()} experts)")
+        base()
+        print(f"[{p}] {'bitwise equal to the byte form' if good else 'FAIL'}")
+        ok &= good
+        continue
     if p in FUSED:  # route + act_quant + experts (base, P2700 / P2600 on) vs one launch: ids, w, part bitwise
         sizes, timed = FUSED[p]
 

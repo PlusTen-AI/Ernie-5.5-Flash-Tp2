@@ -32,6 +32,9 @@ prefill_pack = true
 # a planned checkpoint inside a prefill step is saved inside it (serve.toml server.checkpoint_inside; the binding's
 # fill_ckpt, at a multiple of 128 — the HCA groups) instead of ending the step there
 checkpoint_inside = true
+# prompts arriving together read together (serve.toml server.prefill_gather_ms): a burst's first prompt waits ≤ 30 ms
+# for the requests still being tokenized instead of being read alone (~0.25 s a 140-token read) with the others behind it
+prefill_gather_ms = 30
 
 [decode]
 drafts = 7              # draft tokens a round (the DSpark block), 1 … 15 (the engine keeps slots × (drafts + 1) logit rows)

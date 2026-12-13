@@ -19,10 +19,19 @@ constexpr int kWSB = 16 * kKC * 16;        // weight-scale bytes a stage
 constexpr int kXB = kNP * kXS;             // activation bytes a stage
 constexpr int kStageB = kWB + kWSB + kXB;
 constexpr int kSmem = kST * kStageB + kNP * kSS;
+// P1200 (CS): a stage's weight scales are the 16 tiles' 2 offset words (8 B a tile, the first half of the stage's kWSB
+// bytes); the tiles' row bases (16 × 16 B) after the activation scales
+constexpr int kBaseOff = kSmem;
+template <bool CS>
+constexpr int smem_of() { return kSmem + (CS ? 256 : 0); }
 
 __device__ __forceinline__ void cp_async4(void* smem, const void* gmem, bool ok) {
   const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(s), "l"(gmem), "r"(ok ? 4 : 0));
+}
+__device__ __forceinline__ void cp_async8(void* smem, const void* gmem) {
+  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(s), "l"(gmem));
 }
 
 // The (expert, first pair) tiles of the call, by expert: one block, thread e = expert e.
@@ -49,7 +58,7 @@ __global__ void __launch_bounds__(kExperts) k_tiles37(const int* __restrict__ of
 // tiles are neighbours in the launch order (resident together), so they share the weight stream through L2.
 // UP: rows [256·by, +256) of the expert's 2048 gate/up rows (= its blocks 4by … 4by+3), K 2048.
 // DOWN: latent tiles 16·by … +15, K 1024.
-template <bool UP>
+template <bool UP, bool CS>
 __global__ void __launch_bounds__(256, 2) k_mm37(const uint2* __restrict__ W, const uint8_t* __restrict__ WS,
                                                  const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                  const int* __restrict__ off, const int2* __restrict__ tiles,
@@ -69,7 +78,10 @@ __global__ void __launch_bounds__(256, 2) k_mm37(const uint2* __restrict__ W, co
   uint8_t* sxs = smem + kST * kStageB;  // [kNP][kSS] activation scales of the tile
   // the CTA's 16 tiles: global tile index (UP: (c·4 + w) with c = 4bx + tile/4; DOWN: 16bx + tile)
   const uint2* wbase = W + (size_t)e * (UP ? kUpWords : kDnWords) + (size_t)(16 * by) * KB * 32;
-  const uint8_t* wsbase = WS + (size_t)e * (UP ? kUpScales : kDnScales) + (size_t)(16 * by) * KB * 16;
+  constexpr int CT = UP ? kUpCT : kDnCT;  // CS: bytes a tile's scales
+  const uint8_t* wsbase = CS ? WS + (size_t)e * (UP ? kUpCs : kDnCs) + (size_t)(16 * by) * CT
+                             : WS + (size_t)e * (UP ? kUpScales : kDnScales) + (size_t)(16 * by) * KB * 16;
+  const int rho = g + 8 * (lane & 1);
 
   {
     const int q0 = tile.y;
@@ -87,20 +99,24 @@ __global__ void __launch_bounds__(256, 2) k_mm37(const uint2* __restrict__ W, co
         const int tl = i / (kKC * 16), pc = i % (kKC * 16);
         gk::cp16(sw + i * 16, reinterpret_cast<const uint8_t*>(wbase + ((size_t)tl * KB + kb0) * 32) + pc * 16, true);
       }
-      if (tid < kWSB / 16) {
+      if constexpr (CS) {  // tile tid's offset words of steps kb0, kb0 + 1
+        if (tid < 16) cp_async8(sw + kWB + tid * 8, wsbase + (size_t)tid * CT + 16 + kb0 * 4);
+      } else if (tid < kWSB / 16) {
         const int tl = tid / kKC, pc = tid % kKC;
         gk::cp16(sw + kWB + tid * 16, wsbase + ((size_t)tl * KB + kb0 + pc) * 16, true);
       }
       if (kKC * 32 / 16 == 4 || my_c < kKC * 2)
         gk::cp16(sw + kWB + kWSB + my_q * kXS + my_c * 16, my_x + kb0 * 32 + my_c * 16, my_ok);
     };
-    // activation scales of the tile (with stage 0)
+    // activation scales of the tile (with stage 0); CS: the 16 tiles' row bases
     for (int i = tid; i < kNP * (SROW / 4); i += 256) {
       const int q = i / (SROW / 4), c4 = i % (SROW / 4);
       const bool ok = q < nq;
       const int row = ok ? (UP ? prow[p0 + q0 + q] : p0 + q0 + q) : 0;
       cp_async4(sxs + q * kSS + c4 * 4, xs + (size_t)row * SROW + c4 * 4, ok);
     }
+    if (CS && tid < 16) gk::cp16(smem + kBaseOff + tid * 16, wsbase + (size_t)tid * CT, true);
+    uint32_t bse[4] = {0, 0, 0, 0};  // CS: the row bases of this warp's 4 tiles (read once stage 0 is in)
 #pragma unroll
     for (int s = 0; s < kST - 1; s++) {
       load(s, s);
@@ -116,6 +132,12 @@ __global__ void __launch_bounds__(256, 2) k_mm37(const uint2* __restrict__ W, co
     for (int st = 0; st < NS; st++) {
       gk::cp_wait<kST - 2>();
       __syncthreads();
+      if constexpr (CS) {
+        if (st == 0) {
+#pragma unroll
+          for (int mt = 0; mt < 4; mt++) bse[mt] = smem[kBaseOff + (4 * rq + mt) * 16 + rho];
+        }
+      }
       if (st + kST - 1 < NS) load(st + kST - 1, (st + kST - 1) % kST);
       gk::cp_commit();
       const uint8_t* sw = smem + (st % kST) * kStageB;
@@ -130,7 +152,10 @@ __global__ void __launch_bounds__(256, 2) k_mm37(const uint2* __restrict__ W, co
           const uint2 w = *reinterpret_cast<const uint2*>(sw + ((tl * kKC + kbl) * 32 + lane) * 8);
           A[mt][0] = gk::e2m1x4_expand(w.x & 0xFFFF), A[mt][1] = gk::e2m1x4_expand(w.x >> 16);
           A[mt][2] = gk::e2m1x4_expand(w.y & 0xFFFF), A[mt][3] = gk::e2m1x4_expand(w.y >> 16);
-          sa[mt] = sw[kWB + (tl * kKC + kbl) * 16 + g + 8 * (lane & 1)];
+          if constexpr (CS)
+            sa[mt] = cs_d(*reinterpret_cast<const uint32_t*>(sw + kWB + tl * 8 + kbl * 4), rho) + bse[mt];
+          else
+            sa[mt] = sw[kWB + (tl * kKC + kbl) * 16 + g + 8 * (lane & 1)];
         }
 #pragma unroll
         for (int nt = 0; nt < 4; nt++) {
@@ -196,20 +221,22 @@ __global__ void __launch_bounds__(256, 2) k_mm37(const uint2* __restrict__ W, co
   }
 }
 
+template <bool CS>
 void run_mm(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const uint8_t* xs, int P, cudaStream_t s) {
+  constexpr int sm = smem_of<CS>();
   static bool attr = [] {
-    CUDA_CHECK(cudaFuncSetAttribute(k_mm37<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    CUDA_CHECK(cudaFuncSetAttribute(k_mm37<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_mm37<true, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+    CUDA_CHECK(cudaFuncSetAttribute(k_mm37<false, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
     return true;
   }();
   (void)attr;
   const int bound = cdiv(P, kNP) + std::min(P, kExperts);  // Σ_e ⌈n_e / 64⌉ ≤ P / 64 + experts used
   k_tiles37<<<1, kExperts, 0, s>>>(S->off, S->tiles, S->ntiles);
-  k_mm37<true><<<dim3(8, bound), 256, kSmem, s>>>(E->up, E->ups, xq, xs, S->off, S->tiles, S->ntiles, S->prow, S->hq,
-                                                   S->hs, nullptr);
+  k_mm37<true, CS><<<dim3(8, bound), 256, sm, s>>>(E->up, CS ? E->upc : E->ups, xq, xs, S->off, S->tiles, S->ntiles,
+                                                    S->prow, S->hq, S->hs, nullptr);
   CUDA_CHECK(cudaGetLastError());
-  k_mm37<false><<<dim3(8, bound), 256, kSmem, s>>>(E->dn, E->dns, S->hq, S->hs, S->off, S->tiles, S->ntiles, nullptr,
-                                                    nullptr, nullptr, S->y);
+  k_mm37<false, CS><<<dim3(8, bound), 256, sm, s>>>(E->dn, CS ? E->dnc : E->dns, S->hq, S->hs, S->off, S->tiles,
+                                                     S->ntiles, nullptr, nullptr, nullptr, S->y);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -44,7 +44,7 @@ struct Chain {
 
 // One down tile: latent rows [256·by, +256) × pairs [q0, q0 + 64) of expert e (P2702's tile: 8 warps = 4 row quarters
 // × 2 pair halves), its y applied to the row chains. smem: p037::kSmem bytes (free on entry).
-template <class OutT>
+template <class OutT, bool CS>
 __device__ __forceinline__ void dn_tile(int e, int q0, int by, uint8_t* smem, const uint2* __restrict__ W,
                                         const uint8_t* __restrict__ WS, const uint8_t* __restrict__ xq,
                                         const uint8_t* __restrict__ xs, const int* __restrict__ off,
@@ -59,7 +59,9 @@ __device__ __forceinline__ void dn_tile(int e, int q0, int by, uint8_t* smem, co
   const int rq = warp >> 1, ph = warp & 1;
   uint8_t* sxs = smem + kST * kStageB;
   const uint2* wbase = W + (size_t)e * kDnWords + (size_t)(16 * by) * KB * 32;
-  const uint8_t* wsbase = WS + (size_t)e * kDnScales + (size_t)(16 * by) * KB * 16;
+  const uint8_t* wsbase = CS ? WS + (size_t)e * kDnCs + (size_t)(16 * by) * kDnCT
+                             : WS + (size_t)e * kDnScales + (size_t)(16 * by) * KB * 16;
+  const int rho = g + 8 * (lane & 1);
   const int nq = min(kNP, np - q0);
   const int my_q = tid >> 2, my_c = tid & 3;
   const bool my_ok = my_q < nq;
@@ -72,7 +74,9 @@ __device__ __forceinline__ void dn_tile(int e, int q0, int by, uint8_t* smem, co
       const int tl = i / (kKC * 16), pc = i % (kKC * 16);
       gk::cp16(sw + i * 16, reinterpret_cast<const uint8_t*>(wbase + ((size_t)tl * KB + kb0) * 32) + pc * 16, true);
     }
-    if (tid < kWSB / 16) {
+    if constexpr (CS) {  // P1200: tile tid's offset words of steps kb0, kb0 + 1
+      if (tid < 16) p037::cp_async8(sw + kWB + tid * 8, wsbase + (size_t)tid * kDnCT + 16 + kb0 * 4);
+    } else if (tid < kWSB / 16) {
       const int tl = tid / kKC, pc = tid % kKC;
       gk::cp16(sw + kWB + tid * 16, wsbase + ((size_t)tl * KB + kb0 + pc) * 16, true);
     }
@@ -84,6 +88,9 @@ __device__ __forceinline__ void dn_tile(int e, int q0, int by, uint8_t* smem, co
     const bool ok = q < nq;
     gk::cp16(sxs + q * kSS + c16 * 16, xs + (size_t)(ok ? p0 + q0 + q : 0) * SROW + c16 * 16, ok);
   }
+  if (CS && tid >= 128 && tid < 144)  // P1200: the 16 tiles' row bases (threads past the h-scale copies)
+    gk::cp16(smem + p037::kBaseOff + (tid - 128) * 16, wsbase + (size_t)(tid - 128) * kDnCT, true);
+  uint32_t bse[4] = {0, 0, 0, 0};
 #pragma unroll
   for (int s = 0; s < kST - 1; s++) {
     load(s, s);
@@ -99,6 +106,12 @@ __device__ __forceinline__ void dn_tile(int e, int q0, int by, uint8_t* smem, co
   for (int st = 0; st < NS; st++) {
     gk::cp_wait<kST - 2>();
     __syncthreads();
+    if constexpr (CS) {
+      if (st == 0) {
+#pragma unroll
+        for (int mt = 0; mt < 4; mt++) bse[mt] = smem[p037::kBaseOff + (4 * rq + mt) * 16 + rho];
+      }
+    }
     if (st + kST - 1 < NS) load(st + kST - 1, (st + kST - 1) % kST);
     gk::cp_commit();
     const uint8_t* sw = smem + (st % kST) * kStageB;
@@ -113,7 +126,10 @@ __device__ __forceinline__ void dn_tile(int e, int q0, int by, uint8_t* smem, co
         const uint2 w = *reinterpret_cast<const uint2*>(sw + ((tl * kKC + kbl) * 32 + lane) * 8);
         A[mt][0] = gk::e2m1x4_expand(w.x & 0xFFFF), A[mt][1] = gk::e2m1x4_expand(w.x >> 16);
         A[mt][2] = gk::e2m1x4_expand(w.y & 0xFFFF), A[mt][3] = gk::e2m1x4_expand(w.y >> 16);
-        sa[mt] = sw[kWB + (tl * kKC + kbl) * 16 + g + 8 * (lane & 1)];
+        if constexpr (CS)
+          sa[mt] = cs_d(*reinterpret_cast<const uint32_t*>(sw + kWB + tl * 8 + kbl * 4), rho) + bse[mt];
+        else
+          sa[mt] = sw[kWB + (tl * kKC + kbl) * 16 + g + 8 * (lane & 1)];
       }
 #pragma unroll
       for (int nt = 0; nt < 4; nt++) {
@@ -167,7 +183,7 @@ __device__ __forceinline__ void dn_tile(int e, int q0, int by, uint8_t* smem, co
 }
 
 // grid: tiles × 8 latent blocks, CTA t → pass t / (tiles·BPP), inside it tile-major (expert id order), BPP blocks
-template <int BPP, class OutT>
+template <int BPP, class OutT, bool CS>
 __global__ void __launch_bounds__(256, 2) k_dn86(const uint2* __restrict__ W, const uint8_t* __restrict__ WS,
                                                  const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                  const int* __restrict__ off, const int2* __restrict__ tiles,
@@ -179,28 +195,30 @@ __global__ void __launch_bounds__(256, 2) k_dn86(const uint2* __restrict__ W, co
   if (t >= ntl * 8) return;
   const int per = ntl * BPP, pass = t / per, rr = t - pass * per;
   const int2 tile = tiles[rr / BPP];
-  dn_tile<OutT>(tile.x, tile.y, pass * BPP + rr % BPP, smem, W, WS, xq, xs, off, pfl, pidx, wts, run, park, cst, part,
-                ld);
+  dn_tile<OutT, CS>(tile.x, tile.y, pass * BPP + rr % BPP, smem, W, WS, xq, xs, off, pfl, pidx, wts, run, park, cst,
+                    part, ld);
 }
 
-template <int BPP, class OutT>
+template <int BPP, class OutT, bool CS>
 void launch_dn(const MoeExperts* E, MoeScratch* S, const float* w, int bound, OutT* part, int ld, cudaStream_t s) {
+  constexpr int sm = p037::smem_of<CS>();
   static bool attr = [] {
-    CUDA_CHECK(cudaFuncSetAttribute(k_dn86<BPP, OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize, p037::kSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_dn86<BPP, OutT, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
     return true;
   }();
   (void)attr;
-  k_dn86<BPP, OutT><<<bound * 8, 256, p037::kSmem, s>>>(E->dn, E->dns, S->hq, S->hs, S->off, S->tiles, S->ntiles,
-                                                         S->pfl, S->pidx, w, S->run, S->y, S->cst, part, ld);
+  k_dn86<BPP, OutT, CS><<<bound * 8, 256, sm, s>>>(E->dn, CS ? E->dnc : E->dns, S->hq, S->hs, S->off, S->tiles,
+                                                    S->ntiles, S->pfl, S->pidx, w, S->run, S->y, S->cst, part, ld);
   CUDA_CHECK(cudaGetLastError());
 }
 
 // a prefill call (M > 64): P2702's plan, P2701's up kernel, then the down + combine above
-template <class OutT>
+template <bool CS, class OutT>
 void run(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const uint8_t* xs, const int* ids, const float* w,
          int M, OutT* part, int ld, cudaStream_t s) {
+  constexpr int sm = p037::smem_of<CS>();
   static bool attr = [] {
-    CUDA_CHECK(cudaFuncSetAttribute(p037::k_mm37<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, p037::kSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(p037::k_mm37<true, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
     return true;
   }();
   (void)attr;
@@ -208,11 +226,11 @@ void run(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const uint8_t* x
   const int bound = cdiv(P, kNP) + std::min(P, kExperts);
   p065::plan(S, ids, P, s);
   CUDA_CHECK(cudaGetLastError());
-  p037::k_mm37<true><<<dim3(8, bound), 256, p037::kSmem, s>>>(E->up, E->ups, xq, xs, S->off, S->tiles, S->ntiles,
-                                                              S->prow, S->hq, S->hs, nullptr);
+  p037::k_mm37<true, CS><<<dim3(8, bound), 256, sm, s>>>(E->up, CS ? E->upc : E->ups, xq, xs, S->off, S->tiles,
+                                                          S->ntiles, S->prow, S->hq, S->hs, nullptr);
   CUDA_CHECK(cudaGetLastError());
-  if (M <= 4096) launch_dn<4, OutT>(E, S, w, bound, part, ld, s);  // 2 passes of 4 256-row latent blocks
-  else launch_dn<8, OutT>(E, S, w, bound, part, ld, s);             // 1 pass
+  if (M <= 4096) launch_dn<4, OutT, CS>(E, S, w, bound, part, ld, s);  // 2 passes of 4 256-row latent blocks
+  else launch_dn<8, OutT, CS>(E, S, w, bound, part, ld, s);             // 1 pass
 }
 
 }  // namespace p086

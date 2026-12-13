@@ -62,7 +62,8 @@ __device__ __forceinline__ void sel_build(p035::Sel& S, const int* __restrict__ 
   __syncthreads();
 }
 
-template <class OutT>
+// CS: P1200's scale form (as P2703's CS)
+template <class OutT, bool CS>
 __global__ void __launch_bounds__(kNT, 1) k_fused190(
     const uint2* __restrict__ Wu, const uint8_t* __restrict__ WSu, const uint2* __restrict__ Wd,
     const uint8_t* __restrict__ WSd, const float* __restrict__ lg, const float* __restrict__ bias,
@@ -149,23 +150,35 @@ __global__ void __launch_bounds__(kNT, 1) k_fused190(
     if (tk < u_end) {
       const int r = tk - q_end, e = s_e[r >> 5], c = r & 31;
       wt = Wu + (size_t)e * kUpWords + ((size_t)(c * 4 + w4) * kUpKB) * 32 + lane;
-      wst = WSu + (size_t)e * kUpScales + ((size_t)(c * 4 + w4) * kUpKB) * 16;
+      if constexpr (CS) wst = WSu + (size_t)e * kUpCs + (size_t)(c * 4 + w4) * kUpCT;
+      else wst = WSu + (size_t)e * kUpScales + ((size_t)(c * 4 + w4) * kUpKB) * 16;
     } else {
       const int r = tk - u_end, e = s_e[r >> 5], T = 4 * (r & 31) + w4;
       wt = Wd + (size_t)e * kDnWords + ((size_t)T * kDnKB) * 32 + lane;
-      wst = WSd + (size_t)e * kDnScales + ((size_t)T * kDnKB) * 16;
+      if constexpr (CS) wst = WSd + (size_t)e * kDnCs + (size_t)T * kDnCT;
+      else wst = WSd + (size_t)e * kDnScales + ((size_t)T * kDnKB) * 16;
     }
   };
   uint2 wf[2][kS];
-  // weight scales (P2703): a stage's 8 k32 steps × 16 rows = 128 contiguous bytes, one 32-bit load a lane
+  // weight scales (P2703): a stage's 8 k32 steps × 16 rows = 128 contiguous bytes, one 32-bit load a lane; CS: 32 B of
+  // offset words, one byte a lane, + the item's row base (P2703's CS)
   static_assert(kS == 8, "one 128-byte scale load a stage");
   uint32_t sf[2];
-  const int s_src = 2 * (lane & 1) + (lane >> 4), s_sh = 8 * (g & 3);
-  auto sfa = [&](uint32_t raw, int i) { return (__shfl_sync(0xffffffffu, raw, 4 * i + s_src) >> s_sh) & 0xFFu; };
+  uint32_t bse = 0, bnx = 0;
+  const int s_src = 2 * (lane & 1) + (lane >> 4), s_sh = 8 * (g & 3), rho = g + 8 * (lane & 1);
+  auto sfa = [&](uint32_t raw, int i) {
+    if constexpr (CS) return ((__shfl_sync(0xffffffffu, raw, 4 * i + s_src) >> (2 * (g & 3))) & 3u) + bse;
+    else return (__shfl_sync(0xffffffffu, raw, 4 * i + s_src) >> s_sh) & 0xFFu;
+  };
   auto ldw = [&](const uint2* wt, const uint8_t* wst, int st, uint2 (&bw)[kS], uint32_t& s) {
 #pragma unroll
     for (int i = 0; i < kS; i++) bw[i] = p035::ld_na64(wt + (size_t)(st * kS + i) * 32);
-    s = p066::ld_na32(wst + (size_t)st * kS * 16 + 4 * lane);
+    if constexpr (CS) s = p035::ld_na8(wst + 16 + st * kS * 4 + lane);
+    else s = p066::ld_na32(wst + (size_t)st * kS * 16 + 4 * lane);
+  };
+  auto ldb = [&](const uint8_t* wst) -> uint32_t {
+    if constexpr (CS) return p035::ld_nc8(wst + rho);
+    else return 0u;
   };
 
   // one ring stage of the B rows: pair j's k32 steps [st·kS, +kS) (256 B) and the 16 scale bytes holding them
@@ -213,6 +226,7 @@ __global__ void __launch_bounds__(kNT, 1) k_fused190(
   if (tk >= q_end && tk < n_all) {
     wptr(tk, wt, wst);
     ldw(wt, wst, 0, wf[0], sf[0]);
+    bse = ldb(wst);
   }
   while (tk < n_all) {
     int nxt = 0;
@@ -227,6 +241,7 @@ __global__ void __launch_bounds__(kNT, 1) k_fused190(
       if (tn >= q_end && tn < n_all) {
         wptr(tn, nwt, nwst);
         ldw(nwt, nwst, 0, wf[0], sf[0]);
+        bnx = ldb(nwst);
       }
     };
     if (tk < q_end) {
@@ -348,7 +363,7 @@ __global__ void __launch_bounds__(kNT, 1) k_fused190(
         }
       }
     }
-    tk = tn, wt = nwt, wst = nwst;
+    tk = tn, wt = nwt, wst = nwst, bse = bnx;
   }
   // ---- the last CTA out resets the counters
   __syncthreads();
@@ -364,7 +379,7 @@ __global__ void __launch_bounds__(kNT, 1) k_fused190(
   }
 }
 
-template <class OutT>
+template <class OutT, bool CS>
 void run(const MoeExperts* E, MoeScratch* S, const float* lg, const float* bias, const float* scale, const bf16* lat,
          int ldl, const uint8_t* lq, const uint8_t* ls, int M, int* ids, float* w, OutT* part, int ld, cudaStream_t s) {
   if (M < 1 || M > kMaxM) qlog::fail("moe", "moe_fused64: M %d", M);
@@ -372,8 +387,8 @@ void run(const MoeExperts* E, MoeScratch* S, const float* lg, const float* bias,
     int dev = 0, sms = 0, occ = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    CUDA_CHECK(cudaFuncSetAttribute(k_fused190<OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_fused190<OutT>, kNT, kSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_fused190<OutT, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_fused190<OutT, CS>, kNT, kSmem));
     return sms * std::max(1, occ);
   }();
   cudaLaunchConfig_t cfg = {};
@@ -386,9 +401,10 @@ void run(const MoeExperts* E, MoeScratch* S, const float* lg, const float* bias,
   at[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = at;
   cfg.numAttrs = 1;
-  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_fused190<OutT>, E->up, (const uint8_t*)E->ups, E->dn, (const uint8_t*)E->dns,
-                                lg, bias, scale, lat, ldl, lq, ls, M, ids, w, S->dlat, S->dlat + kMaxM * kLatent, S->hq,
-                                S->hs, S->y, reinterpret_cast<Cnt*>(S->dcnt), part, ld));
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_fused190<OutT, CS>, E->up, (const uint8_t*)(CS ? E->upc : E->ups), E->dn,
+                                (const uint8_t*)(CS ? E->dnc : E->dns), lg, bias, scale, lat, ldl, lq, ls, M, ids, w,
+                                S->dlat, S->dlat + kMaxM * kLatent, S->hq, S->hs, S->y, reinterpret_cast<Cnt*>(S->dcnt),
+                                part, ld));
 }
 
 }  // namespace p190

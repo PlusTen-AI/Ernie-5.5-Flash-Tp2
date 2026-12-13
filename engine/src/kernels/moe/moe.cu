@@ -8,10 +8,17 @@
 //   scales UE8M0 per (tile, kb): 16 bytes, row i of the tile at byte i (lane takes row g + 8·(lane & 1))
 // A lane's word for rows g, g+8 of a tile at k32 step kb: {A[g][4t…4t+3], A[g+8][4t…], A[g][16+4t…], A[g+8][16+4t…]},
 // 16 bits each (4 codes, lower k in the lower nibble — the checkpoint's packing).
+// P1200 moe_scale4 (on, chosen at upload): the scales of a tile as 2-bit offsets on a per-row base instead of bytes —
+//   [16 B: base(r) = row r's smallest scale over the tile's K][kb][4 B: scale(r, kb) − base(r) at bits 2r, 2r + 1]
+//   (272 B a gate/up tile instead of 1024, 144 B a down tile instead of 512: 3,342,336 → 3,198,976 B an expert, −4.29 %).
+//   Every row of the checkpoint spans ≤ 3 scale values but 8 of 94 M down rows (span 4, all in DSpark stage 2's experts);
+//   a layer (rank) with such a row keeps the byte form. Each kernel expands base + offset to the same UE8M0 byte for the
+//   same MMA: same bits.
 #include "kernels/moe/moe.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -35,16 +42,29 @@ constexpr int kDnTiles = kLatent / 16;          // 128
 constexpr int kDnWords = kDnTiles * kDnKB * 32;
 constexpr int kUpScales = 32 * 4 * kUpKB * 16;  // bytes per expert
 constexpr int kDnScales = kDnTiles * kDnKB * 16;
+constexpr int kUpCT = 16 + kUpKB * 4;           // P1200: bytes a gate/up tile's scales (base + 2-bit offsets)
+constexpr int kDnCT = 16 + kDnKB * 4;           // a down tile's
+constexpr int kUpCs = 32 * 4 * kUpCT;           // bytes per expert
+constexpr int kDnCs = kDnTiles * kDnCT;
 constexpr int kStage = 512;                     // activation bytes per k stage (16 k32 steps)
 constexpr int kPad = 16;
+// P1200: the UE8M0 byte of row r from its tile's offset word w (a k32 step's 16 rows) — the base added by the caller
+__device__ __forceinline__ uint32_t cs_d(uint32_t w, int r) { return (w >> (2 * r)) & 3u; }
 }  // namespace
 
 struct MoeExperts {
   uint2* up = nullptr;     // [512][kUpWords]
   uint2* dn = nullptr;     // [512][kDnWords]
-  uint8_t* ups = nullptr;  // [512][kUpScales]
+  uint8_t* ups = nullptr;  // [512][kUpScales] byte scales (null: P1200's form only)
   uint8_t* dns = nullptr;  // [512][kDnScales]
+  uint8_t* upc = nullptr;  // P1200: [512][kUpCs] base + 2-bit scales (null: the byte form)
+  uint8_t* dnc = nullptr;  // [512][kDnCs]
 };
+namespace {
+// P1200's form is read when the layer has it and either it is the only form or (both kept: E55_MOE_SC_BOTH=1, tests)
+// the patch is on now
+inline bool use_cs(const MoeExperts* E) { return E->upc && (!E->ups || patch::on(patch::moe_scale4)); }
+}  // namespace
 
 struct MoeScratch {
   int max_rows = 0;
@@ -77,6 +97,27 @@ void put_tile(uint2* dst, uint8_t* sdst, const uint8_t* w, const uint8_t* s, int
   }
   for (int i = 0; i < 16; i++) sdst[i] = s[(size_t)(row0 + i) * (K / 32) + kb];
 }
+// P1200: nt tiles of byte scales [tile][KB][16] → [tile][16 B bases | KB × 4 B offset words]; returns the rows whose
+// scales span more than 3 values (not representable: the caller keeps the byte form)
+int cs_pack(const uint8_t* s, int KB, int nt, uint8_t* d) {
+  int wide = 0;
+  for (int t = 0; t < nt; t++) {
+    const uint8_t* st = s + (size_t)t * KB * 16;
+    uint8_t* dt = d + (size_t)t * (16 + 4 * KB);
+    for (int r = 0; r < 16; r++) {
+      int lo = 255, hi = 0;
+      for (int kb = 0; kb < KB; kb++) lo = std::min(lo, int(st[kb * 16 + r])), hi = std::max(hi, int(st[kb * 16 + r]));
+      dt[r] = uint8_t(lo);
+      wide += hi - lo > 3;
+    }
+    for (int kb = 0; kb < KB; kb++) {
+      uint32_t w = 0;
+      for (int r = 0; r < 16; r++) w |= (uint32_t(st[kb * 16 + r] - dt[r]) & 3u) << (2 * r);
+      std::memcpy(dt + 16 + 4 * kb, &w, 4);
+    }
+  }
+  return wide;
+}
 }  // namespace
 
 MoeExperts* moe_upload(const Weights& W, int layer) {
@@ -87,8 +128,18 @@ MoeExperts* moe_upload(const Weights& W, const std::string& prefix) {
   auto* E = new MoeExperts;
   CUDA_CHECK(cudaMalloc(&E->up, size_t(kExperts) * kUpWords * 8));
   CUDA_CHECK(cudaMalloc(&E->dn, size_t(kExperts) * kDnWords * 8));
-  CUDA_CHECK(cudaMalloc(&E->ups, size_t(kExperts) * kUpScales));
-  CUDA_CHECK(cudaMalloc(&E->dns, size_t(kExperts) * kDnScales));
+  // P1200: both scale forms staged on the host, uploaded after the span check (the byte form only when a row does not
+  // fit, or with E55_MOE_SC_BOTH=1: both, the patch then switching at run time — tests)
+  const bool cs = patch::on(patch::moe_scale4);
+  std::vector<uint8_t> bu, bd, cu, cd;
+  if (cs) {
+    bu.resize(size_t(kExperts) * kUpScales), bd.resize(size_t(kExperts) * kDnScales);
+    cu.resize(size_t(kExperts) * kUpCs), cd.resize(size_t(kExperts) * kDnCs);
+  } else {
+    CUDA_CHECK(cudaMalloc(&E->ups, size_t(kExperts) * kUpScales));
+    CUDA_CHECK(cudaMalloc(&E->dns, size_t(kExperts) * kDnScales));
+  }
+  std::atomic<int> wide{0};
   const std::string& pre = prefix;
   std::atomic<int> next{0};
   std::vector<std::thread> th;
@@ -122,17 +173,41 @@ MoeExperts* moe_upload(const Weights& W, const std::string& prefix) {
           }
         CUDA_CHECK(cudaMemcpy(E->up + size_t(e) * kUpWords, up.data(), size_t(kUpWords) * 8, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(E->dn + size_t(e) * kDnWords, dn.data(), size_t(kDnWords) * 8, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(E->ups + size_t(e) * kUpScales, ups.data(), kUpScales, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(E->dns + size_t(e) * kDnScales, dns.data(), kDnScales, cudaMemcpyHostToDevice));
+        if (cs) {
+          std::memcpy(bu.data() + size_t(e) * kUpScales, ups.data(), kUpScales);
+          std::memcpy(bd.data() + size_t(e) * kDnScales, dns.data(), kDnScales);
+          wide += cs_pack(ups.data(), kUpKB, 32 * 4, cu.data() + size_t(e) * kUpCs) +
+                  cs_pack(dns.data(), kDnKB, kDnTiles, cd.data() + size_t(e) * kDnCs);
+        } else {
+          CUDA_CHECK(cudaMemcpy(E->ups + size_t(e) * kUpScales, ups.data(), kUpScales, cudaMemcpyHostToDevice));
+          CUDA_CHECK(cudaMemcpy(E->dns + size_t(e) * kDnScales, dns.data(), kDnScales, cudaMemcpyHostToDevice));
+        }
       }
     });
   for (auto& x : th) x.join();
+  if (cs) {
+    const char* both = std::getenv("E55_MOE_SC_BOTH");
+    const bool fit = wide.load() == 0, bytes = !fit || (both && both[0] == '1');
+    if (!fit) qlog::info("moe", "P1200: %s… %d rows span more than 3 scale values — byte scales", pre.c_str(), wide.load());
+    if (fit) {
+      CUDA_CHECK(cudaMalloc(&E->upc, cu.size()));
+      CUDA_CHECK(cudaMalloc(&E->dnc, cd.size()));
+      CUDA_CHECK(cudaMemcpy(E->upc, cu.data(), cu.size(), cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(E->dnc, cd.data(), cd.size(), cudaMemcpyHostToDevice));
+    }
+    if (bytes) {
+      CUDA_CHECK(cudaMalloc(&E->ups, bu.size()));
+      CUDA_CHECK(cudaMalloc(&E->dns, bd.size()));
+      CUDA_CHECK(cudaMemcpy(E->ups, bu.data(), bu.size(), cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(E->dns, bd.data(), bd.size(), cudaMemcpyHostToDevice));
+    }
+  }
   return E;
 }
 
 void moe_free(MoeExperts* e) {
   if (!e) return;
-  cudaFree(e->up), cudaFree(e->dn), cudaFree(e->ups), cudaFree(e->dns);
+  cudaFree(e->up), cudaFree(e->dn), cudaFree(e->ups), cudaFree(e->dns), cudaFree(e->upc), cudaFree(e->dnc);
   delete e;
 }
 
@@ -296,8 +371,8 @@ __device__ __forceinline__ float situ(float g, float u) {
   return 4.0f * tanhf(g * 0.25f) * __fdiv_rn(1.0f, 1.0f + expf(-g)) * (25.0f * tanhf(__fdiv_rn(u, 25.0f)));
 }
 
-// up: grid (32 inter blocks, expert slots); MT pairs per tile
-template <int MT>
+// up: grid (32 inter blocks, expert slots); MT pairs per tile. CS: P1200's scale form (WS = E->upc)
+template <int MT, bool CS>
 __global__ void __launch_bounds__(128) k_up(const uint2* __restrict__ W, const uint8_t* __restrict__ WS,
                                             const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                             const int* __restrict__ off, const int* __restrict__ act,
@@ -313,7 +388,15 @@ __global__ void __launch_bounds__(128) k_up(const uint2* __restrict__ W, const u
   float* gu = reinterpret_cast<float*>(smem + 2 * MT * RB + 2 * MT * 16);  // [2][32][MT]
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const uint2* wt = W + (size_t)e * kUpWords + ((size_t)(c * 4 + warp) * kUpKB) * 32 + lane;
-  const uint8_t* wst = WS + (size_t)e * kUpScales + ((size_t)(c * 4 + warp) * kUpKB) * 16 + g + 8 * (lane & 1);
+  const int rho = g + 8 * (lane & 1);  // the A row whose scale this lane passes
+  const uint8_t* wst;
+  uint32_t bse = 0;
+  if constexpr (CS) {
+    const uint8_t* tp = WS + (size_t)e * kUpCs + (size_t)(c * 4 + warp) * kUpCT;
+    bse = __ldg(tp + rho), wst = tp + 16;
+  } else {
+    wst = WS + (size_t)e * kUpScales + ((size_t)(c * 4 + warp) * kUpKB) * 16 + rho;
+  }
   constexpr int nst = kLatent / kStage;  // 4
   for (int q0 = 0; q0 < np; q0 += MT) {
     auto load = [&](int st, int buf) {
@@ -343,7 +426,10 @@ __global__ void __launch_bounds__(128) k_up(const uint2* __restrict__ W, const u
 #pragma unroll
       for (int kb = 0; kb < kStage / 32; kb++) {
         wf[kb] = __ldg(wt + (size_t)(st * (kStage / 32) + kb) * 32);
-        sf[kb] = __ldg(wst + (size_t)(st * (kStage / 32) + kb) * 16);
+        if constexpr (CS)  // the k32 step's offset word (expanded at the MMA: the load stays in flight)
+          sf[kb] = __ldg(reinterpret_cast<const uint32_t*>(wst) + st * (kStage / 32) + kb);
+        else
+          sf[kb] = __ldg(wst + (size_t)(st * (kStage / 32) + kb) * 16);
       }
       if (st + 1 < nst) {
         load(st + 1, buf ^ 1);
@@ -358,11 +444,12 @@ __global__ void __launch_bounds__(128) k_up(const uint2* __restrict__ W, const u
       for (int kb = 0; kb < kStage / 32; kb++) {
         const uint32_t a0 = gk::e2m1x4_expand(wf[kb].x & 0xFFFF), a1 = gk::e2m1x4_expand(wf[kb].x >> 16);
         const uint32_t a2 = gk::e2m1x4_expand(wf[kb].y & 0xFFFF), a3 = gk::e2m1x4_expand(wf[kb].y >> 16);
+        const uint32_t sa = CS ? cs_d(sf[kb], rho) + bse : sf[kb];
 #pragma unroll
         for (int nt = 0; nt < MT / 8; nt++) {
           const uint8_t* p = bx + (nt * 8 + g) * RB + kb * 32 + 4 * t;
           gk::mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(p),
-                        *reinterpret_cast<const uint32_t*>(p + 16), sf[kb], bs[(nt * 8 + g) * 16 + kb]);
+                        *reinterpret_cast<const uint32_t*>(p + 16), sa, bs[(nt * 8 + g) * 16 + kb]);
         }
       }
       __syncthreads();
@@ -390,7 +477,7 @@ __global__ void __launch_bounds__(128) k_up(const uint2* __restrict__ W, const u
 }
 
 // down: grid (32 latent blocks of 64 rows, expert slots) → y[pair][2048] fp32
-template <int MT>
+template <int MT, bool CS>
 __global__ void __launch_bounds__(128) k_down(const uint2* __restrict__ W, const uint8_t* __restrict__ WS,
                                               const uint8_t* __restrict__ hq, const uint8_t* __restrict__ hs,
                                               const int* __restrict__ off, const int* __restrict__ act,
@@ -405,7 +492,15 @@ __global__ void __launch_bounds__(128) k_down(const uint2* __restrict__ W, const
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int T = blockIdx.x * 4 + warp;
   const uint2* wt = W + (size_t)e * kDnWords + ((size_t)T * kDnKB) * 32 + lane;
-  const uint8_t* wst = WS + (size_t)e * kDnScales + ((size_t)T * kDnKB) * 16 + g + 8 * (lane & 1);
+  const int rho = g + 8 * (lane & 1);
+  const uint8_t* wst;
+  uint32_t bse = 0;
+  if constexpr (CS) {
+    const uint8_t* tp = WS + (size_t)e * kDnCs + (size_t)T * kDnCT;
+    bse = __ldg(tp + rho), wst = tp + 16;
+  } else {
+    wst = WS + (size_t)e * kDnScales + ((size_t)T * kDnKB) * 16 + rho;
+  }
   constexpr int nst = kInterR / kStage;  // 2
   for (int q0 = 0; q0 < np; q0 += MT) {
     auto load = [&](int st, int buf) {
@@ -435,7 +530,10 @@ __global__ void __launch_bounds__(128) k_down(const uint2* __restrict__ W, const
 #pragma unroll
       for (int kb = 0; kb < kStage / 32; kb++) {
         wf[kb] = __ldg(wt + (size_t)(st * (kStage / 32) + kb) * 32);
-        sf[kb] = __ldg(wst + (size_t)(st * (kStage / 32) + kb) * 16);
+        if constexpr (CS)  // the k32 step's offset word (expanded at the MMA: the load stays in flight)
+          sf[kb] = __ldg(reinterpret_cast<const uint32_t*>(wst) + st * (kStage / 32) + kb);
+        else
+          sf[kb] = __ldg(wst + (size_t)(st * (kStage / 32) + kb) * 16);
       }
       if (st + 1 < nst) {
         load(st + 1, buf ^ 1);
@@ -450,11 +548,12 @@ __global__ void __launch_bounds__(128) k_down(const uint2* __restrict__ W, const
       for (int kb = 0; kb < kStage / 32; kb++) {
         const uint32_t a0 = gk::e2m1x4_expand(wf[kb].x & 0xFFFF), a1 = gk::e2m1x4_expand(wf[kb].x >> 16);
         const uint32_t a2 = gk::e2m1x4_expand(wf[kb].y & 0xFFFF), a3 = gk::e2m1x4_expand(wf[kb].y >> 16);
+        const uint32_t sa = CS ? cs_d(sf[kb], rho) + bse : sf[kb];
 #pragma unroll
         for (int nt = 0; nt < MT / 8; nt++) {
           const uint8_t* p = bx + (nt * 8 + g) * RB + kb * 32 + 4 * t;
           gk::mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(p),
-                        *reinterpret_cast<const uint32_t*>(p + 16), sf[kb], bs[(nt * 8 + g) * 16 + kb]);
+                        *reinterpret_cast<const uint32_t*>(p + 16), sa, bs[(nt * 8 + g) * 16 + kb]);
         }
       }
       __syncthreads();
@@ -490,19 +589,21 @@ __global__ void k_combine(const float* __restrict__ y, const int* __restrict__ p
   }
 }
 
-template <int MT>
+template <int MT, bool CS>
 void run_experts(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const uint8_t* xs, int slots, cudaStream_t s) {
   constexpr int RB = kStage + kPad;
   const size_t sm_up = 2 * MT * RB + 2 * MT * 16 + 2 * 32 * MT * 4, sm_dn = 2 * MT * RB + 2 * MT * 16;
   static bool attr = false;
   if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(k_up<MT>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm_up)));
-    CUDA_CHECK(cudaFuncSetAttribute(k_down<MT>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm_dn)));
+    CUDA_CHECK(cudaFuncSetAttribute(k_up<MT, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm_up)));
+    CUDA_CHECK(cudaFuncSetAttribute(k_down<MT, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm_dn)));
     attr = true;
   }
-  k_up<MT><<<dim3(32, slots), 128, sm_up, s>>>(E->up, E->ups, xq, xs, S->off, S->act, S->nact, S->prow, S->hq, S->hs);
+  k_up<MT, CS><<<dim3(32, slots), 128, sm_up, s>>>(E->up, CS ? E->upc : E->ups, xq, xs, S->off, S->act, S->nact,
+                                                   S->prow, S->hq, S->hs);
   CUDA_CHECK(cudaGetLastError());
-  k_down<MT><<<dim3(kDnTiles / 4, slots), 128, sm_dn, s>>>(E->dn, E->dns, S->hq, S->hs, S->off, S->act, S->nact, S->y);
+  k_down<MT, CS><<<dim3(kDnTiles / 4, slots), 128, sm_dn, s>>>(E->dn, CS ? E->dnc : E->dns, S->hq, S->hs, S->off,
+                                                               S->act, S->nact, S->y);
   CUDA_CHECK(cudaGetLastError());
 }
 }  // namespace
@@ -527,26 +628,33 @@ void moe_route(const float* logits, const float* bias, const float* scale, int M
 }
 
 namespace {
-template <class OutT>
-void experts(const MoeExperts* E, MoeScratch* S, const uint8_t* lat_q, const uint8_t* lat_s, const int* ids,
-             const float* w, int M, OutT* part, int ld, cudaStream_t s) {
-  if (M <= 0) return;
-  if (M > S->max_rows) qlog::fail("moe", "M %d > scratch %d", M, S->max_rows);
-  if (M <= p035::kMaxM && patch::on(patch::moe_decode)) return p035::run(E, S, lat_q, lat_s, ids, w, M, part, ld, s);
-  if (M > 64 && patch::on(patch::moe_pf_dn)) return p086::run(E, S, lat_q, lat_s, ids, w, M, part, ld, s);
-  if (M > 64 && patch::on(patch::moe_combine)) return p065::run(E, S, lat_q, lat_s, ids, w, M, part, ld, s);
+template <class OutT, bool CS>
+void experts_t(const MoeExperts* E, MoeScratch* S, const uint8_t* lat_q, const uint8_t* lat_s, const int* ids,
+               const float* w, int M, OutT* part, int ld, cudaStream_t s) {
+  if (M <= p035::kMaxM && patch::on(patch::moe_decode))
+    return p035::run<CS>(E, S, lat_q, lat_s, ids, w, M, part, ld, s);
+  if (M > 64 && patch::on(patch::moe_pf_dn)) return p086::run<CS>(E, S, lat_q, lat_s, ids, w, M, part, ld, s);
+  if (M > 64 && patch::on(patch::moe_combine)) return p065::run<CS>(E, S, lat_q, lat_s, ids, w, M, part, ld, s);
   const int P = M * kTopK;
   k_plan<<<kExperts, 256, 0, s>>>(ids, P, 0, S->cnt, S->off, S->prow, S->pidx);
   k_scan<<<1, 32, 0, s>>>(S->cnt, S->off, S->act, S->nact);
   k_plan<<<kExperts, 256, 0, s>>>(ids, P, 1, S->cnt, S->off, S->prow, S->pidx);
   CUDA_CHECK(cudaGetLastError());
   const int slots = std::min(kExperts, P);
-  if (M <= 4) run_experts<8>(E, S, lat_q, lat_s, slots, s);
-  else if (M <= 64) run_experts<16>(E, S, lat_q, lat_s, slots, s);
-  else if (patch::on(patch::moe_prefill)) p037::run_mm(E, S, lat_q, lat_s, P, s);
-  else run_experts<64>(E, S, lat_q, lat_s, slots, s);
+  if (M <= 4) run_experts<8, CS>(E, S, lat_q, lat_s, slots, s);
+  else if (M <= 64) run_experts<16, CS>(E, S, lat_q, lat_s, slots, s);
+  else if (patch::on(patch::moe_prefill)) p037::run_mm<CS>(E, S, lat_q, lat_s, P, s);
+  else run_experts<64, CS>(E, S, lat_q, lat_s, slots, s);
   k_combine<<<M, 256, 0, s>>>(S->y, S->pidx, w, part, ld);
   CUDA_CHECK(cudaGetLastError());
+}
+template <class OutT>
+void experts(const MoeExperts* E, MoeScratch* S, const uint8_t* lat_q, const uint8_t* lat_s, const int* ids,
+             const float* w, int M, OutT* part, int ld, cudaStream_t s) {
+  if (M <= 0) return;
+  if (M > S->max_rows) qlog::fail("moe", "M %d > scratch %d", M, S->max_rows);
+  if (use_cs(E)) return experts_t<OutT, true>(E, S, lat_q, lat_s, ids, w, M, part, ld, s);
+  experts_t<OutT, false>(E, S, lat_q, lat_s, ids, w, M, part, ld, s);
 }
 }  // namespace
 
@@ -581,8 +689,13 @@ void fused(const MoeExperts* E, MoeScratch* S, const float* logits, const float*
            const bf16* lat, int ldl, const uint8_t* lat_q, const uint8_t* lat_s, int M, int* ids, float* w, OutT* part,
            int ld, cudaStream_t s) {
   if (!moe_fused_ok(M) || !lat == !lat_q) qlog::fail("moe", "moe_fused: M %d", M);
-  if (M <= p066::kMaxM) return p066::run(E, S, logits, bias, scale, lat, ldl, lat_q, lat_s, M, ids, w, part, ld, s);
-  p190::run(E, S, logits, bias, scale, lat, ldl, lat_q, lat_s, M, ids, w, part, ld, s);
+  const bool cs = use_cs(E);
+  if (M <= p066::kMaxM) {
+    if (cs) return p066::run<OutT, true>(E, S, logits, bias, scale, lat, ldl, lat_q, lat_s, M, ids, w, part, ld, s);
+    return p066::run<OutT, false>(E, S, logits, bias, scale, lat, ldl, lat_q, lat_s, M, ids, w, part, ld, s);
+  }
+  if (cs) return p190::run<OutT, true>(E, S, logits, bias, scale, lat, ldl, lat_q, lat_s, M, ids, w, part, ld, s);
+  p190::run<OutT, false>(E, S, logits, bias, scale, lat, ldl, lat_q, lat_s, M, ids, w, part, ld, s);
 }
 }  // namespace
 void moe_fused(const MoeExperts* E, MoeScratch* S, const float* logits, const float* bias, const float* scale,

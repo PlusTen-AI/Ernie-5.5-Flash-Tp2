@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.4.18 — 2026-12-13
+- memory and decode, bitwise: the routed experts' UE8M0 weight scales are kept as 2-bit offsets on a per-row base, chosen at load and expanded to the same byte for the same MMA in every expert kernel (P1200 `moe_scale4`, on; a layer with a row whose scales differ by more than 3 keeps the bytes — DSpark stage 2): an expert 3,342,336 → 3,198,976 B (−4.29 %), 3.0 GiB a rank less; KV pool (8 slots, 12 GiB kept free) 16.2 → 19.1 GiB (≈ 7.41M → 8.75M tokens); rounds of 8 sequences 132.7 → 130.0 ms, 4 sequences 91.5 → 89.9, 1 sequence 58.5 → 57.4; 8192-row chunk @0 2,090.8 → 2,083.3 ms; the same tokens
+- prefill, bitwise: the short-K FP8 GEMMs (q_up, DSA q_b / iq / gate, HCA gate, shared down, fc2) rastered over all token tiles at once (each weight tile read from memory once) and their stage copies issued after each k32 step's operand reads instead of in one burst before them (P1022 `f8_rast`, P1024 `f8_ilv`, on) — 8192-row chunk @0 2,086.7 → 2,080.9 ms (3,926 → 3,937 tok/s)
+- prompts arriving together are read together (`server.prefill_gather_ms` 30): while a request that came in is still being tokenized, the first waiting prompt's read waits for it (at most 30 ms; a lone request does not wait), and a packed last step's first drafts come from one draft pass instead of one each; the same output. Measured (8 slots, a coding request, temperature 0, reasoning effort low, 256 tokens): first token at 8 at once 1.046 → 0.547 s (median), total tok/s 8 at once 193.1 → 198.1, 4 at once 129.1 → 139.8
+- patches: 114 in `engine/src/model/patches.def`, 108 on by default
+- common: prompts arriving together read together (`server.prefill_gather_ms`, default 0; with `server.prefill_pack`), the FP8 GEMM library's one-group raster and copies after the operand reads (GemmModel `e8_rast` / `e8_ilv`, default off) — off unless an engine turns them on
+- image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.17 — 2026-12-13
 - prefill, bitwise: the last layer of a prompt chunk computes in full only the rows read after it — the logit rows and DSpark's context rows; the other rows write their KV and indexer keys only, and prompt log-probabilities finish the layer first (P4102 `last_trim`, on) — 8192-row chunk @0 2,187 → 2,110 ms (3,745 → 3,883 tok/s), @128K 2,803 → 2,677 ms (2,922 → 3,060); the kept rows' logits and the next chunk bitwise
 - prefill, bitwise: HCA attention's z ⊙ gate goes straight from wo_a's store into o_proj's FP8 activation at the prefill lanes' rows (the gate staged in shared memory; no bf16 z, no separate quantize launch), and o_proj's second half adds the first's partial from shared memory (P1020 `f8_mulq`, P1021 `f8_eadd`, on) — 8192-row chunk @0 2,103 → 2,084 ms (3,895 → 3,931 tok/s)

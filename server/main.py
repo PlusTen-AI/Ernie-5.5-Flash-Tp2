@@ -336,7 +336,7 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_en
                   think_open=getattr(chat, "think_open", None), think_other=getattr(chat, "think_other", ()),
                   think_answer=getattr(chat, "think_answer", None), ckpt_align=getattr(model, "CKPT_ALIGN", 1),
                   chunk_big=getattr(model, "CHUNK_BIG", 0), pack=bool(sv["prefill_pack"]),
-                  ck_inside=bool(sv["checkpoint_inside"]),
+                  ck_inside=bool(sv["checkpoint_inside"]), gather_ms=float(sv["prefill_gather_ms"]),
                   vcost=VerifyCost(BLOCK, dc["verify_ms"], dc["draft_ms"]) if BLOCK and settings.patch_on(eng, "verify_cost")
                   else None)
 SERVED = sv["served_name"] or names.SERVED  # the model name in the API (empty setting: plus.toml served)

@@ -78,7 +78,8 @@ __device__ __forceinline__ int sel_slot(const Sel& S, int e) {
 
 // ------------------------------------------------------------------------------------------------------------ up
 // grid (32, P): CTA (c, u); 4 warps = the base's tiles (gate 2, up 2). NT n8 tiles of pairs (≤ 8·NT pairs).
-template <int NT, int kS>
+// CS: P1200's scale form (WS = E->upc; a stage holds the steps' offset words, expanded at the MMA)
+template <int NT, int kS, bool CS>
 __global__ void __launch_bounds__(128) k_up35(const uint2* __restrict__ W, const uint8_t* __restrict__ WS,
                                               const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                               const int* __restrict__ ids, int M, uint8_t* hq, uint8_t* hs) {
@@ -106,14 +107,23 @@ __global__ void __launch_bounds__(128) k_up35(const uint2* __restrict__ W, const
   const int e = s_e;
   // weights of this warp's tile, stage 0 in flight first
   const uint2* wt = W + (size_t)e * kUpWords + ((size_t)(c * 4 + warp) * kUpKB) * 32 + lane;
-  const uint8_t* wst = WS + (size_t)e * kUpScales + ((size_t)(c * 4 + warp) * kUpKB) * 16 + g + 8 * (lane & 1);
+  const int rho = g + 8 * (lane & 1);
+  const uint8_t* wst;
+  uint32_t bse = 0;
+  if constexpr (CS) {
+    const uint8_t* tp = WS + (size_t)e * kUpCs + (size_t)(c * 4 + warp) * kUpCT;
+    bse = ld_nc8(tp + rho), wst = tp + 16;
+  } else {
+    wst = WS + (size_t)e * kUpScales + ((size_t)(c * 4 + warp) * kUpKB) * 16 + rho;
+  }
   uint2 wf[2][kS];
   uint32_t sf[2][kS];
   auto ldw = [&](int st, uint2 (&b)[kS], uint32_t (&s)[kS]) {
 #pragma unroll
     for (int i = 0; i < kS; i++) {
       b[i] = ld_na64(wt + (size_t)(st * kS + i) * 32);
-      s[i] = ld_na8(wst + (size_t)(st * kS + i) * 16);
+      if constexpr (CS) s[i] = ld_nc32(wst + 4 * (st * kS + i));
+      else s[i] = ld_na8(wst + (size_t)(st * kS + i) * 16);
     }
   };
   ldw(0, wf[0], sf[0]);
@@ -158,6 +168,7 @@ __global__ void __launch_bounds__(128) k_up35(const uint2* __restrict__ W, const
       const uint2 w = wf[st & 1][i];
       const uint32_t a0 = gk::e2m1x4_expand(w.x & 0xFFFF), a1 = gk::e2m1x4_expand(w.x >> 16);
       const uint32_t a2 = gk::e2m1x4_expand(w.y & 0xFFFF), a3 = gk::e2m1x4_expand(w.y >> 16);
+      const uint32_t sa = CS ? cs_d(sf[st & 1][i], rho) + bse : sf[st & 1][i];
 #pragma unroll
       for (int nt = 0; nt < NT; nt++) {
         uint32_t b0 = 0, b1 = 0, sb = 0;
@@ -166,7 +177,7 @@ __global__ void __launch_bounds__(128) k_up35(const uint2* __restrict__ W, const
           b0 = *reinterpret_cast<const uint32_t*>(p), b1 = *reinterpret_cast<const uint32_t*>(p + 16);
           sb = ssx[(nt * 8 + g) * 64 + kb];
         }
-        gk::mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, b0, b1, sf[st & 1][i], sb);
+        gk::mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, b0, b1, sa, sb);
       }
     }
   }
@@ -191,7 +202,7 @@ __global__ void __launch_bounds__(128) k_up35(const uint2* __restrict__ W, const
 
 // ------------------------------------------------------------------------------------------------------------ down
 // grid 128 / R: CTA = latent tiles R·b … R·b+R−1 (16 rows each) × every selected expert; WN warps.
-template <int NT, int WN, int R, int kS, class OutT>
+template <int NT, int WN, int R, int kS, class OutT, bool CS>
 __global__ void __launch_bounds__(32 * WN) k_dn35(const uint2* __restrict__ W, const uint8_t* __restrict__ WS,
                                                   const uint8_t* hq, const uint8_t* hs, const int* __restrict__ ids,
                                                   const float* __restrict__ wts, int M, OutT* part, int ld) {
@@ -227,19 +238,24 @@ __global__ void __launch_bounds__(32 * WN) k_dn35(const uint2* __restrict__ W, c
 
   uint2 wf[2][kS];
   uint32_t sf[2][kS], bx[2][kS][NT][3];
+  uint32_t sbs[2] = {0, 0};  // CS: the stage's unit's row base
+  const int rho = g + 8 * (lane & 1);
   auto wptr = [&](int q, const uint2*& wt, const uint8_t*& wst) {
     const int e = s_id[q / R], T = blockIdx.x * R + q % R;
     wt = W + (size_t)e * kDnWords + ((size_t)T * kDnKB) * 32 + lane;
-    wst = WS + (size_t)e * kDnScales + ((size_t)T * kDnKB) * 16 + g + 8 * (lane & 1);
+    if constexpr (CS) wst = WS + (size_t)e * kDnCs + (size_t)T * kDnCT;
+    else wst = WS + (size_t)e * kDnScales + ((size_t)T * kDnKB) * 16 + rho;
   };
-  auto ldw = [&](int q, int st, uint2 (&b)[kS], uint32_t (&s)[kS]) {
+  auto ldw = [&](int q, int st, uint2 (&b)[kS], uint32_t (&s)[kS], uint32_t& sb) {
     const uint2* wt;
     const uint8_t* wst;
     wptr(q, wt, wst);
+    if constexpr (CS) sb = ld_nc8(wst + rho);
 #pragma unroll
     for (int i = 0; i < kS; i++) {
       b[i] = ld_na64(wt + (size_t)(st * kS + i) * 32);
-      s[i] = ld_na8(wst + (size_t)(st * kS + i) * 16);
+      if constexpr (CS) s[i] = ld_nc32(wst + 16 + 4 * (st * kS + i));
+      else s[i] = ld_na8(wst + (size_t)(st * kS + i) * 16);
     }
   };
   auto ldx = [&](int q, int st, uint32_t (&x)[kS][NT][3]) {
@@ -264,7 +280,7 @@ __global__ void __launch_bounds__(32 * WN) k_dn35(const uint2* __restrict__ W, c
   };
   constexpr int NS = kDnKB / kS;  // 4
   int q = warp;
-  if (q < nu) ldw(q, 0, wf[0], sf[0]);
+  if (q < nu) ldw(q, 0, wf[0], sf[0], sbs[0]);
   pdl_wait();  // k_up35 complete: hq / hs written
   if (q < nu) ldx(q, 0, bx[0]);
   for (; q < nu; q += WN) {
@@ -275,10 +291,10 @@ __global__ void __launch_bounds__(32 * WN) k_dn35(const uint2* __restrict__ W, c
     for (int st = 0; st < NS; st++) {
       const int nb = (st + 1) & 1;
       if (st + 1 < NS) {
-        ldw(q, st + 1, wf[nb], sf[nb]);
+        ldw(q, st + 1, wf[nb], sf[nb], sbs[nb]);
         ldx(q, st + 1, bx[nb]);
       } else if (q + WN < nu) {
-        ldw(q + WN, 0, wf[nb], sf[nb]);
+        ldw(q + WN, 0, wf[nb], sf[nb], sbs[nb]);
         ldx(q + WN, 0, bx[nb]);
       }
 #pragma unroll
@@ -286,9 +302,10 @@ __global__ void __launch_bounds__(32 * WN) k_dn35(const uint2* __restrict__ W, c
         const uint2 w = wf[st & 1][i];
         const uint32_t a0 = gk::e2m1x4_expand(w.x & 0xFFFF), a1 = gk::e2m1x4_expand(w.x >> 16);
         const uint32_t a2 = gk::e2m1x4_expand(w.y & 0xFFFF), a3 = gk::e2m1x4_expand(w.y >> 16);
+        const uint32_t sa = CS ? cs_d(sf[st & 1][i], rho) + sbs[st & 1] : sf[st & 1][i];
 #pragma unroll
         for (int nt = 0; nt < NT; nt++)
-          gk::mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, bx[st & 1][i][nt][0], bx[st & 1][i][nt][1], sf[st & 1][i],
+          gk::mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, bx[st & 1][i][nt][0], bx[st & 1][i][nt][1], sa,
                         bx[st & 1][i][nt][2]);
       }
     }
@@ -313,7 +330,7 @@ __global__ void __launch_bounds__(32 * WN) k_dn35(const uint2* __restrict__ W, c
   }
 }
 
-template <int NT, int WN, int R, int SU, int SD, class OutT>
+template <int NT, int WN, int R, int SU, int SD, bool CS, class OutT>
 void launch(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const uint8_t* xs, const int* ids, const float* w,
             int M, OutT* part, int ld, cudaStream_t s) {
   static_assert(64 * WN >= 8 * NT * kTopK, "sel_build: two pairs per thread");
@@ -321,7 +338,8 @@ void launch(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const uint8_t
   const int P = M * kTopK;
   const size_t sm_up = 2 * 32 * MT * 4 + std::min(M, MT) * (kLatent + 16 + 64);
   const size_t sm_dn = size_t(P) * 16 * R * 4;
-  k_up35<NT, SU><<<dim3(32, std::min(P, kExperts)), 128, sm_up, s>>>(E->up, E->ups, xq, xs, ids, M, S->hq, S->hs);
+  k_up35<NT, SU, CS><<<dim3(32, std::min(P, kExperts)), 128, sm_up, s>>>(E->up, CS ? E->upc : E->ups, xq, xs, ids, M,
+                                                                         S->hq, S->hs);
   CUDA_CHECK(cudaGetLastError());
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(kDnTiles / R);
@@ -333,15 +351,15 @@ void launch(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const uint8_t
   at[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = at;
   cfg.numAttrs = 1;
-  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dn35<NT, WN, R, SD, OutT>, E->dn, E->dns, (const uint8_t*)S->hq, (const uint8_t*)S->hs,
-                                ids, w, M, part, ld));
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dn35<NT, WN, R, SD, OutT, CS>, E->dn, (const uint8_t*)(CS ? E->dnc : E->dns),
+                                (const uint8_t*)S->hq, (const uint8_t*)S->hs, ids, w, M, part, ld));
 }
 
 // M ≤ kMaxM
-template <class OutT>
+template <bool CS, class OutT>
 void run(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const uint8_t* xs, const int* ids, const float* w,
          int M, OutT* part, int ld, cudaStream_t s) {
-  launch<1, 4, 1, 8, 8>(E, S, xq, xs, ids, w, M, part, ld, s);
+  launch<1, 4, 1, 8, 8, CS>(E, S, xq, xs, ids, w, M, part, ld, s);
 }
 
 }  // namespace p035

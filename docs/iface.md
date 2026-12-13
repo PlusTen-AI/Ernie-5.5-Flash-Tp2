@@ -99,7 +99,7 @@ conc_prof.py prints its `[pick]` line when it finds `pick_rounds_mtp`, and reads
 | kind | rows | called by the server as |
 |---|---|---|
 | PROMPT | a prompt chunk that is not the prompt's last rows (server.prefill_pack: several prompts' chunks) | `fill` |
-| LAST | a prompt's last rows (one sequence; server.prefill_pack: several prompts' last rows, then each one's `spec_begin` from its own logit row) | `step` (draft rounds) · `run` (plain decoding) |
+| LAST | a prompt's last rows (one sequence; server.prefill_pack: several prompts' last rows, then each one's `spec_begin` from its own logit row — with server.prefill_gather_ms `draft` false, then one `spec_draft` over them) | `step` (draft rounds) · `run` (plain decoding) |
 | INJECT | forced tokens: [last] + T | `step` (draft rounds) · `fill` (plain decoding) |
 | DECODE | one row a sequence | `run` (plain decoding) |
 | VERIFY | a verify step's rows | tests (`spec_round` verifies inside the engine) |
@@ -120,7 +120,9 @@ sequences — e.g. lanes or row splits that a step's total rows switch on must k
    True)` → `Scheduler(...)`, which calls `m.ckpt_init(n)` when `peek.ckpt_on()` and n > 0 → serving.
 3. A request: placement (`ckpt_restore` / `ckpt_share` / `reset`) → (`pen_begin`) → `fill(PROMPT, …)` chunks
    (`ckpt_save` at the planned points; server.checkpoint_inside: `fill_ckpt` for a fill a planned point lies inside;
-   server.prefill_pack: several requests' chunks in one `fill`, their last rows in one `step` / `run`) → draft rounds: `step(LAST, …)` + `spec_begin`; plain: `run(LAST, …)` → rounds
+   server.prefill_pack: several requests' chunks in one `fill`, their last rows in one `step` / `run` — with
+   server.prefill_gather_ms the prompts arriving together, their `spec_begin`s without drafts and then one
+   `spec_draft`) → draft rounds: `step(LAST, …)` + `spec_begin`; plain: `run(LAST, …)` → rounds
    (`spec_round` / `spec_copy` / `run(DECODE, …)`); a forced token: `spec_last`; forced tool-call tokens: `step(INJECT)`
    + `spec_begin` (draft rounds) or `fill(INJECT)` (plain). LRU: `ckpt_drop`. Every 5 s: `mem_free` (below the floor:
    `mem_reclaim`, then `mem_free` again).

@@ -118,7 +118,9 @@ template <bool kSm>
 constexpr int dyn_smem(int groups) {
   return kSm ? kSmM * kSmRB + kSmM * 64 + groups * 2 * 32 * kSmM * 4 : groups * kGroupSmem;
 }
-template <class OutT, int kGroups, bool kSm>
+// CS: P1200's scale form (WSu / WSd = E->upc / E->dnc): a stage's weight scales = 32 B of offset words (one byte a lane,
+// spread by the same shuffles), plus the item's tile base of the lane's row (one byte, loaded with the item's stage 0)
+template <class OutT, int kGroups, bool kSm, bool CS>
 __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
     const uint2* __restrict__ Wu, const uint8_t* __restrict__ WSu, const uint2* __restrict__ Wd,
     const uint8_t* __restrict__ WSd, const float* __restrict__ lg, const float* __restrict__ bias,
@@ -233,24 +235,37 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
     if (tk < u_end) {
       const int r = tk - q_end, e = s_e[r >> 5], c = r & 31;
       wt = Wu + (size_t)e * kUpWords + ((size_t)(c * 4 + w4) * kUpKB) * 32 + lane;
-      wst = WSu + (size_t)e * kUpScales + ((size_t)(c * 4 + w4) * kUpKB) * 16;
+      if constexpr (CS) wst = WSu + (size_t)e * kUpCs + (size_t)(c * 4 + w4) * kUpCT;
+      else wst = WSu + (size_t)e * kUpScales + ((size_t)(c * 4 + w4) * kUpKB) * 16;
     } else {
       const int r = tk - u_end, e = s_e[r >> 5], T = 4 * (r & 31) + w4;
       wt = Wd + (size_t)e * kDnWords + ((size_t)T * kDnKB) * 32 + lane;
-      wst = WSd + (size_t)e * kDnScales + ((size_t)T * kDnKB) * 16;
+      if constexpr (CS) wst = WSd + (size_t)e * kDnCs + (size_t)T * kDnCT;
+      else wst = WSd + (size_t)e * kDnScales + ((size_t)T * kDnKB) * 16;
     }
   };
   uint2 wf[2][kS];
   // weight scales: a stage's 8 k32 steps × 16 rows = 128 contiguous bytes, one 32-bit load a lane (lane L: step L / 4,
-  // bytes 4·(L % 4) …); the byte of row g + 8·(lane & 1) at step i comes from lane 4i + its word by one shuffle
+  // bytes 4·(L % 4) …); the byte of row g + 8·(lane & 1) at step i comes from lane 4i + its word by one shuffle.
+  // CS: the stage's 8 offset words = 32 bytes, one byte a lane (lane L: step L / 4, rows 4·(L % 4) … at 2 bits each) —
+  // the same lane 4i + s_src holds row g + 8·(lane & 1)'s field, at bits 2·(g & 3); + the row's base (bse)
   static_assert(kS == 8, "one 128-byte scale load a stage");
   uint32_t sf[2];
-  const int s_src = 2 * (lane & 1) + (lane >> 4), s_sh = 8 * (g & 3);
-  auto sfa = [&](uint32_t raw, int i) { return (__shfl_sync(0xffffffffu, raw, 4 * i + s_src) >> s_sh) & 0xFFu; };
+  uint32_t bse = 0, bnx = 0;  // CS: the current / next item's base of row rho
+  const int s_src = 2 * (lane & 1) + (lane >> 4), s_sh = 8 * (g & 3), rho = g + 8 * (lane & 1);
+  auto sfa = [&](uint32_t raw, int i) {
+    if constexpr (CS) return ((__shfl_sync(0xffffffffu, raw, 4 * i + s_src) >> (2 * (g & 3))) & 3u) + bse;
+    else return (__shfl_sync(0xffffffffu, raw, 4 * i + s_src) >> s_sh) & 0xFFu;
+  };
   auto ldw = [&](const uint2* wt, const uint8_t* wst, int st, uint2 (&bw)[kS], uint32_t& s) {
 #pragma unroll
     for (int i = 0; i < kS; i++) bw[i] = p035::ld_na64(wt + (size_t)(st * kS + i) * 32);
-    s = ld_na32(wst + (size_t)st * kS * 16 + 4 * lane);
+    if constexpr (CS) s = p035::ld_na8(wst + 16 + st * kS * 4 + lane);
+    else s = ld_na32(wst + (size_t)st * kS * 16 + 4 * lane);
+  };
+  auto ldb = [&](const uint8_t* wst) -> uint32_t {
+    if constexpr (CS) return p035::ld_nc8(wst + rho);
+    else return 0u;
   };
 
   // one ring stage of the B rows: pair j's k32 steps [st·kS, +kS) (256 B) and the 16 scale bytes holding them
@@ -298,6 +313,7 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
   if (tk >= q_end && tk < n_all) {
     wptr(tk, wt, wst);
     ldw(wt, wst, 0, wf[0], sf[0]);
+    bse = ldb(wst);
   }
   while (tk < n_all) {
     int nxt = 0;
@@ -312,6 +328,7 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
       if (tn >= q_end && tn < n_all) {
         wptr(tn, nwt, nwst);
         ldw(nwt, nwst, 0, wf[0], sf[0]);
+        bnx = ldb(nwst);
       }
     };
     if (tk < q_end) {
@@ -490,7 +507,7 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
         }
       }
     }
-    tk = tn, wt = nwt, wst = nwst;
+    tk = tn, wt = nwt, wst = nwst, bse = bnx;
   }
   // ---- the last CTA out resets the counters
   __syncthreads();
@@ -506,7 +523,7 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
   }
 }
 
-template <class OutT, int kGroups, bool kSm>
+template <class OutT, int kGroups, bool kSm, bool CS>
 void run2(const MoeExperts* E, MoeScratch* S, const float* lg, const float* bias, const float* scale, const bf16* lat,
           int ldl, const uint8_t* lq, const uint8_t* ls, int M, int* ids, float* w, OutT* part, int ld, cudaStream_t s) {
   constexpr int smem = dyn_smem<kSm>(kGroups);
@@ -514,8 +531,10 @@ void run2(const MoeExperts* E, MoeScratch* S, const float* lg, const float* bias
     int dev = 0, sms = 0, occ = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    CUDA_CHECK(cudaFuncSetAttribute(k_fused66<OutT, kGroups, kSm>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_fused66<OutT, kGroups, kSm>, 128 * kGroups, smem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_fused66<OutT, kGroups, kSm, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    smem));
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_fused66<OutT, kGroups, kSm, CS>, 128 * kGroups,
+                                                             smem));
     return sms * std::max(1, occ);
   }();
   cudaLaunchConfig_t cfg = {};
@@ -528,17 +547,17 @@ void run2(const MoeExperts* E, MoeScratch* S, const float* lg, const float* bias
   at[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = at;
   cfg.numAttrs = 1;
-  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_fused66<OutT, kGroups, kSm>, E->up, (const uint8_t*)E->ups, E->dn,
-                                (const uint8_t*)E->dns, lg, bias, scale, lat, ldl, lq, ls, M, ids, w, S->dlat,
-                                S->dlat + kMaxM * kLatent, S->hq, S->hs, S->y, reinterpret_cast<Cnt*>(S->dcnt), part,
-                                ld));
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_fused66<OutT, kGroups, kSm, CS>, E->up, (const uint8_t*)(CS ? E->upc : E->ups),
+                                E->dn, (const uint8_t*)(CS ? E->dnc : E->dns), lg, bias, scale, lat, ldl, lq, ls, M, ids,
+                                w, S->dlat, S->dlat + kMaxM * kLatent, S->hq, S->hs, S->y,
+                                reinterpret_cast<Cnt*>(S->dcnt), part, ld));
 }
 
-template <class OutT>
+template <class OutT, bool CS>
 void run(const MoeExperts* E, MoeScratch* S, const float* lg, const float* bias, const float* scale, const bf16* lat,
          int ldl, const uint8_t* lq, const uint8_t* ls, int M, int* ids, float* w, OutT* part, int ld, cudaStream_t s) {
-  if (M <= kSmM) return run2<OutT, 2, true>(E, S, lg, bias, scale, lat, ldl, lq, ls, M, ids, w, part, ld, s);
-  run2<OutT, 2, false>(E, S, lg, bias, scale, lat, ldl, lq, ls, M, ids, w, part, ld, s);
+  if (M <= kSmM) return run2<OutT, 2, true, CS>(E, S, lg, bias, scale, lat, ldl, lq, ls, M, ids, w, part, ld, s);
+  run2<OutT, 2, false, CS>(E, S, lg, bias, scale, lat, ldl, lq, ls, M, ids, w, part, ld, s);
 }
 
 }  // namespace p066

@@ -40,7 +40,13 @@ take turns, one chunk each (the one served longest ago first). server.prefill_pa
 its call with the other prompts whose rest fits in a chunk (fewest left first) and whose next piece is of its kind —
 fills in one fill(PROMPT) of several sequences, last rows in one LAST step (then each one's first token from its own
 logit row) — while all the rows stay within a chunk; each prompt's pieces, checkpoints and tokens are the ones it gets
-read alone (the engine gives a row the same bits whatever rows share its step). One screen line per finished request.
+read alone (the engine gives a row the same bits whatever rows share its step). server.prefill_gather_ms (with
+prefill_pack): prompts arriving together are read together — while the HTTP front still makes the prompt of a request
+that came in (Scheduler.arrive, until its submit), no prompt's first read starts (the decode round runs; nothing
+decoding: the loop waits for that submit), at most prefill_gather_ms after the first waiting prompt came and while a
+slot is free for it — so a burst's first prompt is not read alone with the others waiting behind its step; and a
+packed LAST step's first drafts come from one spec_draft, not a draft pass each. Only the calls change (the same pieces,
+checkpoints, tokens and drafts). One screen line per finished request.
 Thinking: a budget (server setting or the request's) and the loop guard close the thinking by putting </think> in
 place of the next token (it has not run yet, so nothing else changes). tool_choice required / named: the call's
 opening tokens follow </think> at once (thinking on) or end the prompt (thinking off). A reply that opens its own blocks
@@ -193,6 +199,7 @@ PUSH_DELAY_S = 0.0002  # the pusher starts this long after a wake-up: the engine
 MIN_PIECE = 512        # server.decode_chunk: a prompt piece has at least this many rows (well above the decode-path
                        # rows, ≤ 128, so a piece runs the prefill kernels as the whole chunk does)
 PLACE_RETRY_S = 0.05   # a request waiting to be placed while nothing runs is tried again this soon
+GATHER_POLL_S = 0.002  # server.prefill_gather_ms: a held read (nothing ran) looks again this soon (a submit wakes it)
 CKPT_TAIL = 1024       # P146: a checkpoint this many tokens before a prompt's end (the same text, another question)
 CKPT_GAP = 512         # P146: planned checkpoints closer than this to the reuse start, the prompt's last row or another
                        # of the slot's checkpoints are not taken
@@ -367,6 +374,7 @@ class Req:
         self.lp, self.lp_gen, self.lp_out = None, False, None
         self.salt = None         # cache_salt (None: none)
         self.ignore_eos = False  # an end token does not end the reply
+        self.arr = None  # server.prefill_gather_ms: Scheduler.arrive's key (the HTTP front), cleared by submit
 
     @property
     def penalised(self):
@@ -455,11 +463,16 @@ class Scheduler:
     def __init__(self, eng, eos, slots, ctx, chunk, think_end=None, loop_guard=True, block=0, kv=None,
                  checkpoints=128, checkpoint_every=8192, prefill_marks=False, copy=False, copy_rows=64, copy_match=8,
                  vcost=None, decode_chunk=0, prob_drafts=False, msg_start=(), think_open=None, think_other=(),
-                 think_answer=None, ckpt_align=1, chunk_big=0, copy_shared=0, pack=False, ck_inside=False):
+                 think_answer=None, ckpt_align=1, chunk_big=0, copy_shared=0, pack=False, ck_inside=False,
+                 gather_ms=0):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
         # server.prefill_pack: the pieces of several prompts being read in one call (_pack; the engine gives a row the
         # same bits whatever rows share its step — docs/iface.md §1.3)
         self.pack = bool(pack)
+        # server.prefill_gather_ms (with prefill_pack; s): a prompt's first read waits this long at most for the requests
+        # the HTTP front is still making prompts for (_hold); _arr: arrive()'s key → its time, cleared by submit
+        self.gather = max(0.0, float(gather_ms)) / 1e3 if self.pack else 0.0
+        self._arr, self._an, self._held = {}, 0, False
         # server.checkpoint_inside: a planned checkpoint point saved inside the fill that reads past it (the engine's
         # optional fill_ckpt) instead of ending the fill there
         self.ck_in = bool(ck_inside) and hasattr(getattr(eng, "eng", eng), "fill_ckpt")
@@ -537,8 +550,21 @@ class Scheduler:
         self._media_busy = False  # media.idle has work left (MODEL)
         self.draining, self.deadline, self.error = False, None, None
 
+    def arrive(self):
+        """(the HTTP thread) a request came in and its prompt is being made → a key for its Req.arr (submit clears it);
+        server.prefill_gather_ms holds prompt reads back for it (_hold — one that never comes, e.g. a refused request,
+        ages out with the window). None: no window."""
+        if not self.gather:
+            return None
+        self._an += 1
+        self._arr[self._an] = time.time()
+        return self._an
+
     def submit(self, r):
         self.inbox.put(r)
+        k = getattr(r, "arr", None)
+        if k is not None:  # (after the put: the loop always sees the request or its arrival)
+            self._arr.pop(k, None)
 
     # ---- stopping (called from other threads) ------------------------------------------------------------------
     def drain(self, deadline):
@@ -799,6 +825,24 @@ class Scheduler:
                 n += pc[1] - pc[0]
         return (rs, pcs) if len(rs) > 1 else None
 
+    def _hold(self, pf):
+        """server.prefill_gather_ms: hold the prompts' reads back this loop pass — while a request whose prompt the HTTP
+        front is still making (arrive, not yet submitted) could join their first call: none of them read yet, a slot
+        free for it, less than the window since the first of them came (its Req.t0). Arrivals older than the window are
+        dropped (a request that never came)."""
+        if not self.gather or not self._arr or any(r.pf > r.cached for r in pf):
+            return False
+        now = time.time()
+        if now - min(r.t0 for r in pf) >= self.gather or all(s.req is not None for s in self.slots):
+            return False
+        live = False
+        for k, t in self._arr.copy().items():  # (a copy: the HTTP thread adds and clears entries)
+            if now - t >= self.gather:
+                self._arr.pop(k, None)
+            else:
+                live = True
+        return live
+
     def _args(self, rs, ctrs):
         """run()'s per-sequence sampling arguments (positional: the command link forwards no keywords)"""
         return ([r.temp for r in rs], [r.top_k for r in rs], [r.top_p for r in rs], [r.min_p for r in rs],
@@ -948,7 +992,9 @@ class Scheduler:
         """server.prefill_pack: one call over several prompts' pieces (g = (requests, their _piece), all fills or all
         last pieces; slots, rows and next tokens in the requests' order): fill(PROMPT) — then each one's books and
         checkpoints as alone — or the LAST step (draft rounds: step, then each one's first token and drafts from its
-        logit row: the step's rows are the sequences' last rows in order; plain decoding: run with each one's sampling)"""
+        logit row: the step's rows are the sequences' last rows in order — server.prefill_gather_ms: the first tokens,
+        then their drafts in one spec_draft, one draft pass instead of one each; plain decoding: run with each one's
+        sampling)"""
         rs, pcs = g
         ids, pos, sl, ss, nx = [], [], [], [0], []
         for r, (c0, c1, *_) in zip(rs, pcs):
@@ -973,7 +1019,11 @@ class Scheduler:
         if self.block:
             self.eng.step(iface.LAST, ids, pos, sl, ss, False, [])
             self._gm_send(rs)
-            toks = [self._begin(r, b) for b, r in enumerate(rs)]
+            if self.gather:  # server.prefill_gather_ms: their first drafts in one pass (each from its kept LAST row)
+                toks = [self._begin(r, b, False) for b, r in enumerate(rs)]
+                self.eng.spec_draft(sl)
+            else:
+                toks = [self._begin(r, b) for b, r in enumerate(rs)]
         else:
             self._gm_send(rs)
             toks = self.eng.run(iface.LAST, ids, pos, sl, ss, *self._args(rs, [len(r.prompt) for r in rs]))
@@ -1088,14 +1138,15 @@ class Scheduler:
                 r.gm_pend = True
 
     # ---- draft rounds -------------------------------------------------------------------------------------------
-    def _begin(self, r, lrow=0):
+    def _begin(self, r, lrow=0, draft=True):
         """The last step's logits row lrow → r's first token (its sampling, counter = the token's position), then the
-        drafts for its first round from that row."""
+        drafts for its first round from that row (draft false: the caller's spec_draft makes them — a packed LAST step's
+        sequences in one draft pass)."""
         if self.copy:
             self.copy.stop(r)
             r.cp_nodraft = False
         return self.eng.spec_begin(r.slot.i, r.temp, r.seed, lrow, r.top_k, r.top_p, r.min_p, r.pen[0], r.pen[1],
-                                   r.pen[2], True)
+                                   r.pen[2], draft)
 
     def _forced(self, r, t):
         """The server put another token in place of t (a forced </think>): the engine's last token becomes that one
@@ -1469,13 +1520,15 @@ class Scheduler:
                 # idle (nothing runs — requests waiting for memory too): wait for a request, the memory watch's
                 # next read or a drain; else take what came without waiting
                 block = not (self.running or self.draining or self._media_busy)
+                # (a request waiting to be placed: retried within PLACE_RETRY_S — the memory watch alone would sleep
+                # kv.poll_s before the next try)
+                tmo = PLACE_RETRY_S if self.waiting else self.kv.poll_s if self.kv is not None else None
+                if not block and self._held:  # server.prefill_gather_ms: the last pass held its read, nothing ran
+                    block, tmo = True, GATHER_POLL_S
                 if block:
                     self._flush(True)
                 while True:  # (kvguard: idle, the loop still wakes for the memory watch)
-                    # (a request waiting to be placed: retried within PLACE_RETRY_S — the memory watch alone would
-                    # sleep kv.poll_s before the next try)
-                    r = self.inbox.get(block=block, timeout=PLACE_RETRY_S if block and self.waiting else
-                                       self.kv.poll_s if block and self.kv is not None else None)
+                    r = self.inbox.get(block=block, timeout=tmo if block else None)
                     if r is not None:  # None: a wake-up (drain)
                         self.waiting.append(r)
                     block = False
@@ -1507,7 +1560,8 @@ class Scheduler:
                     break
                 self.running.append(self.waiting.pop(0))
             pf = [r for r in self.running if r.state == "prefill"]
-            if pf:
+            held = bool(pf) and self._hold(pf)  # server.prefill_gather_ms: requests on their way join the first read
+            if pf and not held:
                 r = self._next_prefill(pf)
                 g = self._pack(pf, r) if self.pack and len(pf) > 1 else None  # server.prefill_pack
                 now = time.time()
@@ -1533,6 +1587,7 @@ class Scheduler:
             dec = self._kv_grow([(r, n) for r in dec])
             if dec:
                 self._kv_call(self._spec_round if self.block else self._round, dec)
+            self._held = held and not (inj or dec)  # (nothing ran: the next pass waits for the submit, ≤ GATHER_POLL_S)
             if MEDIA_IDLE is not None:  # MODEL: the media side's gap (server/media.py idle)
                 t0 = time.time()
                 self._media_busy = bool(MEDIA_IDLE(self.eng, MEDIA_IDLE_S))

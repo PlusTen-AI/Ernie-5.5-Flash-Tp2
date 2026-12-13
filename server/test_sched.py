@@ -10,6 +10,10 @@ Scenes:
   pack     server.prefill_pack: five prompts at once share fills and LAST steps (several sequences a call, ≤ chunk
            rows); each request's tokens, drafts (MTP-style drafter), checkpoints and reuse = reading alone (plain,
            draft, draft + copy rounds)
+  gather   server.prefill_gather_ms: five requests that came in together (arrive, then submitted 4 ms apart), idle and
+           while a reply decodes — one fill + one LAST step of all five, their first drafts by one spec_draft (not the
+           first prompt alone); tokens, drafts and checkpoints = without the window; a lone request does not wait, an
+           arrival that never comes holds a read the window at most
   inside   server.checkpoint_inside: the planned point inside a fill saved by fill_ckpt (one prompt fill, not two), the
            same tokens, drafts and restore point as cutting the fill; a refused save leaves its buffer free
   b1       a long session in one slot (prefill chunks with checkpoints, P146) whose own checkpoints fill the pool: every
@@ -147,7 +151,7 @@ class Run:
 
     def __init__(self, slots=2, ctx=8192, chunk=256, block=0, copy=False, pool_gib=1.0, checkpoints=16, every=1024,
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
-                 align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False):
+                 align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0):
         self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -163,7 +167,7 @@ class Run:
                            checkpoints=checkpoints, checkpoint_every=every, copy=copy, copy_rows=64, copy_match=8,
                            decode_chunk=decode_chunk, msg_start=(MSG,), ckpt_align=align, chunk_big=big,
                            copy_shared=self.eng.cfg["logit_rows"] if copy_shared else 0, pack=pack,
-                           ck_inside=inside)
+                           ck_inside=inside, gather_ms=gather)
         self.t = threading.Thread(target=self.s.run, daemon=True, name="sched")
         self.t.start()
 
@@ -1215,6 +1219,74 @@ def scene_pack():
                   f"{next((s for s in a[2] if a[2][s] != b[2].get(s)), '?')})")
 
 
+def scene_gather():
+    """server.prefill_gather_ms (with prefill_pack): a burst of five requests that came in together (Scheduler.arrive
+    for each, then submitted 4 ms apart as the HTTP front hands them over) — with the window the first prompt is not read
+    alone: one fill and one LAST step of all five, their first drafts by one spec_draft (spec_begin without drafts);
+    also while another reply decodes (its rounds run while the read waits); every request's tokens, drafts (MTP-style
+    drafter) and checkpoints = without the window (the first read alone, today's calls); plain decoding and draft
+    rounds. A lone request does not wait; an arrival that never comes holds a read the window at most."""
+    Ps = [chat(140 + 7 * i, 80 + i) for i in range(5)]
+    A = chat(200, 90)  # the reply already running (busy)
+    for mode, kw in (("draft", {"block": 4, "mtp": True}), ("plain", {})):
+        for busy in (False, True):
+            got = {}
+            for g in (0, 300):
+                R = Run(slots=6, chunk=2048, checkpoints=32, pack=True, gather=g, **kw)
+                dr = _drafts_by_slot(R.eng) if kw else {}
+                R.eng.delay = 0.01  # (a step takes a while)
+                a = R.ask(A, 150) if busy else None
+                while a is not None and not a.out:
+                    time.sleep(0.005)
+                n0 = len(R.eng.log)
+                keys = [R.s.arrive() for _ in Ps]
+                check((keys[0] is None) == (g == 0), f"{mode} gather {g}: arrive → {keys[0]}")
+                cs = []
+                for p, k in zip(Ps, keys):
+                    cs.append(R.ask(p, 40, arr=k))
+                    time.sleep(0.004)
+                for c in cs + ([a] if a else []):
+                    c.wait()
+                R.stop()
+                tag, sl = f"{mode} {'busy' if busy else 'idle'} gather {g}", sorted(c.r.slot.i for c in cs)
+                log = R.eng.log[n0:]
+                fills = [x for n, x in log if n == "fill" and x[0] == iface.PROMPT and set(x[3]) <= set(sl)]
+                lasts = [x for n, x in log if n in ("step", "run") and x[0] == iface.LAST]
+                if g:
+                    check(len(fills) == 1 and sorted(fills[0][3]) == sl and len(lasts) == 1 and sorted(lasts[0][3]) == sl,
+                          f"{tag}: fills {[x[3] for x in fills]}, LAST steps {[x[3] for x in lasts]} (one each of {sl})")
+                else:
+                    check(len(fills) > 1 and (busy or len(fills[0][3]) == 1),
+                          f"{tag}: fills {[x[3] for x in fills]} (without the window: the burst in several fills, idle "
+                          "the first prompt alone)")
+                if kw:
+                    begins = [x for n, x in log if n == "spec_begin"]
+                    one = [x[0] for n, x in log if n == "spec_draft"]
+                    check(all(x[-1] == (not g) for x in begins) and (sorted(sl) in [sorted(s) for s in one]) == bool(g),
+                          f"{tag}: spec_begin drafts {[x[-1] for x in begins]}, spec_draft {one}")
+                got[g] = ([c.out for c in cs] + ([a.out] if a else []), dr,
+                          [sorted(p for p, _ in R.s.slots[i].ck.values()) for i in sl])
+                for i, c in enumerate(cs):
+                    check(c.fin == "length", f"{tag}: request {i} ended {c.fin}")
+            x, y = got[0], got[300]
+            for i in range(len(x[0])):
+                check(x[0][i] == y[0][i], f"{mode} busy {busy}: request {i} tokens differ at {diff(x[0][i], y[0][i])}")
+            check(x[1] == y[1], f"{mode} busy {busy}: the drafts differ (slot "
+                  f"{next((s for s in x[1] if x[1][s] != y[1].get(s)), '?')})")
+            check(x[2] == y[2], f"{mode} busy {busy}: checkpoints {y[2]} (without the window {x[2]})")
+    # a lone request reads at once; an arrival that never comes (a refused request) holds a read ≤ the window
+    R = Run(slots=2, chunk=2048, pack=True, gather=300, block=4)
+    k = R.s.arrive()
+    c = R.ask(Ps[0], 4, arr=k).wait()
+    lone = c.r.t_first - c.r.t0
+    R.s.arrive()
+    d = R.ask(Ps[1], 4).wait()
+    late = d.r.t_first - d.r.t0
+    R.stop()
+    check(lone < 0.15, f"a lone request's first token after {lone:.3f} s (the window 0.3 s)")
+    check(0.25 <= late < 1.0, f"a read behind an arrival that never came: first token after {late:.3f} s (window 0.3)")
+
+
 def scene_inside():
     """server.checkpoint_inside: a planned checkpoint inside a fill is saved there by the engine (fill_ckpt) instead of
     ending the fill — one prompt step fewer, the same checkpoint points, tokens and drafts (MTP-style drafter); an edited
@@ -1254,7 +1326,7 @@ def scene_inside():
           f"refused save: {c.fin}, checkpoints {held}, free buffers {len(R.s.ck_free)} of 4")
 
 
-SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
+SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "gather": scene_gather, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim}

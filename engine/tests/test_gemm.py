@@ -45,7 +45,7 @@ m.open(a.model, a.table)
 wm = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
 files = {}
 PATCHES = ("f8_decode", "f8_prefill", "f8_fuse_act", "f8_pdl", "f8_multi", "f8_tile", "f8_tile_epi", "f8_tile_chain",
-           "f8_tile_seq", "f8_situ_epi", "f8_mulq", "f8_eadd")
+           "f8_tile_seq", "f8_situ_epi", "f8_mulq", "f8_eadd", "f8_rast", "f8_ilv")
 
 
 def patches(on):
@@ -180,17 +180,18 @@ if a.sites:
     for p_ in ("f8_decode", "f8_prefill", "f8_fuse_act", "f8_pdl", "f8_multi", "f8_fuse_ops", "f8_tile", "f8_tile_epi",
                "f8_tile_chain"):
         m.set_patch(p_, True)
-    # variants: (label, P1010 on, its forced config or −1, P1011 on, P1020 on, P1021 on); --variants
-    # cur,patch,mq,ea,new,c3,c6s: current (P1010 / P1011 / P1020 / P1021 off), patch (P1010 / P1011 on, the measured
-    # configs), mq (+ P1020), ea (+ P1021), new (+ both), cN = P1010 with config N forced (+ P1011 with 's'; P1020 /
-    # P1021 on)
+    # variants: (label, P1010 on, its forced config or −1, P1011 on, P1020 on, P1021 on, P1024 on, P1022 on);
+    # --variants cur,patch,mq,ea,new,rs,il,ril,c3,c6s: current (P1010 / P1011 / P1020 / P1021 / P1022 / P1024 off), patch
+    # (P1010 / P1011 on, the measured configs), mq (+ P1020), ea (+ P1021), new (+ both), rs (new + P1022 f8_rast), il
+    # (new + P1024 f8_ilv), ril (new + both), cN = P1010 with config N forced (+ P1011 with 's'; P1020 / P1021 on)
     def var(t):
         if t == "cur":
-            return ("current", False, -1, False, False, False)
-        if t in ("patch", "mq", "ea", "new"):
-            return (t, True, -1, True, t in ("mq", "new"), t in ("ea", "new"))
+            return ("current", False, -1, False, False, False, False, False)
+        if t in ("patch", "mq", "ea", "new", "rs", "il", "ril"):
+            return (t, True, -1, True, t not in ("patch", "ea"), t not in ("patch", "mq"), t in ("il", "ril"),
+                    t in ("rs", "ril"))
         return (f"P1010 c{t[1:].rstrip('s')}" + ("+P1011" if t.endswith("s") else ""), True, int(t[1:].rstrip("s")),
-                t.endswith("s"), True, True)
+                t.endswith("s"), True, True, False, False)
     VAR = [var(t) for t in (a.variants or "cur,patch").split(",")]
     tags = list(SITES) if a.sites == "all" else a.sites.split(",")
     save = {}
@@ -213,6 +214,8 @@ if a.sites:
                 m.set_patch("f8_situ_epi", VAR[nv][3])
                 m.set_patch("f8_mulq", VAR[nv][4])
                 m.set_patch("f8_eadd", VAR[nv][5])
+                m.set_patch("f8_ilv", VAR[nv][6])
+                m.set_patch("f8_rast", VAR[nv][7])
                 m.test_seq(VAR[nv][2])
             paths = []
             for nv in range(len(VAR)):
@@ -264,7 +267,7 @@ if a.sites:
     print("[sites] 8192-row chunk (estimate: call counts × isolated ms): " +
           " → ".join(f"{VAR[nv][0]} {tot[nv]:.1f}" for nv in range(len(VAR))) +
           f" ms (best −{tot[0] - min(tot):.1f})" + (f" · not counted: {','.join(miss)}" if miss else ""))
-    for p_ in ("f8_tile_seq", "f8_situ_epi", "f8_mulq", "f8_eadd"):
+    for p_ in ("f8_tile_seq", "f8_situ_epi", "f8_mulq", "f8_eadd", "f8_rast", "f8_ilv"):
         m.set_patch(p_, True)
     m.test_seq(-1)
     print("[gemm sites]", "all bitwise" if ok else "FAILED")

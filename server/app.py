@@ -485,6 +485,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
     @app.post("/v1/chat/completions")
     async def chat_completions(req: Request):
         th = [time.time()]  # timing marks (results/serve/timing.log): handler start, body read, parsed, rendered, encoded
+        arr = sched.arrive()  # (server.prefill_gather_ms: prompts on their way join the first read; Req.arr clears it)
         raw = await req.body()
         th.append(time.time())
         try:
@@ -520,7 +521,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
                                  "thinking_token_budget", budget)
             if budget is None:
                 budget = think_cfg.get(f"budget_{level}", 0) or None if thinking else None
-            extra = {"th": th, "n_prompt": n_prompt}
+            extra = {"th": th, "n_prompt": n_prompt, "arr": arr}
             if force:
                 extra["force"], extra["prefix_out"] = (None, force) if not thinking else (force, None)
                 if guide is not None:  # P808: the rest of the call under its grammar (the matcher took the opening)
@@ -647,6 +648,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
 
     @app.post("/v1/completions")
     async def completions(req: Request):
+        arr = sched.arrive()  # (as the chat endpoint's)
         try:
             b = await parse(await req.body())
         except ValueError as e:
@@ -660,7 +662,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
                 attrs = {"lp": max(want[0] or 0, want[1] or 0, 1 if want[0] is not None else 0),
                          "lp_gen": want[0] is not None,
                          "lp_fields": tuple(k for k, v in zip(("logprobs", "prompt_logprobs"), want) if v is not None)}
-            r, q = submit(prompt, b, "completion", **attrs)
+            r, q = submit(prompt, b, "completion", arr=arr, **attrs)
         except (ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))
         cid, created = f"cmpl-{uuid.uuid4().hex}", int(time.time())

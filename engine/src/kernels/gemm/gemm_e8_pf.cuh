@@ -276,8 +276,9 @@ void forward(const GemmLin& L, const XAct& x, int M, void* y, int ldy, cudaStrea
 //     packed, tokens [128][64 B] XOR-swizzled for ldmatrix); the scales as 32-bit words of four k128 groups, staged
 //     per 512 k beside the pipeline and held in registers for those 8 stages;
 //   · programmatic launch (P1003): the first weight stages are requested before griddepcontrol.wait, the
-//     activation after it; grouped raster (8 token tiles sweep the weight tiles: activations reused from L2);
-//     P1009 (late): the wait after the main loop instead — for sibling GEMMs on one activation;
+//     activation after it; grouped raster (8 token tiles sweep the weight tiles: activations reused from L2; P1022:
+//     all token tiles as one group — gemm_e8.cuh rast_all); P1009 (late): the wait after the main loop instead — for
+//     sibling GEMMs on one activation; P1024 (ILV): a stage's copies after the k32 steps' operand reads;
 //   · epilogue per owner warp through shared memory, 16-byte coalesced stores, the P1008 op on the way out.
 
 namespace tile {
@@ -315,6 +316,7 @@ struct Args {
   bool late;       // P1009: griddepcontrol.wait after the main loop instead of before the activation
   bool mqs;        // P1020 (kEpiMulQ, y null): e's block staged in shared memory, h ⊙ e formed in registers
   bool eas;        // P1021 (kEpiAdd, e rows 16-byte aligned): the same for h + e
+  int gm;          // token tiles a raster group (GM; P1022: all of them)
 };
 
 // the token half's two warps (named barriers 1 / 2 by immediate: a barrier id in a register makes ptxas reserve all
@@ -324,14 +326,16 @@ __device__ __forceinline__ void pair_sync(int wt) {
   else asm volatile("bar.sync 2, 64;\n" ::: "memory");
 }
 
-template <bool F32, int S>
+// ILV (P1024): the stage's copies after each k32 step's operand reads (weights after the first, tokens after the
+// second), the group committed at the stage's end — the operand reads no longer queue behind 8 copies a thread
+template <bool F32, int S, bool ILV = false>
 __global__ void __launch_bounds__(NTH, 2) k_tile(Args a) {
   extern __shared__ __align__(128) uint8_t sm[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wr = warp & 1, wt = warp >> 1;  // the warp's 64 weight rows / 64 tokens of the tile
   const int z = S > 1 ? int(blockIdx.x % S) : 0;
   const int tile = blockIdx.x / S;
-  const int per = GM * a.NT, grp = tile / per, fm = grp * GM, gm = min(a.MT - fm, GM);
+  const int per = a.gm * a.NT, grp = tile / per, fm = grp * a.gm, gm = min(a.MT - fm, a.gm);
   const int rem = tile - grp * per, mt = fm + rem % gm, nt = rem / gm;
   const int T0 = nt * (BN / 16), r0 = nt * BN, t0 = mt * BM;
   const int KB = a.k >> 5, KG = a.k >> 7, sld = a.ld >> 7;
@@ -416,8 +420,10 @@ __global__ void __launch_bounds__(NTH, 2) k_tile(Args a) {
     } else if ((st & 7) == 1 && st + 7 < nst) {  // every warp has its words: request the next block's
       load_sa((st >> 3) + 1), load_sb((st >> 3) + 1);
     }
-    if (st + ST - 1 < nst) load_a(st + ST - 1, (st + ST - 1) % ST), load_b(st + ST - 1, (st + ST - 1) % ST);
-    cp_commit();
+    if constexpr (!ILV) {
+      if (st + ST - 1 < nst) load_a(st + ST - 1, (st + ST - 1) % ST), load_b(st + ST - 1, (st + ST - 1) % ST);
+      cp_commit();
+    }
     const uint8_t* sa = sm + (st % ST) * STAGE;
     const uint8_t* sb = sa + AST;
     const int sh = 8 * ((st >> 1) & 3);  // this stage's k128 group within the word
@@ -437,12 +443,18 @@ __global__ void __launch_bounds__(NTH, 2) k_tile(Args a) {
         const int r = lrow + jj * 8, c = kk * 2 + lhi;
         ldsm_x4(B[jj][0], B[jj][1], B[jj + 1][0], B[jj + 1][1], sb + r * KS + ((c ^ ((r >> 1) & 3)) << 4));
       }
+      if constexpr (ILV)
+        if (st + ST - 1 < nst) {
+          if (kk == 0) load_a(st + ST - 1, (st + ST - 1) % ST);
+          else load_b(st + ST - 1, (st + ST - 1) % ST);
+        }
 #pragma unroll
       for (int j = 0; j < NJ; j++)
 #pragma unroll
         for (int i = 0; i < MI; i++)
           mma_mx(acc[i][j], A[i].x, A[i].y, A[i].z, A[i].w, B[j][0], B[j][1], sfa[i], sfb[j]);
     }
+    if constexpr (ILV) cp_commit();
   }
   cp_wait<0>();
   __syncthreads();
@@ -662,11 +674,11 @@ __global__ void __launch_bounds__(NTH, 2) k_tile(Args a) {
   }
 }
 
-template <bool F32, int S>
+template <bool F32, int S, bool ILV = false>
 void launch(const Args& a, cudaStream_t s, bool pdl) {
   static bool attr = false;
   if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(k_tile<F32, S>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+    CUDA_CHECK(cudaFuncSetAttribute(k_tile<F32, S, ILV>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
     attr = true;
   }
   cudaLaunchConfig_t cfg = {};
@@ -688,7 +700,7 @@ void launch(const Args& a, cudaStream_t s, bool pdl) {
   }
   cfg.attrs = at;
   cfg.numAttrs = na;
-  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_tile<F32, S>, a));
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_tile<F32, S, ILV>, a));
 }
 
 // workspace bytes for the split partials: (split − 1) × tiles × 64 KB — within ws_part(L, M) (= split × M × n × 4) when
@@ -722,12 +734,14 @@ inline bool epi_ok(const GemmLin& L, int epi, const bf16* e, int lde) {
 
 template <bool F32>
 void forward(const GemmLin& L, const XAct& x, int M, void* y, int ldy, float* ws, cudaStream_t s, long gx, long gs,
-             bool pdl, const GemmOut* o = nullptr, bool late = false, bool mulq = false, bool eadd = false) {
+             bool pdl, const GemmOut* o = nullptr, bool late = false, bool mulq = false, bool eadd = false,
+             bool rall = false, bool ilv = false) {  // rall: P1022, ilv: P1024 (split 1)
   const size_t es = F32 ? 4 : 2;
   Args a{};
   a.w = L.w, a.ws = L.s, a.n = L.n, a.k = L.k, a.split = L.split, a.rows_per_group = L.n / L.groups;
   a.tiles = L.npad / 16, a.xq = x.q, a.xs = x.s, a.ld = x.ld, a.gx = gx, a.gs = gs, a.M = M;
   a.NT = cdiv(L.n, BN), a.MT = cdiv(M, BM), a.y = y, a.ldy = ldy, a.ws32 = ws, a.late = late;
+  a.gm = rall ? a.MT : GM;  // P1022: one raster group (each weight tile read once from DRAM)
   a.vec = y && (ldy * es) % 16 == 0 && reinterpret_cast<uintptr_t>(y) % 16 == 0;
   if (o && o->epi != kEpiBf16) {
     a.epi = o->epi, a.e = o->e, a.lde = o->lde, a.q = o->q, a.qs = static_cast<uint8_t*>(o->qs);
@@ -737,6 +751,7 @@ void forward(const GemmLin& L, const XAct& x, int M, void* y, int ldy, float* ws
     a.eas = eadd && !F32 && a.epi == kEpiAdd && a.evec;  // P1021
   }
   if (L.split == 2) launch<F32, 2>(a, s, pdl);
+  else if (ilv) launch<F32, 1, true>(a, s, pdl);
   else launch<F32, 1>(a, s, pdl);
 }
 
@@ -834,7 +849,9 @@ struct Args {
 
 // PER (persistent): gridDim.x ≤ the tiles; a CTA takes tiles blockIdx.x, + gridDim.x, … and issues the next tile's
 // pipeline fill (weights, scales, activation) right after its main loop, under the epilogue (staged in its own region)
-template <class C, bool F32, bool PER>
+// ILV (P1024): the stage's copies after each k32 step's operand reads (weights after the first, tokens after the
+// second), the group committed at the stage's end (tile's ILV)
+template <class C, bool F32, bool PER, bool ILV = false>
 __global__ void __launch_bounds__(C::NTH, C::MINB) k_seq(Args a) {
   constexpr int NTH = C::NTH, BM = C::BM, ST = C::ST, STAGE = C::STAGE, KS = C::KS, KK = C::KK, AST = C::AST;
   constexpr int SPB = C::SPB, CPR = KS / 16;                   // stages a scale block; 16-B chunks a token row
@@ -948,8 +965,10 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) k_seq(Args a) {
       } else if (st % SPB == 1 && st + SPB - 1 < nst) {  // every warp has its words: request the next block's
         load_sa(st / SPB + 1), load_sb(st / SPB + 1);
       }
-      if (st + ST - 1 < nst) load_a(st + ST - 1, (st + ST - 1) % ST), load_b(st + ST - 1, (st + ST - 1) % ST);
-      cp_commit();
+      if constexpr (!ILV) {
+        if (st + ST - 1 < nst) load_a(st + ST - 1, (st + ST - 1) % ST), load_b(st + ST - 1, (st + ST - 1) % ST);
+        cp_commit();
+      }
       const uint8_t* sa = sm + (st % ST) * STAGE;
       const uint8_t* sb = sa + AST;
       const int sh = 8 * ((st * KS / 128) & 3);  // this stage's k128 group within the word (KS = 64: 2 stages a group)
@@ -969,12 +988,18 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) k_seq(Args a) {
           const int r = lrow + jj * 8, c = kk * 2 + lhi;
           ldsm_x4(B[jj][0], B[jj][1], B[jj + 1][0], B[jj + 1][1], sb + r * KS + ((c ^ C::swz(r)) << 4));
         }
+        if constexpr (ILV)
+          if (kk < 2 && st + ST - 1 < nst) {
+            if (kk == 0) load_a(st + ST - 1, (st + ST - 1) % ST);
+            else load_b(st + ST - 1, (st + ST - 1) % ST);
+          }
 #pragma unroll
         for (int j = 0; j < NJ; j++)
 #pragma unroll
           for (int i = 0; i < MI; i++)
             mma_mx(acc[i][j], A[i].x, A[i].y, A[i].z, A[i].w, B[j][0], B[j][1], sfa[i], sfb[j]);
       }
+      if constexpr (ILV) cp_commit();
       if (--left == 0) {  // a split's chain ends: into the running sum in split order (v = p0, v += p1, …)
 #pragma unroll
         for (int i = 0; i < MI; i++)
@@ -1153,12 +1178,12 @@ inline int sm_count() {
   return n;
 }
 
-template <class C, bool F32, bool PER>
+template <class C, bool F32, bool PER, bool ILV = false>
 void launch(Args a, cudaStream_t s, bool pdl) {
   constexpr int smem = C::SMEM + (PER ? C::NW * 32 * PW * 2 : 0) + C::BM * 4;  // + P1011's amax
   static bool attr = false;
   if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(k_seq<C, F32, PER>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_seq<C, F32, PER, ILV>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     attr = true;
   }
   a.MT = cdiv(a.M, C::BM);
@@ -1182,7 +1207,7 @@ void launch(Args a, cudaStream_t s, bool pdl) {
   }
   cfg.attrs = at;
   cfg.numAttrs = na;
-  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_seq<C, F32, PER>, a));
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_seq<C, F32, PER, ILV>, a));
 }
 
 int g_cfg = -1;  // tests (gemm_test_e8): −1 the measured choice (cfg_of), else the config 0–4 for every shape
@@ -1217,7 +1242,8 @@ inline bool epi_ok(const GemmLin& L, int epi, bool act_epi) {
 
 template <bool F32>
 void forward(const GemmLin& L, const XAct& x, int M, void* y, int ldy, cudaStream_t s, long gx, long gs, bool pdl,
-             const GemmOut* o = nullptr, bool late = false, int cfg = -1) {  // cfg: P900's pick, −1 cfg_of
+             const GemmOut* o = nullptr, bool late = false, int cfg = -1,
+             bool ilv = false) {  // cfg: P900's pick, −1 cfg_of; ilv: P1024 (C3)
   const size_t es = F32 ? 4 : 2;
   const int c = cfg >= 0 ? cfg : cfg_of(L, M);
   Args a{};
@@ -1245,7 +1271,7 @@ void forward(const GemmLin& L, const XAct& x, int M, void* y, int ldy, cudaStrea
   switch (c) {
     case 1: return launch<C1, F32, false>(a, s, pdl);
     case 2: return launch<C2, F32, false>(a, s, pdl);
-    case 3: return launch<C3, F32, false>(a, s, pdl);
+    case 3: return ilv ? launch<C3, F32, false, true>(a, s, pdl) : launch<C3, F32, false>(a, s, pdl);
     case 4: return launch<C4, F32, true>(a, s, pdl);
     case 5: return launch<C5, F32, false>(a, s, pdl);
     case 6: return launch<C6, F32, false>(a, s, pdl);

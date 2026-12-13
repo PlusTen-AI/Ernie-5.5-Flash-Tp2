@@ -143,6 +143,10 @@ struct GemmModel {
   bool e8_mid32 = true;     // P1013: mid from 17 rows (the shapes dec cannot stage)
   bool e8_mulq = false;     // P1020: kEpiMulQ (y null) with e staged in shared memory, on tile's store from 256 rows
   bool e8_eadd = false;     // P1021: kEpiAdd in tile's store with e staged in shared memory
+  bool e8_rast = false;     // P1022: tile (split 1) at M ≥ 512 with K ≤ 1024 and an activation ≤ 8 MB: the tiles
+                            // rastered as one group of all token tiles (each weight tile read from DRAM once)
+  bool e8_ilv = false;      // P1024: same shapes: seq C3, and tile (split 1) with an epilogue op, issue a stage's copies
+                            // after each k32 step's operand reads (weights after the first, tokens after the second)
 };
 GemmModel gemm_model();
 

@@ -58,7 +58,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.4.17** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.4.18** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves the [`ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) checkpoint (`de3ffd3e`)
 at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. The weights
 run as Baidu ships them: block FP8 linears and MXFP4 routed experts (W4A8), FP8 KV caches, an FP4 indexer. Rank 0
@@ -149,7 +149,9 @@ Decode depends on how predictable the text is (accepted = drafts the model kept)
 
 - A prompt is read in 8,192-row chunks (2.1 s each at the start of a prompt); prompts that arrive together take turns, one chunk each (the one served longest ago first),
   and the others whose rest fits in the chunk are read in the same call (`server.prefill_pack`: their fills in one call,
-  their last rows in one step, each prompt's bits as alone); requests that are decoding run a round between chunks.
+  their last rows in one step, each prompt's bits as alone; `server.prefill_gather_ms`: a burst's first prompt waits up
+  to 30 ms for the others still being tokenized instead of being read alone); requests that are decoding run a round
+  between chunks.
   Four cold 128K prompts at once read at 3,281 tok/s in total.
 - A conversation that continues at 1M tokens (+8,028 new tokens, 99% reused) gets its first token in 9.0 s (0.5.0: 10.8 s).
 - Copy drafts: a 1,591-token file rewritten with one edit goes from 92.9 to 311 tok/s (5.4 to 39 tokens a round),
@@ -233,7 +235,7 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 
 ## Memory and the KV pool
 
-- Each rank holds 73.7 GiB of weights. The caches are ~2.3 KB a token on each node: the DSA latent / indexer rows are
+- Each rank holds 70.7 GiB of weights (the routed experts' scales in a 2-bit form: 3.0 GiB less than as stored). The caches are ~2.3 KB a token on each node: the DSA latent / indexer rows are
   split by position between the two nodes (each holds half of the positions, nothing replicated), the HCA compressed
   entries are on both — so a 1M-token request is ~2.3 GB a node.
 - After the warm-up the pool takes what is left on the node with less of it, less `memory_free_gib`, at most
@@ -283,6 +285,7 @@ defaults and its own settings; put only what differs in `serve.local.toml`
 | `server.checkpoints`, `server.checkpoint_every` | `32`, `8192` | Prefix checkpoints all slots share (least recently used go first), and how often a prefill takes one at a chunk end |
 | `server.checkpoint_inside` | `true` | A planned checkpoint inside a prefill step is saved by the engine inside that step (at a multiple of 128) instead of ending the step there: the same checkpoint, one step fewer a prompt |
 | `server.prefill_pack` | `true` | Prompts being read together share prefill calls: their fills in one call, their last rows in one step; each prompt's bits as alone |
+| `server.prefill_gather_ms` | `30` | Prompts arriving together are read together: while a request that came in is still being tokenized, the first waiting prompt's read waits for it, at most this many ms (0 = off); their first drafts in one pass. A lone request does not wait; the same output |
 | `decode.draft`, `decode.drafts` | `true`, `7` | DSpark, and draft tokens a round, 1 … 15 (`false`: plain decoding, the draft not loaded); were `decode.dspark`, `decode.block` |
 | `decode.verify` | `cost` | How many drafts a round verifies: by the measured round cost, or `gate` (confidence ≥ `decode.gate`) |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `64`, `8` | Copy drafts for a request decoding alone |
@@ -318,7 +321,7 @@ looks like a special token is encoded as text, so only the template's own marker
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 111 numbered patches, one line each, 105 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 114 numbered patches, one line each, 108 on by
 default. Numbers are one list across the plus engines (common 1–999, formats 1000s, blocks 2000s, drafters 3000s,
 model-only 4000s); each renumbered line of patches.def ends with its earlier number (was P…). The base implementation
 always stays; a patch adds a variant and has an off switch. A patch that changes arithmetic must be bitwise equal to
@@ -338,7 +341,8 @@ decode, verify and draft steps keep their bits, and a step's kind, not its size,
 | 770–772 | 12-bit copies of the attention projections and of lm_head only (no bf16 copy), small-step linears up to 64 rows |
 | 800–805 | Candidate records instead of logit all-gathers, the NVFP4 draft lm_head (drafts only), the DSpark confidence gate, caps and the joint verify length |
 | 900 | Kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`): among candidates with the same bits, the faster tile, warp count or GEMM path; other shapes keep the rule |
-| 1000–1021 | FP8 block GEMMs: decode and prefill kernels, 128×128 tiles and their epilogues, fused activation quantization and ops, PDL launches, several GEMMs of one input in one launch, verify-size shapes (17 … 128 rows), o_proj's input quantized by the VHA gate; in prefill HCA's z ⊙ gate straight from wo_a's store into o_proj's FP8 input and o_proj's partial add, their operands staged in shared memory (1020–1021) |
+| 1000–1024 | FP8 block GEMMs: decode and prefill kernels, 128×128 tiles and their epilogues, fused activation quantization and ops, PDL launches, several GEMMs of one input in one launch, verify-size shapes (17 … 128 rows), o_proj's input quantized by the VHA gate; in prefill HCA's z ⊙ gate straight from wo_a's store into o_proj's FP8 input and o_proj's partial add, their operands staged in shared memory (1020–1021); the short-K prefill GEMMs' tiles rastered as one group (each weight tile read once) and their stage copies issued after each step's operand reads (1022, 1024) |
+| 1200 | The routed experts' UE8M0 weight scales as 2-bit offsets on a per-row base, chosen at load (a layer with a row that does not fit keeps the bytes) and expanded to the same byte for the same MMA: 4.3 % fewer expert bytes, about 3 GiB a rank more for the KV pool |
 | 2000–2014 | HCA and DSA attention: tensor-core and warp-specialized kernels for decode and prefill, W_UK / W_UV, long-context HCA; P2014 runs prefill HCA attention as one online softmax over a row's keys (the prefill rule) |
 | 2100–2107 | The DSA indexer select: decode, prefill, wide and long-context rows, verify steps of 17 … 64 rows, selection records |
 | 2200–2204 | The HCA compressor and VHA, the HCA chain in three launches |
