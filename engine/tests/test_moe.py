@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
 """test_moe.py — the W4A8 MoE (kernels/moe/moe.cu) on a real layer, both ranks.
   python3 engine/tests/test_moe.py --model /models/ERNIE-5.5-Flash-Preview --table /work/cache/table.tsv [--layer 5]
-     [--skip-ref] [--only moe_decode,…]
+     [--skip-ref] [--only moe_fused,…]
 1. routing == vLLM-ERNIE's routing kernel, bitwise: ids in torch.topk(sorted=False) slot order, the 16-slot tree sum
 2. rank 0 + rank 1 partials == the reference's expert sum (dequantized weights, MXFP8 activations, fp32) to fp32 order
 3. a row's partial is bitwise the same at every M
-4. patches (moe.cu P2700, P2701, P2702, P2703, P2704) against the base, same inputs: bitwise equal; time per call (CUDA events,
+4. patches (moe.cu P2600, P2703, P2704, P2705; P2700 / P2701 / P2702 retired 12-14) against the base, same inputs:
+   bitwise equal; time per call (CUDA events,
    median), decode cold (L2 flushed before every call, a different routing each call). P2703 (moe_fused: routing +
    latent quantization + experts) against route + act_quant (tests/bind/moe_aq.cu, the engine's kernel) + experts, timed
    on the reference dumps' real routing (/work/results/ref/v3) as DSpark-like blocks of 8 consecutive tokens. P2704
-   (moe_pf_dn) against the default prefill path (P2701 + P2702) at M = 4096 / 8192 on layer L's real routing (the
+   (moe_pf_dn) against the base expert path at M = 4096 / 8192 on layer L's real routing (the
    reference's router on real hidden states, ref v3 dumps: doc_long + en_tools + ko_short = 4575 tokens, 8192 rows
    repeat doc_long), both ranks, bf16 and fp32 outputs bitwise; ms per call (median of 12, warm: the 1.7 GB expert
    set does not fit L2). P2705 (moe_fused64, with P2703) as P2703 at 33 … 64 rows: bitwise vs the base, timed on real
    routing as 5–8 DSpark-like blocks (--only moe_fused64).
    The timed parts read the ref v3 dumps' routing (--ref-dir, default /work/results/ref/v3: en_tools, doc_long)
 5. --only moe_scale4 (P1200, its own run: E55_MOE_SC_BOTH=1 keeps both scale forms): every expert kernel regime —
-   P2703 / P2705 fused (1 … 64 rows), P2700 (≤ 8), the base at 5 … 64 / > 64, P2701, P2701 + P2702, the default prefill
-   P2701 + P2704 (300, 8192) — the 2-bit form vs the byte form, both ranks: ids, w, fp32 and bf16 outputs bitwise; ms per
+   P2703 / P2705 fused (1 … 64 rows), the base at 1 … 64 / > 64, the default prefill P2704 (300, 8192) — the 2-bit
+   form vs the byte form, both ranks: ids, w, fp32 and bf16 outputs bitwise; ms per
    call with the defaults, cold: fused M 1 / 4 / 20 / 40 / 64 (route + experts) and prefill M 8192 (warm, as P2704's),
    routing by the layer's router on random hidden states"""
 import argparse
@@ -34,11 +35,10 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "ref"))
 import ext  # noqa: E402
 import ernie_ref as R  # noqa: E402
 
-PATCHES = ["moe_decode", "route_fast", "moe_prefill", "moe_combine", "moe_fused", "moe_pf_dn",
-           "moe_fused64"]  # this family's patches
-REF = {"moe_combine": ["moe_prefill"], "moe_fused": ["moe_decode", "route_fast"],  # timed against the base with these on
-       "moe_pf_dn": ["moe_prefill", "moe_combine"],  # (bitwise against the plain base; P2704 against this default)
-       "moe_fused64": ["moe_decode", "route_fast"]}
+PATCHES = ["route_fast", "moe_fused", "moe_pf_dn", "moe_fused64"]  # this family's patches (P2700–P2702 retired 12-14)
+REF = {"moe_fused": ["route_fast"],  # timed against the base with these on (bitwise against the plain base)
+       "moe_pf_dn": [],
+       "moe_fused64": ["route_fast"]}
 # P2705 moe_fused64 (33 … 64 rows) runs with P2703 on: the patches each one switches on (default: itself)
 WITH = {"moe_fused64": ["moe_fused", "moe_fused64"]}
 # the fused patches' bitwise sizes and timed sizes (P2703 ≤ 32, P2705 33 … 64: DSpark verify of 5–8 sequences × 8 rows)
@@ -175,7 +175,7 @@ if not a.skip_ref:
         for r in (0, 1):  # the TP split: each rank's half of the inter dims, its own MXFP8 groups
             sl = slice(r * 1024, (r + 1) * 1024)
             aa = latq[rows]
-            hq = R.act_q8(R.situ(aa @ w1[sl].t(), aa @ w3[sl].t()), 32)
+            hq = R.act_q8(R.situ_routed(aa @ w1[sl].t(), aa @ w3[sl].t()), 32)  # (the routed form: ernie_ref.moe's)
             ref.index_add_(0, rows, w[rows, slot, None] * (hq @ w2[:, sl].t()))
     parts = [m.experts(h[r], q, sc, ids, w) for r in (0, 1)]
     tot = parts[0] + parts[1]
@@ -191,14 +191,18 @@ if not a.skip_ref:
             p2 = m.experts(h[0], q[r0:r0 + MM].contiguous(), sc[r0:r0 + MM].contiguous(), ids[r0:r0 + MM].contiguous(),
                            w[r0:r0 + MM].contiguous())
             inv &= torch.equal(p2, parts[0][r0:r0 + MM])
-    good = inv and (rel < 1e-5 or bad_rows <= max(1, M // 50))  # isolated MXFP8 boundary flips of h (fp32 sum order of g, u)
+    # isolated MXFP8 boundary flips of h only (the fp32 sum order of g, u): ≤ 2 % of the rows. Measured 12-15 on the base
+    # kernel (bitwise the 1.4.21 kernel's, same inputs): 4 of these 300 rows, each one h element at an e4m3 rounding
+    # midpoint (≤ 2e-6 of a step from it) rounded the other way — that one flip leaves ≤ 1.5e-7 of the row; situ and
+    # situ_routed give the same 4 rows. (B10's "one row at most" was not measured; M // 50 is the bound before it.)
+    good = inv and (rel < 1e-5 or bad_rows <= max(1, M // 50))
     ok &= good
     print(f"[experts L{L}] rank sum vs reference rel {rel:.2e} · batch-invariant {inv} · {'OK' if good else 'FAIL'}")
 
 # ---- 4. patches vs base ------------------------------------------------------------------------------------------
 only = [p for p in a.only.split(",") if p] or PATCHES
-SIZES = {"moe_decode": (1, 2, 4, 8, 9), "moe_prefill": (65, 300, 4096), "moe_combine": (65, 300, 4096)}
-TIMED = {"moe_decode": (1, 4, 8), "moe_prefill": (128, 4096), "moe_combine": (128, 4096)}
+SIZES = {}  # (expert-path patches compared by the plain loop below — none since P2700–P2702 retired)
+TIMED = {}
 for p in only:
     good = True
     if p == "moe_scale4":  # P1200: the same call with the 2-bit scale form (on) and the byte form (off)
@@ -218,9 +222,7 @@ for p in only:
         ALL = list(PATCHES)
         # (regime, patches on, sizes, fused?)
         REG = [("P2703 / P2705 fused", ALL, (1, 4, 8, 9, 20, 32, 33, 40, 64), True),
-               ("default experts: P2700 ≤ 8 · base 9 … 64 · P2701 + P2704 > 64", ALL, (1, 8, 20, 64, 300, 8192), False),
-               ("P2701 + P2702", ["moe_prefill", "moe_combine"], (300,), False),
-               ("P2701", ["moe_prefill"], (300,), False),
+               ("default experts: base ≤ 64 · P2704 > 64", ALL, (1, 8, 20, 64, 300, 8192), False),
                ("base (k_up / k_down MT 8 / 16 / 64)", [], (1, 5, 64, 300), False)]
         for name, pon, sizes, fz in REG:
             ok_r = True
@@ -269,12 +271,12 @@ for p in only:
         m.set_patch(p, True)
         t1 = m.bench_cold(h[0], q, s, ids[None], w[None], 12, False)
         print(f"    moe_scale4 prefill M={MM}: {t0:.3f} ms → {t1:.3f} ms ({(t1 / t0 - 1) * 100:+.1f} %) per call "
-              f"(P2701 + P2704, {ids.unique().numel()} experts)")
+              f"(P2704, {ids.unique().numel()} experts)")
         base()
         print(f"[{p}] {'bitwise equal to the byte form' if good else 'FAIL'}")
         ok &= good
         continue
-    if p in FUSED:  # route + act_quant + experts (base, P2700 / P2600 on) vs one launch: ids, w, part bitwise
+    if p in FUSED:  # route + act_quant + experts (base, P2600 on) vs one launch: ids, w, part bitwise
         sizes, timed = FUSED[p]
 
         def on():
@@ -326,7 +328,7 @@ for p in only:
         print(f"[{p}] {'bitwise equal to base' if good else 'FAIL'}")
         ok &= good
         continue
-    if p == "moe_pf_dn":  # against the default prefill path, real routing (ref v3)
+    if p == "moe_pf_dn":  # against the base expert path, real routing (ref v3)
         V3 = []
         for n in ("doc_long", "en_tools", "ko_short"):
             with safe_open(f"/work/results/ref/v3/{n}.safetensors", framework="pt", device="cpu") as f:
@@ -358,9 +360,9 @@ for p in only:
             m.set_patch(p, True)
             t1 = m.bench_cold(h[0], q, sc, ids[None], w[None], 12, False)
             base()
-            print(f"    {p} M={MM}: {t0:.2f} ms → {t1:.2f} ms per call (P2701 + P2702 → P2704; layer {L}, {nexp} experts, "
+            print(f"    {p} M={MM}: {t0:.2f} ms → {t1:.2f} ms per call (base → P2704; layer {L}, {nexp} experts, "
                   f"real routing)")
-        print(f"[{p}] {'bitwise equal to the default prefill path' if good else 'FAIL'}")
+        print(f"[{p}] {'bitwise equal to the base expert path' if good else 'FAIL'}")
         ok &= good
         continue
     if p == "route_fast":
@@ -386,6 +388,10 @@ for p in only:
                   f"{m.bench_null(50) * 1e3:.1f} µs)")
         print(f"[{p}] {'bitwise equal to base' if good else 'FAIL'}")
         ok &= good
+        continue
+    if p not in SIZES:
+        print(f"[{p}] not a patch of this family ({', '.join(PATCHES)}, moe_scale4)")
+        ok = False
         continue
     for MM in SIZES[p]:
         ids, w, q, s = routed(MM, 100 + MM)
@@ -423,9 +429,6 @@ for p in only:
         else:
             print(f"    {p} M={MM}: {t0:.2f} ms → {t1:.2f} ms (×{t0 / t1:.2f}) per layer · ×42 layers: "
                   f"{42 * t0:.0f} → {42 * t1:.0f} ms")
-            if p == "moe_combine":
-                print(f"      plan alone: {m.bench_plan(ids[0], False, 20) * 1e3:.0f} µs (base: k_plan ×2, k_scan, k_tiles37)"
-                      f" → {m.bench_plan(ids[0], True, 20) * 1e3:.0f} µs (k_plan65a / b)")
     print(f"[{p}] {'bitwise equal to base' if good else 'FAIL'}")
     ok &= good
 print("[moe]", "all OK" if ok else "FAILED")

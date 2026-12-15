@@ -8,7 +8,8 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   chat_model.py, proto/, serve.model.toml, docker/Dockerfile, patches.def, tensor table, gate, public docs); the common
   layer is `common/`, shared byte for byte. No site data in the tree.
 - The binding (`engine/tests/bind/engine.cpp`) speaks the fixed engine interface `docs/iface.md` (iface 1: init(cfg)
-  → facts, a kind on every step, draft_init(kind, args), the kind → kernel table at its top; `bind/iface_bind.h`).
+  → facts, a kind on every step, draft_init(kind, args), the kind → kernel table at its top; `bind/iface_bind.h`,
+  `bind/spec_bind.h`, `core/mem.h`).
   The server, the tests and `engine/tests/fake_engine.py` + `server/test_sched.py` (no GPU) are common.
 - `models/<folder>/plus.toml`: the names (short, env prefix `<env>_<SECTION>_<KEY>`, project, served, ckpt, image,
   container) — read at run time (server/names.py, tools/names.sh, the build's `-DPLUS_NS` / `-DPLUS_ENVP`); nothing is
@@ -49,6 +50,12 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   recommended replacement in the plan, not a question each.
 - New per model: tensor table (TP2 placement), loader, model forward + drafter, format kernels (GEMM, experts),
   model-block kernels (attention kinds, indexer, mixers), reference forward + gate.
+- The common libraries first (a skeleton × the model's policy / shape constants; a missing format or block is added
+  to them): `kernels/linear`, `kernels/gemm` (W8A8 FP8 block / MXFP8, e8b), `kernels/exl3` (dense EXL3),
+  `kernels/expert` (expert GEMM × format policy), `kernels/moe_common` (top-k, plan, combine chains; `glm.cuh` the
+  GLM MoE's format-free parts), `kernels/latent` (latent attention cores), `kernels/gqa` (GQA attention core: bf16 / FP8 / INT4 KV),
+  `kernels/idxsel` (indexer selection; `score.cuh` the GLM indexers' score kernels), `kernels/mhc` (mHC / iHC / gated
+  HC), `kernels/delta` (gated delta-rule mixers), `core/drafter.h` + `kernels/dsk` (block drafters).
 - The model forward is an op table per layer kind (`core/program.h`, `docs/frame.md`): graphs, lanes / SP, side streams,
   prefetch windows, the draft round loop and checkpoints come from the common frame. No override, `omit` or `build_skip`
   takes the frame out; what the frame lacks is added to it as a hook (a placement hint, a cache kind, a drafter hook).
@@ -97,7 +104,7 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   exclusive on A and B (flock), released right after `tools/dev.sh stop`; short (fix offline, then one more window).
 - `engine/tests/step_prof.py`: verify widths, prefill points (`--pf 0,131072`: lanes vs eager, parts by op), patch
   groups off / on with a bitwise check (`--ab 'a,b;c;+d'`, `--pf-ab`), the serving shape (`--slots --ctx-max --pool`);
-  `--seqs 1,4` → `conc_prof.py` (B sequences' draft rounds, verify by width, the `decode.verify_ms` table).
+  `--seqs 1,4` → `conc_prof.py` (B sequences' draft rounds, verify by width).
   The group profile (`--steps / --verify / --prefill-at / --nsys` → `group_prof.py`): at each `--ctx 64,9400` plain decode
   steps through `run()` and B-sequence verify steps (`--verify 8 --vseqs 1,4`, `--ab-verify` patch sets), prefill chunks
   (`--prefill-at`, `--pf-rows`, `--lanes`, `--ab-pf`), wall and staged by stage group (`server/model.py` PROF_GROUPS).
@@ -126,11 +133,11 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   over it) and runs through `tools/agent.sh --gpu`: both builds, the same synthetic cases in each (fixed seeds) with the
   common patches at their defaults and all off, a sha256 per case — linear (bf16, MXFP8 W8A16, P013 / P098 12-bit,
   NVFP4, K splits, P114 pairs, P671 / P670 parts), the format GEMM (FP8 block, MXFP8 W8A8, e8b), idxsel, the EXL3 mul1
-  policy (K 3 / 3.5 / 4), the dense EXL3 linear (`kernels/exl3`, K 5 / 6 / 8, both kinds; a base without it: "new,
-  no base"). `tools/common_check.sh` runs it after a common kernel change (base: the newest `common-*`
-  tag, only the changed libraries); what it
-  does not run (the engines' MoE / latent / mHC / delta paths, sampling, TP2 comm, the frame) it prints with the test
-  that covers it, and paths new since the base as "new, no base".
+  policy (K 3 / 3.5 / 4), the dense EXL3 linear (`kernels/exl3`, K 5 / 6 / 8, both kinds), the iHC boundary
+  (`kernels/mhc` ihc_lib; a base without either library: "new, no base"). `tools/common_check.sh` runs it after a
+  common kernel change (base: the newest `common-*` tag, only the changed libraries); what it does not run (the
+  engines' MoE / latent / mHC / delta paths, sampling, TP2 comm, the frame) it prints with the test that covers it,
+  and paths new since the base as "new, no base".
 - `patch_check.py --base` keeps the `+name` entries of `XX_PATCHES` (a base with a by-design change switched on).
 - `engine/tests/patch_screen.py`: a new model's (or a changed library's) runtime patches in one TP2 process, one load,
   ~20 min: `XX_TREE=<t> XX_GPU_LOCK=1 tools/tp2.sh screen python3 engine/tests/patch_screen.py`. Each patch not in

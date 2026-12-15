@@ -202,10 +202,9 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
 - `Lanes::plan(M, want, align)`, `n()`, `off(k)`, `rows(k)`, `half(k)`, `own(k, rank)`, `even()`; `odd_last`: the last
   lane may be odd (parts of ⌈rows / 2⌉, rank 1's last SP row a scratch row past the step the model's buffers hold).
   World N: `part(k, world)` = ⌈rows(k) / world⌉ (a rank's SP rows of lane k; `half` = world 2), `own(k, rank, world)`,
-  `even(world)`; `sp_gather` takes the world from its Comm.
-- `ag_flat_async(comm, send, recv, bytes, s)` → ticket; `sp_gather(comm, lanes, k, rank, {(buffer, bytes a row)…}, s)`
-  → ticket (sequence-parallel halves gathered in place). The model keeps its per-layer phase order; it joins each
-  ticket (`comm.join`) only where the rows are read.
+  `even(world)`. A model gathers its SP rows with the Comm's asynchronous gathers (`all_gather_rows_async`, pieces
+  of `own(k, rank, world)` … `+ part(k, world)` rows) — core/program's kGather op builds the same pieces. The model
+  keeps its per-layer phase order; it joins each ticket (`comm.join`) only where the rows are read.
 
 ## core/spec.h
 - `SpecSeq` (slot, pos, last, cap, sampling, penalties, seed, src_ok, drafts, conf), `SpecStats`.
@@ -236,15 +235,15 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
   Π_{i≤j} qp_i ≥ th[j + 1] (`SpecSeq::qp`: each draft's q probability), in calls of ≤ `solo` sequences; else `fixed`.
   Fields: `th[2 … kSpecRuleMax]` (16 drafts at most; defaults 0.56 0.61 0.58 0.59 for drafts 2 … 5, then 0.59 — a
   model sets its own from its measured acceptance and costs; `XX_SPEC_TH="t2,t3,…"`, read when `Spec` is made,
-  overrides `Spec::rule`), `fixed` (2: the drafts a round where the rule does not run — greedy sequences, draft calls
-  of more than `solo` sequences), `solo` (1); `next(qp, n, kmax)`: whether draft n + 1 follows n drafts. P809
-  `spec_greedy` (a model's patch, off unless its drafter applies it): greedy sequences of a call of ≤ `solo` sequences
-  take the rule too — `next(qp, n, kmax, true)` with `qp` = each draft's argmax probability at temperature 1
-  (`kernels/sample` `greedy_conf_rows`) against `thg[2 …]` (defaults = `th`'s; `XX_SPEC_THG`; `Spec::rule_env()`
-  applies both variables again after a model wrote its own thresholds) — any length is exact for greedy. The drafter
-  applies it — a model's own chain, or `dsk::Drafter::draft` with `Switches::adapt` (below) — and a second drafter
-  takes a rule of its own (`Switches::rule`; null: `Spec::rule`). The decision for a draft reads the drafts before it
-  only: a stopping time, exact.
+  overrides `Spec::rule`), `fixed` (2: the drafts a round where the rule does not run — greedy sequences without
+  P809, draft calls of more than `solo` sequences), `solo` (1); `next(qp, n, kmax)`: whether draft n + 1 follows n
+  drafts. P809 `spec_greedy` (a model's patch, off unless its drafter applies it): greedy sequences of a call of
+  ≤ `solo` sequences take the rule too — `next(qp, n, kmax, true)` with `qp` = each draft's argmax probability at
+  temperature 1 (`kernels/sample` `greedy_conf_rows`) against `thg[2 …]` (defaults = `th`'s; `XX_SPEC_THG`;
+  `Spec::rule_env()` applies both variables again after a model wrote its own thresholds) — any length is exact for
+  greedy. The drafter applies it — a model's own chain, or `dsk::Drafter::draft` with `Switches::adapt` +
+  `Switches::greedy` (below) — and a second drafter takes a rule of its own (`Switches::rule`; null: `Spec::rule`).
+  The decision for a draft reads the drafts before it only: a stopping time, exact.
 - `SpecPick` (a model with two drafters — 0 the default one, e.g. the checkpoint's own chain, 1 a block drafter; off =
   never constructed): which of them drafts a sequence's next round. One drafter a sequence a round; a round of several
   sequences may hold both (each drafts its own sequences, one verify step, the accept per slot with the q its drafts
@@ -306,9 +305,10 @@ verifies — so the drafter's formats and rounding points are free; they are kep
   part; the convs' projections, hidden_projection and the lookup tables whole on every rank.
 - What a model provides:
   - `Config` (from the drafter checkpoint's config.json; the model checks it) and a `Source` — name → tensor under the
-    checkpoint's own names (`st_source(file)` reads a safetensors file: BF16 / F32, NVFP4 as `<name>` U8 codes +
-    `<name>_scale` + `<name>_scale_2`); `Init::pre_cut`: the file is this rank's part already (else whole tensors, cut
-    at load).
+    checkpoint's own names (`st_source(file)` reads a safetensors file through `StFile` — core/drafter.h's one
+    safetensors header parser for the engines' side files: drafters, adapters — BF16 / F32, NVFP4 as `<name>` U8
+    codes + `<name>_scale` + `<name>_scale_2`); `Init::pre_cut`: the file is this rank's part already (else whole
+    tensors, cut at load).
   - `Hooks::embed` (the target's embedding rows of B tokens, its collective included) and `Hooks::head` (this rank's
     vocabulary part of the head's logits of M rows: the target's head, or a draft copy of it).
   - The cache rows: `row_bytes()` a row and layer on this rank (K e4m3 by default or bf16, V bf16 by default — e4m3
@@ -318,10 +318,13 @@ verifies — so the drafter's formats and rounding points are free; they are kep
     ≤ `Init::ctx_rows` rows a call; `ctx_dev` with a device meta: graph-capturable), and `draft(seqs, spec, max_pos,
     s, sw)` from `SpecTarget::draft` — a sequence whose block would pass `max_pos` gets no drafts.
   - `Switches` per call (the library reads no patch name): `graph` (the drafting as a CUDA graph), `pdl`, `agree`
-    (world > 1: every rank takes rank 0's drafts), `ctx_pin`, `adapt` (P684) and `rule` (this drafter's own
-    `SpecRule`). With `adapt`: a sampling sequence in a draft call of ≤ `solo` sequences keeps drafts while
-    `SpecRule::next`, every other one min(drafts, `fixed`) — the block is drafted whole either way, the rule saves
-    verify rows.
+    (world > 1: every rank takes rank 0's drafts), `ctx_pin`, `adapt` (P684), `greedy` (P809) and `rule` (this
+    drafter's own `SpecRule`). With `adapt`: a sampling sequence in a draft call of ≤ `solo` sequences keeps drafts
+    while `SpecRule::next`; with `greedy` too a greedy one of such a call, on its drafts' argmax probabilities
+    (each draft row's softmax at temperature 1 — the Markov kind gathers the row's vocabulary parts for it, the
+    selector takes its walk row; `greedy_conf_rows`) against `thg`; every other one min(drafts, `fixed`) — the block
+    is drafted whole either way, the rule saves verify rows. A new engine turns P809 on with P684 (the template's
+    default): one rule for every temperature.
   - Limits: block ≤ 16, block · slots ≤ 64, block · (q heads a kv head) a multiple of 16 and ≤ 64, layers ≤ 8.
   E.g. GLM-5.3's second drafter (its patch P3301): the DFlash2 kind, 6 layers, 6 taps, block 8 → 7 drafts, window
   2048 with `row_window`, convs of group 16, a ring per slot; `SpecPick` (P3302) chooses between it and the

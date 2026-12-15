@@ -45,7 +45,7 @@ GIB_CHUNKS = 512      # chunks a GiB (2 MiB chunks)
 DRAFT_MISS = 4        # one draft in DRAFT_MISS is wrong (hash of the anchor and the draft's index)
 VERIFY_ROWS = 64
 RW = 4 * (-(-VOCAB // 32))  # P808: bytes a mask row
-PATCHES = {"kv_pool": True, "prefix_ckpt": True, "copy_draft": True, "verify_cost": False, "prob_draft": False}
+PATCHES = {"kv_pool": True, "prefix_ckpt": True, "copy_draft": True}
 PEEK = {"spec_drafts", "spec_conf", "spec_verified", "spec_stats", "ckpt_on", "ckpt_need", "ckpt_chunks", "ckpt_pos",
         "ckpt_slot", "kv_on", "kv_total", "kv_free", "kv_need", "kv_held", "kv_sole", "kv_shared", "kv_copies",
         "history", "patch_on", "info", "table", "spec_pos", "prof"}

@@ -281,6 +281,64 @@ void forward(const GemmLin& L, const XAct& x, int M, void* y, int ldy, cudaStrea
 //     sibling GEMMs on one activation; P1024 (ILV): a stage's copies after the k32 steps' operand reads;
 //   · epilogue per owner warp through shared memory, 16-byte coalesced stores, the P1008 op on the way out.
 
+// P1008's per-lane epilogue, one copy for the tile (P1007) and seq (P1010) forms — the same code, so the same bits in
+// both. hv: the staged bf16 h of this lane's 8 rows r … r + 7 of token m (ok: m < M and r < n; the whole warp calls it:
+// kEpiQ32 shuffles over lanes 4k … 4k + 3). Args: tile::Args or seq::Args (the same epilogue fields).
+template <class A>  // h → y rows r … r + 7 of token m (16-byte or element stores)
+__device__ __forceinline__ void store_rows8(const A& a, const uint4& hv, int m, int r) {
+  bf16* dst = static_cast<bf16*>(a.y) + (size_t)m * a.ldy + r;
+  if (a.vec) {
+    *reinterpret_cast<uint4*>(dst) = hv;
+  } else {
+    const bf16* h = reinterpret_cast<const bf16*>(&hv);
+#pragma unroll
+    for (int u = 0; u < 8; u++) dst[u] = h[u];
+  }
+}
+// kEpiSigmoid: σ(h); kEpiAdd (add: + e here — false when P1021 added it in the staging): bf16(h + e); kEpiQ32: h stays,
+// its MXFP8 copy (amax over the 32 rows of lanes 4k … 4k + 3); then the store of h
+template <class A>
+__device__ __forceinline__ void epi_rows8(const A& a, uint4 hv, int m, int r, int c, bool ok, bool add) {
+  if (a.epi == kEpiSigmoid) {
+    bf16* h = reinterpret_cast<bf16*>(&hv);
+#pragma unroll
+    for (int u = 0; u < 8; u++) h[u] = ops::sigmoid_bf16(h[u]);
+  } else if (a.epi == kEpiAdd && add) {
+    uint4 ev = make_uint4(0, 0, 0, 0);
+    if (ok) {
+      if (a.evec) {
+        ev = *reinterpret_cast<const uint4*>(a.e + (size_t)m * a.lde + r);
+      } else {
+        bf16* ep = reinterpret_cast<bf16*>(&ev);
+#pragma unroll
+        for (int u = 0; u < 8; u++) ep[u] = a.e[(size_t)m * a.lde + r + u];
+      }
+    }
+    bf16* h = reinterpret_cast<bf16*>(&hv);
+    const bf16* ep = reinterpret_cast<const bf16*>(&ev);
+#pragma unroll
+    for (int u = 0; u < 8; u++) h[u] = __float2bfloat16_rn(__bfloat162float(h[u]) + __bfloat162float(ep[u]));
+  } else if (a.epi == kEpiQ32) {
+    const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w};
+    float f[8], mx = 0.f;
+#pragma unroll
+    for (int u = 0; u < 4; u++) f[2 * u] = bf16_lo(hw[u]), f[2 * u + 1] = bf16_hi(hw[u]);
+#pragma unroll
+    for (int u = 0; u < 8; u++) mx = fmaxf(mx, fabsf(f[u]));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+    const uint32_t ex = act_scale_e8(mx, 1e-10f);
+    uint32_t qw[2] = {0, 0};
+#pragma unroll
+    for (int u = 0; u < 8; u++) qw[u >> 2] |= quant_e4m3(f[u], ex) << (8 * (u & 3));
+    if (ok) {
+      *reinterpret_cast<uint2*>(a.q + (size_t)m * a.ldq + r) = make_uint2(qw[0], qw[1]);
+      if ((c & 3) == 0) a.qs[(size_t)m * (a.ldq / 32) + r / 32] = uint8_t(ex);
+    }
+  }
+  if (ok) store_rows8(a, hv, m, r);
+}
+
 namespace tile {
 namespace cg = cooperative_groups;
 
@@ -601,43 +659,11 @@ __global__ void __launch_bounds__(NTH, 2) k_tile(Args a) {
       const int tl = 4 * it + (lane >> 3), m = tw + tl;
       const bool ok = m < a.M && rok;
       uint4 hv = *reinterpret_cast<const uint4*>(Ps + tl * PW + 8 * c);
-      if (a.epi == kEpiSigmoid) {
-        bf16* h = reinterpret_cast<bf16*>(&hv);
-#pragma unroll
-        for (int u = 0; u < 8; u++) h[u] = ops::sigmoid_bf16(h[u]);
-      } else if (a.epi == kEpiAdd && !eas) {  // (P1021: added in the staging)
-        uint4 ev = make_uint4(0, 0, 0, 0);
-        if (ok) {
-          if (a.evec) {
-            ev = *reinterpret_cast<const uint4*>(a.e + (size_t)m * a.lde + r);
-          } else {
-            bf16* ep = reinterpret_cast<bf16*>(&ev);
-#pragma unroll
-            for (int u = 0; u < 8; u++) ep[u] = a.e[(size_t)m * a.lde + r + u];
-          }
-        }
-        bf16* h = reinterpret_cast<bf16*>(&hv);
-        const bf16* ep = reinterpret_cast<const bf16*>(&ev);
-#pragma unroll
-        for (int u = 0; u < 8; u++) h[u] = __float2bfloat16_rn(__bfloat162float(h[u]) + __bfloat162float(ep[u]));
-      } else if (a.epi == kEpiQ32) {  // h stays; its MXFP8 copy: amax over the 32 rows of lanes 4k … 4k + 3
-        const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w};
-        float f[8], mx = 0.f;
-#pragma unroll
-        for (int u = 0; u < 4; u++) f[2 * u] = bf16_lo(hw[u]), f[2 * u + 1] = bf16_hi(hw[u]);
-#pragma unroll
-        for (int u = 0; u < 8; u++) mx = fmaxf(mx, fabsf(f[u]));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-        const uint32_t ex = act_scale_e8(mx, 1e-10f);
-        uint32_t qw[2] = {0, 0};
-#pragma unroll
-        for (int u = 0; u < 8; u++) qw[u >> 2] |= quant_e4m3(f[u], ex) << (8 * (u & 3));
-        if (ok) {
-          *reinterpret_cast<uint2*>(a.q + (size_t)m * a.ldq + r) = make_uint2(qw[0], qw[1]);
-          if ((c & 3) == 0) a.qs[(size_t)m * (a.ldq / 32) + r / 32] = uint8_t(ex);
-        }
-      } else if (a.epi == kEpiMulQ) {  // v = bf16(h ⊙ e), quantized over the 128 rows of the warp pair
+      if (a.epi != kEpiMulQ) {  // σ / + e (P1021: added in the staging) / the Q32 copy, the store: seq's code too
+        epi_rows8(a, hv, m, r, c, ok, !eas);
+        continue;
+      }
+      {  // kEpiMulQ: v = bf16(h ⊙ e), quantized over the 128 rows of the warp pair
         float f[8];
         if (ok) {
           const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w};
@@ -659,16 +685,7 @@ __global__ void __launch_bounds__(NTH, 2) k_tile(Args a) {
           *reinterpret_cast<uint2*>(a.q + (size_t)m * a.ldq + r) = make_uint2(qw[0], qw[1]);
           if (wr == 0 && c == 0) a.qs[(size_t)m * (a.ldq / 128) + r / 128] = uint8_t(ex);
         }
-        if (!a.y) continue;
-      }
-      if (!ok) continue;
-      bf16* dst = static_cast<bf16*>(a.y) + (size_t)m * a.ldy + r;
-      if (a.vec) {
-        *reinterpret_cast<uint4*>(dst) = hv;
-      } else {
-        const bf16* h = reinterpret_cast<const bf16*>(&hv);
-#pragma unroll
-        for (int u = 0; u < 8; u++) dst[u] = h[u];
+        if (a.y && ok) store_rows8(a, hv, m, r);
       }
     }
   }
@@ -814,8 +831,9 @@ using C3 = Cfg<2, 4, 2>;
 using C4 = Cfg<4, 3, 1>;
 using C5 = Cfg<2, 2, 2, 128>;
 using C6 = Cfg<4, 3, 1, 128>;
-static_assert(C1::SMEM <= 101376 && C3::SMEM <= 50176 && C4::SMEM + C4::NW * 32 * PW * 2 <= 101376, "shared memory");
-static_assert(C5::SMEM <= 50176 && C6::SMEM <= 101376, "shared memory");
+static_assert(C1::SMEM <= kSmemBlock && C3::SMEM <= kSmemHalf && C4::SMEM + C4::NW * 32 * PW * 2 <= kSmemBlock,
+              "shared memory");
+static_assert(C5::SMEM <= kSmemHalf && C6::SMEM <= kSmemBlock, "shared memory");
 
 // the gate (warp row 0) and up (row 1) warps of token quarter wt (P1011): named barriers 1–4 by immediate
 __device__ __forceinline__ void pair_bar(int wt) {
@@ -1113,53 +1131,8 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) k_seq(Args a) {
       for (int it = 0; it < 8; it++) {
         const int tl = 4 * it + (lane >> 3), m = tw + tl;
         const bool ok = m < a.M && rok;
-        uint4 hv = *reinterpret_cast<const uint4*>(Ps + tl * PW + 8 * c);
-        if (a.epi == kEpiSigmoid) {
-          bf16* h = reinterpret_cast<bf16*>(&hv);
-#pragma unroll
-          for (int u = 0; u < 8; u++) h[u] = ops::sigmoid_bf16(h[u]);
-        } else if (a.epi == kEpiAdd) {
-          uint4 ev = make_uint4(0, 0, 0, 0);
-          if (ok) {
-            if (a.evec) {
-              ev = *reinterpret_cast<const uint4*>(a.e + (size_t)m * a.lde + r);
-            } else {
-              bf16* ep = reinterpret_cast<bf16*>(&ev);
-#pragma unroll
-              for (int u = 0; u < 8; u++) ep[u] = a.e[(size_t)m * a.lde + r + u];
-            }
-          }
-          bf16* h = reinterpret_cast<bf16*>(&hv);
-          const bf16* ep = reinterpret_cast<const bf16*>(&ev);
-#pragma unroll
-          for (int u = 0; u < 8; u++) h[u] = __float2bfloat16_rn(__bfloat162float(h[u]) + __bfloat162float(ep[u]));
-        } else if (a.epi == kEpiQ32) {  // h stays; its MXFP8 copy: amax over the 32 rows of lanes 4k … 4k + 3
-          const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w};
-          float f[8], mx = 0.f;
-#pragma unroll
-          for (int u = 0; u < 4; u++) f[2 * u] = bf16_lo(hw[u]), f[2 * u + 1] = bf16_hi(hw[u]);
-#pragma unroll
-          for (int u = 0; u < 8; u++) mx = fmaxf(mx, fabsf(f[u]));
-          mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-          mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-          const uint32_t ex = act_scale_e8(mx, 1e-10f);
-          uint32_t qw[2] = {0, 0};
-#pragma unroll
-          for (int u = 0; u < 8; u++) qw[u >> 2] |= quant_e4m3(f[u], ex) << (8 * (u & 3));
-          if (ok) {
-            *reinterpret_cast<uint2*>(a.q + (size_t)m * a.ldq + r) = make_uint2(qw[0], qw[1]);
-            if ((c & 3) == 0) a.qs[(size_t)m * (a.ldq / 32) + r / 32] = uint8_t(ex);
-          }
-        }
-        if (!ok) continue;
-        bf16* dst = static_cast<bf16*>(a.y) + (size_t)m * a.ldy + r;
-        if (a.vec) {
-          *reinterpret_cast<uint4*>(dst) = hv;
-        } else {
-          const bf16* h = reinterpret_cast<const bf16*>(&hv);
-#pragma unroll
-          for (int u = 0; u < 8; u++) dst[u] = h[u];
-        }
+        const uint4 hv = *reinterpret_cast<const uint4*>(Ps + tl * PW + 8 * c);
+        epi_rows8(a, hv, m, r, c, ok, true);  // σ / + e / the Q32 copy, the store: tile's code (P1008)
       }
       __syncwarp();  // PER: every lane's staged reads done before the next tile's writes
     }

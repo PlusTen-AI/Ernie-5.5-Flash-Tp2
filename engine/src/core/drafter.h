@@ -29,7 +29,8 @@
 // Weights: every matrix NVFP4 W4A16 (kernels/linear lin_load_nvfp4: the decode kernel; context rows in 64-row passes —
 // the same per-row bits at any M); norms bf16, the confidence head fp32. One global scale a Lin: q, k, v and o, gate ‖ up
 // and down of a layer are Lins of their own (gate ‖ up fused), the context K (every layer's k_proj rows) and V Lins fuse
-// across layers — their tensors carry one global scale (the decode kernel reads normal e4m3 group scales only). TP (world W, rank r): q heads / W, kv heads /
+// across layers — their tensors carry one global scale (the decode kernel's e4m3 group scales are read as stored, so
+// parts with other global scales cannot share a Lin). TP (world W, rank r): q heads / W, kv heads /
 // W, o input rows, MLP inter / W → bf16 all-reduces (the comm's rank-order fp32 sums); fc output rows / W → a row
 // gather; markov_w2 and the head's logits: the vocabulary part [r · V / W, +V / W); markov_w1 (a table: B rows a step)
 // replicated. The Markov chain on every rank: greedy — each rank's (max, id) gathered; drawn — the bf16 rows gathered
@@ -41,6 +42,7 @@
 // ctx_dev() never does and is graph-capturable (a verify step's rows: no host input at all).
 #pragma once
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -53,6 +55,37 @@
 #include "kernels/linear/linear.h"
 
 namespace PLUS_NS {
+
+// A safetensors file's header — the one parser of the engines' side files (drafter checkpoints, adapters; the target's
+// own weights: core/weights). The header's JSON read in full (strings with their escapes, unknown values skipped):
+// every tensor's dtype, shape and byte extent (off: absolute, 8 + the header's bytes + data_offsets[0]). The bytes come
+// from the file through core/weights weights_read (works under cluster.weights_on) or from a copy of the whole file the
+// caller already holds (the second constructor). Failures name the file under the caller's log tag.
+class StFile {
+ public:
+  struct Ent {
+    std::string dtype;
+    std::vector<int64_t> shape;
+    uint64_t off = 0, len = 0;
+  };
+  explicit StFile(const std::string& path, const std::string& tag = "safetensors");
+  StFile(const std::string& path, std::vector<uint8_t> file, const std::string& tag = "safetensors");
+  const std::string& path() const { return path_; }
+  const std::map<std::string, Ent>& tensors() const { return t_; }
+  bool has(const std::string& name) const { return t_.count(name) != 0; }
+  const Ent& at(const std::string& name) const;  // fails on a missing tensor
+  std::vector<uint8_t> bytes(const Ent& e) const;
+  // the whole tensor, its dtype and shape checked (fails otherwise)
+  std::vector<uint8_t> get(const std::string& name, const std::string& dtype, const std::vector<int64_t>& shape) const;
+
+ private:
+  void parse(const std::string& header);
+  std::string path_, tag_;
+  std::vector<uint8_t> file_;  // the whole file (second constructor), else empty: bytes() reads the file
+  uint64_t hdr_ = 0;           // the header's bytes
+  std::map<std::string, Ent> t_;
+};
+
 namespace dsk {
 
 enum class Backbone : int { kQwen3 = 0 };
@@ -104,8 +137,8 @@ struct Tensor {
   float g = 1.f;
 };
 using Source = std::function<Tensor(const std::string& name)>;  // fails on a missing tensor
-// a safetensors file (read with core/weights weights_read): BF16 / F32 tensors; NVFP4 = <name> U8 [n][k / 2] +
-// <name>_scale F8_E4M3 [n][k / 16] + <name>_scale_2 F32 [] (modelopt names)
+// a safetensors file (StFile): BF16 / F32 tensors; NVFP4 = <name> U8 [n][k / 2] + <name>_scale F8_E4M3 [n][k / 16] +
+// <name>_scale_2 F32 [] (modelopt names)
 Source st_source(const std::string& file);
 
 // the target's pieces (graph-capturable, on every rank alike)
@@ -125,6 +158,10 @@ struct Switches {
   bool agree = false;    // P3110 draft_agree (world > 1): every rank takes rank 0's drafts / q probabilities / conf
   bool ctx_pin = false;  // P3109 dsp_ctx_pin: ctx()'s row metadata as one pinned copy, no host wait
   bool adapt = false;    // P684 spec_adapt: SpecRule cuts a sampled sequence's drafts (calls of ≤ rule.solo)
+  // P809 spec_greedy (with adapt): a greedy sequence's drafts are cut by the same rule (SpecRule::next greedy, thg) —
+  // its q probabilities = the softmax of each draft row at temperature 1 at its argmax (kernels/sample
+  // greedy_conf_rows; the Markov kind gathers the row's vocabulary parts for it). Off: greedy sequences take `fixed`
+  bool greedy = false;
   // P684's rule for this drafter (null: Spec::rule) — an engine with two drafters gives each its own thresholds
   const SpecRule* rule = nullptr;
 };
@@ -246,10 +283,11 @@ class Drafter {
   Cand *cpk_ = nullptr, *call_ = nullptr;
   int *ids_ = nullptr, *pidx_ = nullptr, *sidx_ = nullptr, *old_ = nullptr;
   float *ux_ = nullptr, *S_ = nullptr;
-  void selector(int B, bool drawn, bool pdl, Spec* sp, cudaStream_t s);
+  // gc (P809): greedy rows' q probabilities = greedy_conf_rows of their draft rows (else pick's 1 / the draw's value)
+  void selector(int B, bool drawn, bool gc, bool pdl, Spec* sp, cudaStream_t s);
   void ar(bf16* x, size_t n, cudaStream_t s);
   void lin(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);  // NVFP4 in ≤ 64-row passes
-  void forward(int B, int hmax, bool drawn, bool pdl, bool agree, Spec* sp, cudaStream_t s);
+  void forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree, Spec* sp, cudaStream_t s);
 };
 
 }  // namespace dsk

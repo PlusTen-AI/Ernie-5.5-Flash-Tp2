@@ -15,7 +15,6 @@ then, for each B, after all rounds (the slots rewound to their histories, nothin
   [width]  a verify-kind step of B sequences × n rows (n = 1 … DRAFTS + 1; R = B·n rows, all logits, the slots'
            generated tokens): wall median of --reps, and its synchronized parts as a [parts] line labelled w<n>
            (tools/floor.py --prof reads both kinds of [parts] lines: M = R / B)
-  [vcost]  serve.toml decode.verify_ms by total rows R (P230 VerifyCost): measured R, linear between them; draft_ms per B
   [table]  one line per (B, variant)
 Content matters: a repeated prompt drafts far better than real text — the filler only sets the context, the request
 decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
@@ -23,13 +22,16 @@ decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
                 unlabelled code content above): 'code' = the code request on doc_long; 'name=FILE' = FILE's json (a
                 path relative to the tree root, or absolute): "request" (the user message; none: the code request),
                 "filler" (text, or a list of paragraphs joined by blank lines; tokenized here by the server's tokenizer;
-                none: doc_long) and "thinking" (false: the request without thinking, as a client's enable_thinking
-                false; none: CHAT_THINKING). Each content: the slots reset and prefilled again, then its rounds and parts; the width
-                steps and [vcost] on the first content only.
+                none: doc_long), "thinking" (false: the request without thinking, as a client's enable_thinking
+                false; none: CHAT_THINKING) and "sampling" ({temperature, top_k, top_p} over the serving sampling, e.g.
+                {"temperature": 0} for a greedy copy of a content beside it). Each content: the slots reset and prefilled again, then its rounds and parts; the width
+                steps on the first content only.
 --variants      'name[@scope]=toggles;…', each on top of the defaults: toggles '+patch,-patch', 'th=a,b,…' (the stopping
                 thresholds of drafts 2, 3, … — the binding's spec_rule th, the built ones restored after) and 'fixed=N' (the
                 binding's spec_rule: core/spec.h SpecRule.fixed, the drafts a sequence in rounds of more than rule.solo
-                sequences and in greedy ones — P684); 'dfl=auto|mtp|dflash' (an engine with a second drafter: the
+                sequences and in greedy ones — P684); 'solo=N' (the binding's spec_rule: SpecRule.solo, the rule in
+                rounds of ≤ N sequences); 'ths=a/b/…' (a binding with spec_th_seqs: P684's threshold by round size — of
+                rounds of 1, 2, … sequences, the last for larger ones; 'ths=0': none); 'dfl=auto|mtp|dflash' (an engine with a second drafter: the
                 binding's dfl_force — its chooser, or every sequence on one drafter; with any dfl= variant the others
                 run auto; a [pick] line follows each [round] line: sequence-rounds, rows and tokens by drafter);
                 'copy=R' (the server's copy drafts beside the drafter — server/copy_draft.py's matcher with
@@ -68,7 +70,7 @@ decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
                 No staged parts, width steps or tables.
 MODEL: server/model.py DRAFT_PREFIXES (the drafter's stage names), CHAT_THINKING (the request's thinking switch), the
 verify-kind step (the binding's verify(ids, pos, slot, seq_start) when it has one, else step(VERIFY, …): a step the
-engine schedules as a verify — P530), spec_rule (fixed=N variants only). Engine calls: iface 1 (docs/iface.md)."""
+engine schedules as a verify — P530), spec_rule (fixed=N / solo=N variants only), spec_th_seqs (ths= only). Engine calls: iface 1 (docs/iface.md)."""
 import collections
 import hashlib
 import importlib.util
@@ -143,7 +145,12 @@ def contents(spec, model_dir, doc_long):
             fl = "\n\n".join(fl)
         out.append((name, request(model_dir, j.get("request"), ch, j.get("thinking"))[0],
                     ch.encode(fl) if fl else doc_long))
+        if j.get("sampling"):  # (rounds: this content's sampling over the serving one — e.g. T 0 beside it)
+            SAMPLING[name] = j["sampling"]
     return out, ch.defaults
+
+
+SAMPLING = {}  # contents(): a content FILE's "sampling" ({temperature, top_k, top_p}) by content name
 
 
 def reply_sets(spec, model_dir, cont, dflt):
@@ -194,8 +201,8 @@ COPY_MATCH = 8  # 'copy=R': decode.copy_match's default (serve.toml)
 
 def variants_of(spec):
     """--variants 'name[@scope]=toggles;…' → [(name, scope set or None, patch toggles, fixed drafts or None, thresholds
-    or None, dfl_force value or None, copy rows or None)] — 'th=a,b,…' takes the numbers after it (drafts 2, 3, …);
-    'dfl=auto|mtp|dflash'; 'copy=R'"""
+    or None, dfl_force value or None, copy rows or None, dth or None, solo or None, thresholds by round size or None)]
+    — 'th=a,b,…' takes the numbers after it (drafts 2, 3, …); 'dfl=auto|mtp|dflash'; 'copy=R'; 'solo=N'; 'ths=a/b/…'"""
     out = []
     for v in spec.split(";"):
         if v.strip():
@@ -218,10 +225,13 @@ def variants_of(spec):
                 raise SystemExit(f"--variants {name.strip()}: dfl={df[-1]} (auto | mtp | dflash)")
             cr = [int(t[len("copy="):]) for t in ts if t.startswith("copy=")]
             dt = [t[len("dth="):] for t in ts if t.startswith("dth=")]
+            so = [int(t[len("solo="):]) for t in ts if t.startswith("solo=")]
+            tz = [[float(x) for x in t[len("ths="):].split("/")] for t in ts if t.startswith("ths=")]
             out.append((name.strip(), {x.strip() for x in sc.split(",") if x.strip()} or None,
-                        toggles(",".join(t for t in ts if not t.startswith(("fixed=", "dfl=", "copy=", "dth=")))),
+                        toggles(",".join(t for t in ts if not t.startswith(("fixed=", "dfl=", "copy=", "dth=", "solo=",
+                                                                             "ths=")))),
                         fx[-1] if fx else None, th, DFL[df[-1]] if df else None, cr[-1] if cr else None,
-                        dt[-1] if dt else None))
+                        dt[-1] if dt else None, so[-1] if so else None, tz[-1] if tz else None))
     return out
 
 
@@ -257,6 +267,7 @@ def main(a, say):
     tk = int(dflt.get("top_k", -1) or 0)
     tk = tk if tk > 0 else 0
     tp = float(dflt.get("top_p", 1.0))
+    T0, tk0, tp0 = T, tk, tp
     variants = variants_of(a.variants)
     names_c = {x[0] for x in cont}
     for var in variants:
@@ -267,8 +278,15 @@ def main(a, say):
             raise SystemExit(f"--variants {var[0]}: fixed={var[3]} (1 … {M.DRAFTS}: server/model.py DRAFTS)")
     if a.staged_variant and a.staged_variant not in [v[0] for v in variants]:
         raise SystemExit(f"--staged-variant {a.staged_variant}: not a --variants name")
-    if any(v[3] is not None or v[4] is not None for v in variants) and not hasattr(E, "spec_rule"):
-        raise SystemExit("--variants fixed=N / th=…: this engine's binding has no spec_rule (core/spec.h SpecRule)")
+    if any(v[3] is not None or v[4] is not None or v[8] is not None for v in variants) and not hasattr(E, "spec_rule"):
+        raise SystemExit("--variants fixed=N / th=… / solo=N: this engine's binding has no spec_rule (core/spec.h "
+                         "SpecRule)")
+    if any(v[9] is not None for v in variants) and not hasattr(E, "spec_th_seqs"):
+        raise SystemExit("--variants ths=…: this engine's binding has no spec_th_seqs (P684 by round size)")
+    # the rule's solo / thresholds by round size as built (only read when a variant sets them), restored before every
+    # variant without them
+    solo0 = int(E.spec_rule([], 0, 0)[1]) if any(v[8] is not None for v in variants) else None
+    ths0 = list(E.spec_th_seqs([])) if any(v[9] is not None for v in variants) else None
     # the thresholds as built (drafts 2 …; only read when a variant sets them), restored before every variant
     th0 = list(E.spec_rule([], 0, 0)[2:]) if any(v[4] is not None for v in variants) else None
     # the drafts rule's fixed count as built (only read when a variant sets it: spec_rule → [fixed, solo, th …])
@@ -305,11 +323,15 @@ def main(a, say):
         th = [min(0.99, round(th0 / max(x, 1e-3), 2)) for x in r]
         return (th + [th[-1]] * len(dth0))[:len(dth0)]
 
-    BASE = ("", None, [], None, None, None, None, None)
+    BASE = ("", None, [], None, None, None, None, None, None, None)
     cpz = {"rq": {}, "cp": {}}  # copy=R in rounds: per slot its history / last token (a request as the matcher sees it)
 
     def prefill(lab, code, d):
         t0 = time.perf_counter()
+        T, tk, tp = T0, tk0, tp0  # the serving sampling, or the content FILE's "sampling" over it
+        if lab in SAMPLING:
+            s = dict(dflt, **SAMPLING[lab])
+            T, tk, tp = float(s.get("temperature", 1.0)), max(int(s.get("top_k", -1) or 0), 0), float(s.get("top_p", 1.0))
         for b in range(S):  # each slot its own filler (rotated) + the thinking request
             r = (997 * b) % len(d)
             fill = (d[r:] + d[:r]) * (a.ctx // len(d) + 2)
@@ -352,6 +374,10 @@ def main(a, say):
             E.spec_rule(th0, 0, 0)
             if var[4]:
                 E.spec_rule(var[4], 0, 0)
+        if solo0 is not None:  # (solo=: the variant's, the built one without it)
+            E.spec_rule([], 0, var[8] if var[8] is not None else solo0)
+        if ths0 is not None:  # (ths=: the variant's, the built ones without it; [0] clears)
+            E.spec_th_seqs(var[9] if var[9] is not None else (ths0 or [0.0]))
         if dfl_on:  # (dfl=: the variant's drafter mode, auto without one)
             E.dfl_force(var[5] if var[5] is not None else -1)
         if dth_on:  # (dth=: the variant's thresholds, the built ones without it)
@@ -763,22 +789,6 @@ def main(a, say):
                 apply(BASE)
         if ci == 0:
             widths(lab, L)
-    # the table: from R = S (every slot in the round) on the B = S points, below it the smaller B's
-    pts = dict(vms[S])
-    for B in sorted(vms):
-        for R, w in vms[B].items():
-            if R < min(vms[S]):
-                pts.setdefault(R, w)
-    Rs = sorted(pts)
-    tab = []
-    for R in range(1, max(Rs) + 1):
-        lo = max([x for x in Rs if x <= R], default=Rs[0])
-        hi = min([x for x in Rs if x >= R], default=Rs[-1])
-        tab.append(pts[lo] if hi == lo else pts[lo] + (pts[hi] - pts[lo]) * (R - lo) / (hi - lo))
-    say(f"[vcost] decode.verify_ms (R = 1 … {len(tab)}; measured R {','.join(str(x) for x in Rs)}, linear between) = "
-        f"[{', '.join(f'{x:.1f}' for x in tab)}] · draft_ms by B: " +
-        " · ".join(f"B {B} {phases[B]['draft']:.2f}" for B in seqs if B in phases) +
-        (f" (content {cont[0][0]})" if cont[0][0] else ""))
     say(f"[table] B · {'content/' if cont[0][0] else ''}variant · rows · round ms (mean) · verify · draft · "
         f"accept+commit · tok/round/seq · tok/s")
     for r in table:

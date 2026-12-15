@@ -3,7 +3,8 @@
 // tickets on the comm stream, joined only where their rows are read) run under the other lanes' compute. Sequence
 // parallel (SP): a replicated per-row projection computed by each rank for its part (rows / world) of every lane's
 // rows, the parts all-gathered in place (the owner's bytes: the same rows on every rank). The model keeps the per-layer
-// phase order; this holds only the lane bounds and the gathers. World 2: a part is a half.
+// phase order; this holds only the lane bounds (the gathers: Comm's asynchronous calls — core/program's kGather op
+// builds their pieces). World 2: a part is a half.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -33,12 +34,5 @@ struct Lanes {
   size_t own(int k, int rank, int world = 2) const { return size_t(b[k]) + size_t(rank) * part(k, world); }
   bool even(int world = 2) const;  // every lane splits in world equal parts (odd_last: but the last one)
 };
-
-// all-gather of a flat block of `bytes` per rank (as rows of ≤ 1 MiB), asynchronous: its ticket
-int ag_flat_async(Comm& c, const void* send, void* recv, size_t bytes, cudaStream_t s);
-// SP parts of lane k: per (buffer, bytes a row) rank r's rows own(k, r, w) … + part(k, w) − 1 all-gathered in place
-// (w = c.world())
-int sp_gather(Comm& c, const Lanes& L, int k, int rank, std::initializer_list<std::pair<void*, int>> parts,
-              cudaStream_t s);
 
 }  // namespace PLUS_NS

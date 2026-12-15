@@ -16,13 +16,26 @@ prefill-rule kernels of engine/tests/pf_rule.py run), every decode step a decode
                   reference, two lossless implementations; "on" passes when, at A's positions,
                     KL(ref ‖ on)  ≤ 1.5 · KL(ref ‖ off) + 0.005
                     KL(off ‖ on)  ≤ 2 · KL(ref ‖ off) + 0.005     (no further apart than each is from the reference)
+                    KL(ref ‖ on)  ≤ KL(ref ‖ off) + 0.02          (absolute: the floor here is large — KL 0.414 —
+                                                                   so the relative bound alone lets ~0.2 nat through)
                     top-1(on)     ≥ top-1(off) − max(0.02, 2 / positions)
                     NLL(on)       ≤ NLL(off) + max(0.05, 0.01 · NLL(ref))
                   over all positions and, for a long prompt, over those ≥ 114,688 too (rows where P2014 replaces the
-                  base's long-context P2011 / P2012). Thresholds from HY4's P1308 + P2025 gate (11-27), which passed at
-                  KL off → on 0.029 → 0.023 · 0.447 → 0.410 · 0.340 → 0.450 (1.32×) and NLL +0.05 at most.
+                  base's long-context P2012). Relative thresholds from HY4's P1308 + P2025 gate (11-27), which
+                  passed at KL off → on 0.029 → 0.023 · 0.447 → 0.410 · 0.340 → 0.450 (1.32×) and NLL +0.05 at most;
+                  the absolute one (12-14) above ERNIE's recorded off → on 0.414 → 0.350 (on below off). Why the floor
+                  is this large (the reference side or the engine's) is not known yet; the ≥ 114,688 rows' reference
+                  (ernie_ref.py --key-slice) is itself marked not yet trustworthy (CHANGELOG, KL 0.249).
                   Summary → <ref>/gate-pf<tag>.txt
   off | on        that state only · as-is: E55_PATCHES / the defaults, one pass
+After the passes, with the prefill-rule patches back at their starting state and the drafter made at init as the server
+makes it (cfg.draft {dspark, 7} + draft_init(draft_args(None)); --no-draft: neither, nor C / D):
+  C. a draft round from the end of the prompt (bonus = the engine's argmax at the last row): the drafts, and against
+     the reference drafter's round at that row when <ref>/<name>.draft.safetensors has it (rows, bonus, drafts — the
+     template's format; tools/ref/dspark_ref.py; engine/tests/test_dspark.py agree is the drafter's full comparison)
+  D. greedy draft rounds from the prompt's end against plain greedy decoding after the same prefill (33 tokens):
+     identical, or the gate fails
+Exit 1 when the prefill-rule judgement or D fails.
 Engine dumps for tools/ref/noise_floor.py: <ref>/<name>.engine-<off|on|asis><tag>.safetensors (ids, pos_sel,
 logits_sel, resid0 / resid21 / resid42, route) unless --no-save.
 The long prompt ("long": tools/ref/prompts.py --long --add, dumped by ernie_ref.py --qchunk 64 --rows 16384
@@ -66,12 +79,14 @@ ap.add_argument("--no-save", action="store_true", help="no engine dumps")
 ap.add_argument("--gen", type=int, default=0)
 ap.add_argument("--isolate", default="")
 ap.add_argument("--iso-name", default="en_tools")
+ap.add_argument("--no-draft", action="store_true", help="no drafter at init, no C / D")
 a = ap.parse_args()
 R0 = a.rank == 0
 PF = pf_rule.names()
 ONE = 4096  # A reads a prompt up to this long in one step
 # the noise-floor judgement (--pf both; module docstring)
 KL_X, KL_PAIR, KL_ABS = 1.5, 2.0, 0.005
+KL_RISE = 0.02  # KL(ref ‖ on) − KL(ref ‖ off), absolute
 TOP1_DROP = 0.02
 NLL_UP, NLL_REL = 0.05, 0.01
 
@@ -110,7 +125,10 @@ LR = max([512] + [len(rows_in(ref.sel_positions(len(prompts[n])), c0, c1)) for n
 LR = -(-LR // 64) * 64
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
 say(f"[gate] rank {a.rank} · engine built · {time.time() - t0:.0f} s · compares: {CMP}")
-E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, 2, ctx, max_rows, LR))
+import model as M  # noqa: E402  # (server/model.py: the drafter as the server makes it)
+DRAFT = bool(M.DRAFTS) and not a.no_draft
+E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, 2, ctx, max_rows, LR, draft=DRAFT))
+ext.after_init(E, M, draft=DRAFT)
 start = {n: E.patch_on(n) for n in PF}
 PASSES = {"both": [("off", False), ("on", True)], "off": [("off", False)], "on": [("on", True)],
           "as-is": [("asis", None)]}[a.pf]
@@ -242,7 +260,7 @@ def judge(what, sub, off, on, R, ids, sel):
     t_on, kl_on = logit_stats(on[sub], R[sub])[:2]
     kl_pair = logit_stats(on[sub], off[sub])[1]  # KL(off ‖ on)
     chk = [("KL(ref‖on)", kl_on, KL_X * kl_off + KL_ABS), ("KL(off‖on)", kl_pair, KL_PAIR * kl_off + KL_ABS),
-           ("top-1 drop", t_off - t_on, max(TOP1_DROP, 2 / len(sub)))]
+           ("KL rise", kl_on - kl_off, KL_RISE), ("top-1 drop", t_off - t_on, max(TOP1_DROP, 2 / len(sub)))]
     k = [i for i in sub if sel[i] + 1 < T]
     nl = ""
     if k:
@@ -257,7 +275,57 @@ def judge(what, sub, off, on, R, ids, sel):
                 " · ".join(f"{nm} {v:.3e} ≤ {lim:.3e}" + ("" if v <= lim else " ✗") for nm, v, lim in chk))
 
 
-summary, all_ok = [], True
+def prefill_last(ids):
+    """slot 0 reset, the prompt as A's prefill steps → the last row's logits"""
+    E.reset(0)
+    lg = None
+    for c0, c1 in steps_of(len(ids)):
+        lg = E.step(iface.LAST, ids[c0:c1], list(range(c0, c1)), [0], [0, c1 - c0], False)
+    return lg
+
+
+def draft_cd(name, ids):
+    """C and D (module docstring) → (D's tokens identical, lines)"""
+    T, L = len(ids), []
+    bonus = int(prefill_last(ids)[-1].argmax())
+    dr, _ = E.draft_at(0, bonus, T, M.DRAFTS)
+    line = f"C draft round at row {T - 1}: bonus {bonus} · drafts {list(dr)}"
+    fd = os.path.join(a.ref, f"{name}.draft.safetensors")
+    if os.path.exists(fd):
+        F = load_file(fd)
+        rows = F["rows"].tolist()
+        if T - 1 in rows:
+            j = rows.index(T - 1)
+            rb, rd = int(F["bonus"][j]), F["drafts"][j].tolist()
+            n = 0
+            while n < min(len(dr), len(rd)) and dr[n] == rd[n]:
+                n += 1
+            line += f" vs ref {rd} (first {n} equal)" + ("" if rb == bonus else f" · (ref bonus {rb}: not comparable)")
+    L.append(line)
+    N = 32
+    lg = prefill_last(ids)
+    plain, t = [], int(lg[-1].argmax())
+    for i in range(N):
+        plain.append(t)
+        t = int(E.step(iface.DECODE, [t], [T + i], [0], [0, 1], False)[0].argmax())
+    plain.append(t)
+    prefill_last(ids)
+    E.spec_stats(True)
+    spec = [E.spec_begin(0, 0.0, 1, 0, 0, 1.0, 0.0, 1.0, 0.0, 0.0, True)]
+    rounds = 0
+    while len(spec) < N + 1:
+        spec += E.spec_round([0], True, [])[0]
+        rounds += 1
+    st = E.spec_stats(True)
+    same = spec[:N + 1] == plain
+    L.append(f"D greedy draft rounds from the prompt end: {rounds} rounds, {len(spec)} tokens, identical to plain greedy "
+             f"decoding {same}{'' if same else ' — FAIL'} · draft acceptance "
+             f"{st['accepted'] / max(1, st['verified']):.3f} · {st['emitted'] / max(1, st['rounds']):.2f} tokens a round")
+    E.reset(0)
+    return same, L
+
+
+summary, all_ok, draft_ok = [], True, True
 for name in names:
     ids = prompts[name]
     T = len(ids)
@@ -273,6 +341,12 @@ for name in names:
         got[lab] = one_pass(name, ids, sel, D, lab, on)
     for n in PF:
         E.patch(n, start[n])
+    dlines = []
+    if DRAFT:
+        ok_d, dlines = draft_cd(name, ids)
+        draft_ok &= ok_d
+        for x in dlines:
+            say(f"[gate] {name}: {x}")
     if D is None:
         del D
         torch.cuda.empty_cache()
@@ -280,6 +354,7 @@ for name in names:
     lines = [f"{name}: {T} tokens · passes {', '.join(got)}"]
     for g in got.values():
         lines += g["lines"]
+    lines += dlines
     labs = list(got)
     lines.append("layer  " + "  ".join(f"resid {x:<4} attn {x:<4}  ffn {x:<4}  experts {x:<4}" for x in labs))
     for l in range(43):
@@ -303,7 +378,8 @@ for name in names:
     torch.cuda.empty_cache()
 if summary and CMP:
     summary.append(f"prefill-rule patches {PF}: {'PASS' if all_ok else 'FAIL'} (KL(ref‖on) ≤ {KL_X}·floor + {KL_ABS}, "
-                   f"KL(off‖on) ≤ {KL_PAIR}·floor + {KL_ABS}, top-1 drop ≤ max({TOP1_DROP}, 2/n), NLL rise ≤ "
+                   f"KL(off‖on) ≤ {KL_PAIR}·floor + {KL_ABS}, KL(ref‖on) − floor ≤ {KL_RISE}, "
+                   f"top-1 drop ≤ max({TOP1_DROP}, 2/n), NLL rise ≤ "
                    f"max({NLL_UP}, {NLL_REL}·NLL(ref)))")
     txt = "\n".join(summary)
     say("[gate] " + txt.replace("\n", "\n[gate] "))
@@ -383,4 +459,6 @@ if a.gen:
         say(f"[gate] greedy {name}: {len(out)} tokens · {len(out) / dt:.1f} tok/s (plain decode)")
         say(tk.decode(out, skip_special_tokens=False))
 E.close()
-say(f"[gate] done · {time.time() - t0:.0f} s")
+fails = ([] if all_ok or not summary else ["prefill rule"]) + ([] if draft_ok else ["D (drafts vs plain greedy)"])
+say(f"[gate] done · {time.time() - t0:.0f} s" + (f" · FAILED: {', '.join(fails)}" if fails else ""))
+sys.exit(1 if fails else 0)

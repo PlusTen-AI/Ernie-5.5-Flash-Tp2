@@ -221,7 +221,6 @@ __global__ void k_hca_vha_out(const bf16* __restrict__ o, const float* __restric
 #include "kernels/attn/p070_hca_ws.cuh"
 #include "kernels/attn/p088_hca_attn_pf.cuh"
 #include "kernels/attn/p089_hca_pre_pf.cuh"
-#include "kernels/attn/p150_hca_attn_long.cuh"
 #include "kernels/attn/p172_hca_attn_long2.cuh"
 #include "kernels/attn/p210_hca_attn_1p.cuh"
 
@@ -324,16 +323,11 @@ void hca_pre(const bf16* kv, int ldkv, const float* ckv, const float* ape, const
   CUDA_CHECK(cudaGetLastError());
 }
 
-// P2011 / P2012 dispatch: max_keys of ≥ g_long_minch / g_long2_minch chunks, ≤ g_long_G chunks per work item (0: by the
-// chunk count); g_long2_cap > 0: P2012 on at most that many CTAs (tests only: the overlap gate's SM split)
-static int g_long_G = 0, g_long_minch = p150::kMinCh, g_long2_minch = p172::kMinCh, g_long2_cap = 0;
+// P2012 dispatch: max_keys of ≥ g_long_minch chunks, ≤ g_long_G chunks per work item (0: by the chunk count)
+static int g_long_G = 0, g_long_minch = p172::kMinCh;
 void hca_attn_long_tune(int G, int min_ch) {
   if (G > 0) g_long_G = G;
   if (min_ch > 0) g_long_minch = min_ch;
-}
-void hca_attn_long2_tune(int min_ch, int cap) {  // tests (declared by the test bindings)
-  if (min_ch > 0) g_long2_minch = min_ch;
-  g_long2_cap = cap;
 }
 
 void hca_attn_fused(const bf16* q, const uint8_t* rows, const RowMeta* meta, HcaCache c, const float* sink,
@@ -346,11 +340,8 @@ void hca_attn_fused(const bf16* q, const uint8_t* rows, const RowMeta* meta, Hca
   if (M <= p043::kMaxM && patch::on(patch::hca_attn_dec))
     return p043::launch<true, true>(q, rows, meta, c, sink, inv_freq, U, M, max_keys, o, zp, ws, ws_bytes, s);
   const int nchk = (max_keys + kChunk - 1) / kChunk;
-  if (M >= p088::kMinM && nchk >= g_long2_minch && nchk <= p172::kMaxCh && patch::on(patch::hca_attn_long2))
-    return p172::launch(q, rows, meta, c, sink, inv_freq, U, M, max_keys, o, zp, ws, ws_bytes, g_long_G, g_long2_cap,
-                        s);  // P2012
-  if (M >= p088::kMinM && nchk >= g_long_minch && nchk <= p150::kMaxCh && patch::on(patch::hca_attn_long))
-    return p150::launch(q, rows, meta, c, sink, inv_freq, U, M, max_keys, o, zp, ws, ws_bytes, g_long_G, s);  // P2011
+  if (M >= p088::kMinM && nchk >= g_long_minch && nchk <= p172::kMaxCh && patch::on(patch::hca_attn_long2))
+    return p172::launch(q, rows, meta, c, sink, inv_freq, U, M, max_keys, o, zp, ws, ws_bytes, g_long_G, s);  // P2012
   if (M >= p088::kMinM && patch::on(patch::hca_attn_pf))  // P2007 (prefill)
     return p088::launch(q, rows, meta, c, sink, inv_freq, U, M, max_keys, o, zp, ws, ws_bytes, s);
   if (M > 8 && patch::on(patch::hca_attn_ws))  // P2004 (P2000's 512-dim launches)

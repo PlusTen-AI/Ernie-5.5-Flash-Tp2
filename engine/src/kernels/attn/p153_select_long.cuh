@@ -32,6 +32,8 @@ using p046::okey;
 using p091::add16;
 using p091::cnt16;
 using p091::cp_async4z;
+using p091::k32_group;  // P2101's logits loops: one code (p091)
+using p091::k64_stage;
 using p091::mma_k64;
 using p091::scan_cnt;
 using p091::warp_find;
@@ -620,8 +622,6 @@ __global__ void __launch_bounds__(256, 2)
   uint32_t* R = lg + (size_t)ri * ldl + (size_t)ks * kr;     // this (row, split)'s region
   uint16_t* O = offs + ((size_t)ri * ks_n + ks) * kC;
   int nsv = 0, kbd = kr;  // compact keys kept; dense from split offset kbd (kr: none)
-  const int lrow16 = (lane & 7) + 8 * ((lane >> 3) & 1), lcol = 16 * (lane >> 4);
-  const bool odd = t & 1;
   uint32_t done = 0;
   for (;;) {
     int slot = -1;
@@ -676,54 +676,12 @@ __global__ void __launch_bounds__(256, 2)
         for (int q = 0; q < 2 * SK / 16; q++) {
           const int n0 = kst + 8 * q;
           if (n0 >= ncand) break;
-          float acc[4][4];
-#pragma unroll
-          for (int m = 0; m < 4; m++) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
-          const uint8_t* kk8 = ring + (8 * q + g) * KS;
-          const uint32_t sbk = *reinterpret_cast<const uint32_t*>(kk8 + 64);
-#pragma unroll 1
-          for (int kk = 0; kk < 4; kk++) {
-            const uint32_t b0 = gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(kk8 + 16 * kk + 2 * t));
-            const uint32_t b1 = gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(kk8 + 16 * kk + 8 + 2 * t));
-            const uint32_t sfb = (sbk >> (8 * kk)) & 0xFF;
-#pragma unroll
-            for (int m = 0; m < 4; m++) {
-              const int h0 = 16 * m + g;
-              gk::mma_e2m1_e2m1(acc[m], gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + h0 * 64 + 16 * kk + 2 * t)),
-                            gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + (h0 + 8) * 64 + 16 * kk + 2 * t)),
-                            gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + h0 * 64 + 16 * kk + 8 + 2 * t)),
-                            gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + (h0 + 8) * 64 + 16 * kk + 8 + 2 * t)),
-                            b0, b1, qs[((size_t)r * 64 + h0 + 8 * (lane & 1)) * 4 + kk], sfb);
-            }
-          }
-          float v[4][2];
-#pragma unroll
-          for (int m = 0; m < 4; m++) {
-            const float w0 = wts[(size_t)r * 64 + 16 * m + g], w1 = wts[(size_t)r * 64 + 16 * m + g + 8];
-            v[m][0] = fmaxf(acc[m][0], 0.f) * w0 + fmaxf(acc[m][2], 0.f) * w1;  // key 2t
-            v[m][1] = fmaxf(acc[m][1], 0.f) * w0 + fmaxf(acc[m][3], 0.f) * w1;  // key 2t+1
-          }
-          const int jk = g & 1, k1 = (g >> 1) & 1, k2 = (g >> 2) & 1;
-          float r1[4];
-#pragma unroll
-          for (int m = 0; m < 4; m++) {
-            const float snd = jk ? v[m][0] : v[m][1];
-            r1[m] = (jk ? v[m][1] : v[m][0]) + __shfl_xor_sync(0xffffffffu, snd, 4);
-          }
-          float r2[2];
-#pragma unroll
-          for (int i = 0; i < 2; i++) {
-            const float snd = k1 ? r1[2 * i] : r1[2 * i + 1];
-            r2[i] = (k1 ? r1[2 * i + 1] : r1[2 * i]) + __shfl_xor_sync(0xffffffffu, snd, 8);
-          }
-          const float snd = k2 ? r2[0] : r2[1];
-          const float r3 = (k2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, snd, 16);
-          const float x1 = __shfl_down_sync(0xffffffffu, r3, 8), x2 = __shfl_down_sync(0xffffffffu, r3, 16),
-                      x3 = __shfl_down_sync(0xffffffffu, r3, 24);
+          const float lgv = k32_group(ring, q, qrow, qs, wts, r);
+          const int jk = g & 1;
           // lanes < 8: key n0 + 2t + jk
           const int kl = n0 - kc0 + 2 * t + jk;
           const bool valid = lane < 8 && n0 + 2 * t + jk < ncand;
-          const uint32_t u = okey(((r3 + x1) + x2) + x3);
+          const uint32_t u = okey(lgv);
           const bool sv = valid && (u >> 21) >= blo;
           const uint32_t bal = __ballot_sync(0xffffffffu, sv);
           if (bal) {  // kept keys in the group (warp-uniform)
@@ -745,65 +703,28 @@ __global__ void __launch_bounds__(256, 2)
       }
       // ---- k64, keys × heads (P2101's sequence)
       const bool full = kst + SK <= ncand;  // the whole stage is the row's (warp-uniform)
-      float acc[2][2][4];
-      uint32_t A[2][4];
-      float sblk = 0.f;
-#pragma unroll
-      for (int i = 0; i <= 4 * (SK / 16); i++) {
-        if (i < 4 * (SK / 16)) {
-          const int blk = i >> 2, m = i & 3;
-          if (m == 0) {
-#pragma unroll
-            for (int kq = 0; kq < 2; kq++)
-              ldsm_x4(A[kq][0], A[kq][1], A[kq][2], A[kq][3], ring + (16 * blk + lrow16) * KS + 32 * kq + lcol);
-          }
-          float(&a)[2][4] = acc[i & 1];
-#pragma unroll
-          for (int hf = 0; hf < 2; hf++) a[hf][0] = a[hf][1] = a[hf][2] = a[hf][3] = 0.f;
-#pragma unroll
-          for (int hf = 0; hf < 2; hf++) mma_k64<0>(a[hf], A[0], QB[2 * m + hf][0][0], QB[2 * m + hf][0][1], SAv[blk], SB[2 * m + hf]);
-#pragma unroll
-          for (int hf = 0; hf < 2; hf++) mma_k64<2>(a[hf], A[1], QB[2 * m + hf][1][0], QB[2 * m + hf][1][1], SAv[blk], SB[2 * m + hf]);
-        }
-        if (i > 0) {
-          const int blk = (i - 1) >> 2, mm = (i - 1) & 3;
-          const float(&a)[2][4] = acc[(i - 1) & 1];
-          float v[2][2];
-#pragma unroll
-          for (int hf = 0; hf < 2; hf++) {
-            const float w0 = WA[2 * mm + hf], w1 = WB[2 * mm + hf];
-            v[hf][0] = fmaxf(a[hf][0], 0.f) * w0 + fmaxf(a[hf][1], 0.f) * w1;
-            v[hf][1] = fmaxf(a[hf][2], 0.f) * w0 + fmaxf(a[hf][3], 0.f) * w1;
-          }
-          const float u0 = v[0][0] + v[1][0], u1 = v[0][1] + v[1][1];
-          const float snd = odd ? u0 : u1;
-          const float r2 = (odd ? u1 : u0) + __shfl_xor_sync(0xffffffffu, snd, 1);
-          const float tm = r2 + __shfl_xor_sync(0xffffffffu, r2, 2);
-          sblk = mm == 0 ? tm : sblk + tm;
-          if (mm == 3) {
-            // lanes t < 2: key kst + 16·blk + g + 8t
-            const int kl = kst - kc0 + 16 * blk + g + 8 * t;
-            const bool valid = t < 2 && (full || kc0 + kl < ncand);
-            const uint32_t u = okey(sblk);
-            const bool sv = valid && (u >> 21) >= blo;
-            const uint32_t bal = __ballot_sync(0xffffffffu, sv);
-            if (bal) {  // kept keys in the block (warp-uniform)
-              if (sv) add16(hrow, u >> 21);
-              const uint32_t m16 = key_order16(bal);
-              const int s = __popc(m16);
-              if (kbd == kr && nsv + s > kC) kbd = kst - kc0 + 16 * blk;
-              if (kbd == kr) {
-                if (sv) {
-                  const int e = nsv + __popc(m16 & ((1u << (g + 8 * t)) - 1));
-                  R[e] = u, O[e] = uint16_t(kl);
-                }
-                nsv += s;
-              }
+      k64_stage(ring, QB, SB, WA, WB, SAv, [&](int blk, float sblk) {
+        // lanes t < 2: key kst + 16·blk + g + 8t
+        const int kl = kst - kc0 + 16 * blk + g + 8 * t;
+        const bool valid = t < 2 && (full || kc0 + kl < ncand);
+        const uint32_t u = okey(sblk);
+        const bool sv = valid && (u >> 21) >= blo;
+        const uint32_t bal = __ballot_sync(0xffffffffu, sv);
+        if (bal) {  // kept keys in the block (warp-uniform)
+          if (sv) add16(hrow, u >> 21);
+          const uint32_t m16 = key_order16(bal);
+          const int s = __popc(m16);
+          if (kbd == kr && nsv + s > kC) kbd = kst - kc0 + 16 * blk;
+          if (kbd == kr) {
+            if (sv) {
+              const int e = nsv + __popc(m16 & ((1u << (g + 8 * t)) - 1));
+              R[e] = u, O[e] = uint16_t(kl);
             }
-            if (kbd != kr && valid) R[kl] = u;
+            nsv += s;
           }
         }
-      }
+        if (kbd != kr && valid) R[kl] = u;
+      });
     }
     gk::cp_wait<0>();
     __syncthreads();
@@ -822,8 +743,12 @@ __global__ void __launch_bounds__(256, 2)
   __syncthreads();
   if (work && ks + 1 < ks_n) {
     const int b = row_bound(hist + (size_t)ri * kBins);
-    if (lane == 0 && uint32_t(b) > blo) atomicMax(bnd + ri, b);
+    if (lane == 0 && uint32_t(b) > blo) {
+      atomicMax(bnd + ri, b);
+      __threadfence();  // the bound GPU-wide before the group's count (the selecting CTA zeroes bnd[ri] after it)
+    }
   }
+  __syncthreads();  // every warp's bound update before tid 0 counts this CTA (else a late one lands after the reset)
   if (tid == 0) S.misc[0] = atomicAdd(ctr + grp, 1) == ks_n - 1;
   __syncthreads();
   if (!S.misc[0]) return;

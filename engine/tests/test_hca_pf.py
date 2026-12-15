@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """test_hca_pf.py — P2014 hca_attn_1p (prefill rule 11-28: one online softmax over a row's keys in 16-key tiles, its own
-accumulation order) against the current prefill kernel of hca_attn_fused (P2007 / P2011 / P2012 by the call's key count),
+accumulation order) against the current prefill kernel of hca_attn_fused (P2007 / P2012 by the call's key count),
 on one real HCA layer's VHA U / sink / compressor (rank 0) and random q / kv / compressor rows (test_hca.py's cases).
   python3 engine/tests/test_hca_pf.py --model /models/ERNIE-5.5-Flash-Preview [--do gate,noise,det,chunk,time]
   gate   patch on but a decode / verify step (step kind off): bitwise the default kernel (M 1 / 4 / 128 at 131K)
@@ -37,7 +37,7 @@ ap.add_argument("--kscale", default="1,4", help="noise: key scales (sharper soft
 ap.add_argument("--sample", type=int, default=16, help="noise: rows of the fp64 reference at the start / middle / end")
 ap.add_argument("--runs", type=int, default=25)
 a = ap.parse_args()
-m = ext.load("hca_pf", ["src/kernels/attn/hca.cu", "src/model/patches.cc"])
+m = ext.load("hca", ["src/kernels/attn/hca.cu", "src/model/patches.cc"])  # (tests/bind/hca.cpp: hca_pf.cpp merged in)
 dev = "cuda"
 P2014 = "hca_attn_1p"
 

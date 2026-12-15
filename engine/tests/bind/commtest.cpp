@@ -25,13 +25,13 @@ void comm_test_stream(const void* src, size_t bytes, void* dst, cudaStream_t s);
 void comm_test_ping(unsigned long long* a, const unsigned long long* b, int n, unsigned long long* out, cudaStream_t s);
 
 namespace {
-std::unique_ptr<e55::Comm> C;
+std::unique_ptr<PLUS_NS::Comm> C;
 cudaEvent_t E0, E1;
 cudaStream_t cur() { return c10::cuda::getCurrentCUDAStream().stream(); }
 
 void init(int rank, const std::string& ip, int port) {
-  setenv("E55_RDMA_INIT", "1", 1);  // RDMA queue pairs even while P001 is switched off (per-call switching)
-  C = std::make_unique<e55::Comm>(rank, ip, port);
+  setenv(PLUS_ENV("RDMA_INIT"), "1", 1);  // RDMA queue pairs even while P001 is switched off (per-call switching)
+  C = std::make_unique<PLUS_NS::Comm>(rank, ip, port);
   CUDA_CHECK(cudaEventCreate(&E0));
   CUDA_CHECK(cudaEventCreate(&E1));
 }
@@ -39,13 +39,13 @@ void close_all() {
   CUDA_CHECK(cudaDeviceSynchronize());
   C.reset();
 }
-void set_patch(const std::string& n, bool on) { e55::patch::set(n, on); }
-bool patch_on(const std::string& n) { return e55::patch::on(n); }
+void set_patch(const std::string& n, bool on) { PLUS_NS::patch::set(n, on); }
+bool patch_on(const std::string& n) { return PLUS_NS::patch::on(n); }
 void barrier() { C->barrier(cur()); }
 
 void ar_raw(void* p, int64_t n, bool f32, cudaStream_t s) {
   if (f32) C->all_reduce_f32(static_cast<float*>(p), size_t(n), s);
-  else C->all_reduce_bf16(static_cast<e55::bf16*>(p), size_t(n), s);
+  else C->all_reduce_bf16(static_cast<PLUS_NS::bf16*>(p), size_t(n), s);
 }
 bool is_f32(const torch::Tensor& t) {
   TORCH_CHECK(t.is_cuda() && t.is_contiguous());
@@ -55,14 +55,14 @@ bool is_f32(const torch::Tensor& t) {
 void ar(torch::Tensor t) { ar_raw(t.data_ptr(), t.numel(), is_f32(t), cur()); }
 int ar_async(torch::Tensor t) {
   return is_f32(t) ? C->all_reduce_f32_async(t.data_ptr<float>(), t.numel(), cur())
-                   : C->all_reduce_bf16_async(reinterpret_cast<e55::bf16*>(t.data_ptr()), t.numel(), cur());
+                   : C->all_reduce_bf16_async(reinterpret_cast<PLUS_NS::bf16*>(t.data_ptr()), t.numel(), cur());
 }
 void join(int t) { C->join(t, cur()); }
 
 // pieces: src [M, w] (row stride from the tensor), dst (row stride from the tensor), rank r's part at off + r·stride
-std::vector<e55::AgPiece> pieces(const std::vector<torch::Tensor>& src, const std::vector<torch::Tensor>& dst,
+std::vector<PLUS_NS::AgPiece> pieces(const std::vector<torch::Tensor>& src, const std::vector<torch::Tensor>& dst,
                                  const std::vector<int64_t>& off, const std::vector<int64_t>& stride) {
-  std::vector<e55::AgPiece> v;
+  std::vector<PLUS_NS::AgPiece> v;
   for (size_t j = 0; j < src.size(); j++) {
     const int64_t es = src[j].element_size(), ed = dst[j].element_size();
     v.push_back({src[j].data_ptr(), dst[j].data_ptr(), src[j].stride(0) * es, dst[j].stride(0) * ed, off[j], stride[j],
@@ -79,7 +79,7 @@ int ag(std::vector<torch::Tensor> src, std::vector<torch::Tensor> dst, std::vect
 }
 void ag_flat(torch::Tensor send, torch::Tensor recv) {  // recv = [rank0 | rank1]
   if (is_f32(send)) C->all_gather_f32(send.data_ptr<float>(), recv.data_ptr<float>(), send.numel(), cur());
-  else C->all_gather_bf16(reinterpret_cast<e55::bf16*>(send.data_ptr()), reinterpret_cast<e55::bf16*>(recv.data_ptr()),
+  else C->all_gather_bf16(reinterpret_cast<PLUS_NS::bf16*>(send.data_ptr()), reinterpret_cast<PLUS_NS::bf16*>(recv.data_ptr()),
                           send.numel(), cur());
 }
 
@@ -119,7 +119,7 @@ std::vector<double> time_ar(int64_t n, bool f32, int iters, int reps, int64_t pr
 // all-gather of M rows of pieces of widths[j] bytes (pieces into separate dst buffers)
 std::vector<double> time_ag(std::vector<int64_t> widths, int M, int iters, int reps, int64_t pre_bytes) {
   std::vector<torch::Tensor> src, dst;
-  std::vector<e55::AgPiece> v;
+  std::vector<PLUS_NS::AgPiece> v;
   const int np = int(widths.size());
   for (int j = 0; j < np; j++) {
     const int64_t width = widths[j];
@@ -149,7 +149,7 @@ std::vector<double> probe_ar(int64_t n, bool f32, int iters) {
 }
 std::vector<double> probe_ag(std::vector<int64_t> widths, int M, int iters) {
   std::vector<torch::Tensor> src, dst;
-  std::vector<e55::AgPiece> v;
+  std::vector<PLUS_NS::AgPiece> v;
   for (size_t j = 0; j < widths.size(); j++) {
     src.push_back(torch::zeros({M, widths[j]}, torch::dtype(torch::kUInt8).device(torch::kCUDA)));
     dst.push_back(torch::zeros({M, 2 * widths[j]}, torch::dtype(torch::kUInt8).device(torch::kCUDA)));

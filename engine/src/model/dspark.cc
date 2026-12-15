@@ -576,7 +576,7 @@ void Engine::dsp_forward(const std::vector<SpecSeq*>& seqs, int M) {
   for (int i = 0; i < kDspStages; i++) {
     Layer& l = *d.st[i];
     auto& h = l.h;
-    if (i == 0) mhc_pre(l.ha, R_, M, mix_, post_, comb_, inp_, s_);  // on the repeated embedding itself (vLLM)
+    if (i == 0) mhc_pre(l.ha, R_, M, post_, comb_, inp_, s_);  // on the repeated embedding itself (vLLM)
     if (i == 0) dmark(s_, "mhc");
     GemmAct xa = act(inp_, kHidden, M, kHidden, 128);
     mm({{&h.qkv, t1_, 1536}}, xa, M);
@@ -628,7 +628,7 @@ void Engine::dsp_forward(const std::vector<SpecSeq*>& seqs, int M) {
     dmark(s_, "a.oproj");
     comm_->all_reduce_bf16(aout_, size_t(M) * kHidden, s_);
     dmark(s_, "a.ar_o");
-    mhc_post_pre(l.hf, aout_, R_, M, mix_, post_, comb_, inp_, s_);
+    mhc_post_pre(l.hf, aout_, R_, M, post_, comb_, inp_, s_);
     dmark(s_, "mhc");
     const Span all{0, M, 0, 0, 0};  // the target's FFN path in one call (its per-M patches: P1005, P2703, P700 …)
     ffn_a(l, all);
@@ -636,7 +636,7 @@ void Engine::dsp_forward(const std::vector<SpecSeq*>& seqs, int M) {
     dmark(s_, "ffn_a");
     ffn_b(l, all, false);
     dmark(s_, "ffn_b");
-    if (i + 1 < kDspStages) mhc_post_pre(d.st[i + 1]->ha, fout_, R_, M, mix_, post_, comb_, inp_, s_);
+    if (i + 1 < kDspStages) mhc_post_pre(d.st[i + 1]->ha, fout_, R_, M, post_, comb_, inp_, s_);
     else mhc_post(fout_, R_, post_, comb_, M, R_, s_);
     dmark(s_, "mhc");
   }

@@ -115,6 +115,32 @@ def content_format():
     return hr.content_format(hr.TEMPLATE, getattr(M, "CONTENT_FORMAT", "auto"))
 
 
+def text_part(i, role, p, media=False):
+    """One content part of messages[i] that is not an image / video part → its text, or None (left out): a string as
+    it is; a text / input_text / output_text part's text, a refusal part's refusal (a null one left out); in a system
+    message the x-anthropic-billing-header line dropped (vLLM's: it changes every request — nothing left: left out).
+    Any other part is a 400 (media: the model reads images / video — the message names the part's type). Also a model's
+    own normalisation (e.g. Qwen's qwen_chat) takes its text parts here."""
+    if isinstance(p, str):
+        t = p
+    elif isinstance(p, dict) and p.get("type", "text") in TEXT_PARTS + ("refusal",):
+        t = p.get("refusal" if p.get("type") == "refusal" else "text")
+        if t is None:
+            return None
+        if not isinstance(t, str):
+            raise ValueError(f"messages[{i}]: text parts need a string")
+    elif not media:
+        raise ValueError(f"messages[{i}]: only text content parts are supported (this model reads text only)")
+    else:
+        kind = p.get("type") if isinstance(p, dict) else type(p).__name__
+        raise ValueError(f"messages[{i}]: unsupported content part type {kind!r}")
+    if role == "system" and t.startswith(BILLING_HEADER):
+        t = t.partition("\n")[2]
+        if not t:
+            return None
+    return t
+
+
 def _text(i, role, c, media_parts=None):
     """A message's content as vLLM gives it to the template (vllm/renderers/chat_utils/chat_message.py
     parse_chat_message_content): a string as sent; a list of parts — content format "string": the text parts joined
@@ -138,23 +164,9 @@ def _text(i, role, c, media_parts=None):
             media_parts.append(p)
             parts.append({"type": p["type"]})
             continue
-        if isinstance(p, str):
-            t = p
-        elif isinstance(p, dict) and p.get("type", "text") in TEXT_PARTS + ("refusal",):
-            t = p.get("refusal" if p.get("type") == "refusal" else "text")
-            if t is None:
-                continue
-            if not isinstance(t, str):
-                raise ValueError(f"messages[{i}]: text parts need a string")
-        elif media_parts is None:
-            raise ValueError(f"messages[{i}]: only text content parts are supported (this model reads text only)")
-        else:
-            kind = p.get("type") if isinstance(p, dict) else type(p).__name__
-            raise ValueError(f"messages[{i}]: unsupported content part type {kind!r}")
-        if role == "system" and t.startswith(BILLING_HEADER):
-            t = t.partition("\n")[2]
-            if not t:
-                continue
+        t = text_part(i, role, p, media_parts is not None)
+        if t is None:
+            continue
         texts.append(t)
         parts.append({"type": "text", "text": t})
     if len(parts) != len(texts) or listed:

@@ -1,5 +1,6 @@
 """ERNIE-5.5-Flash's part of the server process (server/main.py and engine/tests read it; the rest of server/ is
 model-independent, docs/iface.md §2). Import has no side effects, stdlib only."""
+import dspark_cost  # (common server/: P805's round-cost table)
 
 # the banner's engine name
 NAME = "baidu/ERNIE-5.5-Flash-Preview"
@@ -57,31 +58,10 @@ ROUND_VERIFY_MS = {1: ((1, 32.0), (4, 43.3), (8, 57.1)),
 ROUND_REST_MS = ((1, 5.9), (4, 11.0), (8, 17.0), (16, 26.6))
 
 
-def _lerp(pts, x):
-    """y at x on the polyline through pts ((x, y), … by x), extended along its end segments"""
-    if len(pts) == 1:
-        return pts[0][1]
-    i = 1
-    while i < len(pts) - 1 and x > pts[i][0]:
-        i += 1
-    (x0, y0), (x1, y1) = pts[i - 1], pts[i]
-    return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
-
-
 def round_cost(slots, rmax, verify=None, rest=None):
     """ms of a DSpark round for B = 1 … slots sequences and R = 0 … rmax verify rows, flattened [B][R] (the engine's
-    spec_round_cost; R < B cannot happen: ms(B, B) there)"""
-    verify, rest = verify or ROUND_VERIFY_MS, rest or ROUND_REST_MS
-    bs, out = sorted(verify), []
-    for B in range(1, slots + 1):
-        lo = max([b for b in bs if b <= B], default=bs[0])
-        hi = min([b for b in bs if b >= B], default=bs[-1])
-        w = 0.0 if hi == lo else (B - lo) / (hi - lo)
-        e = _lerp(sorted(rest), B)
-        for R in range(rmax + 1):
-            r = max(R, B)
-            out.append((1 - w) * _lerp(verify[lo], r) + w * _lerp(verify[hi], r) + e)
-    return out
+    spec_round_cost; server/dspark_cost.py over this model's tables)"""
+    return dspark_cost.round_cost(slots, rmax, verify or ROUND_VERIFY_MS, rest or ROUND_REST_MS)
 
 
 def draft_args(S):
@@ -93,12 +73,11 @@ def draft_args(S):
         return {"block": DRAFTS, "gate": 0.0}
     dc, slots = S["decode"], S["server"]["slots"]
     n = dc.get("drafts", DRAFTS)  # the block (decode.drafts)
-    if dc["verify"] not in ("cost", "gate"):
-        raise ValueError(f"decode.verify must be \"cost\" or \"gate\", got {dc['verify']!r}")
+    dspark_cost.check_verify(dc["verify"])
     if dc["verify"] == "gate":
         return {"block": n, "gate": float(dc["gate"])}
     # (decode.copy_shared: a shared round's copies reach the logit rows — max(slots × (drafts + 1), copy_rows))
-    rmax = max(slots * (n + 1), dc["copy_rows"] if dc.get("copy") and dc.get("copy_shared") else 0)
+    rmax = dspark_cost.rmax_of(slots, n, dc["copy_rows"] if dc.get("copy") and dc.get("copy_shared") else 0)
     tab = round_cost(slots, rmax)
     return {"block": n, "gate": -1.0, "round_cost": tab, "rmax": rmax, "cost": tab[1:n + 2]}
 
@@ -107,8 +86,7 @@ def verify_note(S):
     """the start line's words for how a round's drafts are verified (main.py): decode.verify "cost" — P805 chooses the
     round's lengths together by the cost table; "gate" — P803, each sequence by decode.gate"""
     dc = S["decode"]
-    return ("verify lengths by cost (P805)" if dc["verify"] == "cost"
-            else f"verify gate {float(dc['gate'])} a sequence (P803)")
+    return dspark_cost.verify_note(dc["verify"], dc.get("gate"))
 
 def init_extra(S):
     """init's cfg.extra: none."""

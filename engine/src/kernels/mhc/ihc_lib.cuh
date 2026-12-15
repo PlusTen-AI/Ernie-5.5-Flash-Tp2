@@ -40,28 +40,11 @@ __device__ __forceinline__ float fold32(float v) {
 }
 __device__ __forceinline__ float sigm(float x) { return __fdiv_rn(1.f, __fadd_rn(1.f, expf(-x))); }
 
-// R'_j = bf16(fmaf(post_j, y, R_j)), 8 elements a thread
-__global__ void k_post(bf16* __restrict__ R, const bf16* __restrict__ y, const float* __restrict__ post, int T) {
-  const size_t i = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
-  if (i >= size_t(T) * kQ) return;
-  const int t = int(i / kQ), q = int(i % kQ), j = q / kHidden, h = q % kHidden;
-  float r[8], yy[8];
-  unpack8(*reinterpret_cast<const uint4*>(R + i), r);
-  unpack8(*reinterpret_cast<const uint4*>(y + size_t(t) * kHidden + h), yy);
-  const float p = post[t * 4 + j];
-#pragma unroll
-  for (int v = 0; v < 8; v++) r[v] = fmaf(p, yy[v], r[v]);
-  *reinterpret_cast<uint4*>(R + i) = pack8(r);
-}
-
-// Slice statistics: grid (48, ⌈T/tb⌉), one warp. ws[(s·T + t)·(NM+1) + n]: n < NM mixer partials, n = NM Σ F².
-template <int NM, bool POST>
-__global__ void __launch_bounds__(32) k_stats(const float* __restrict__ fn, bf16* __restrict__ R,
-                                              const bf16* __restrict__ y, const float* __restrict__ post, int T,
-                                              int tb, float* __restrict__ ws) {
-  const int s = blockIdx.x, lane = threadIdx.x;
-  const int q0 = s * kSliceQ + lane * 8, j = q0 / kHidden, h = q0 % kHidden;
-  float w[NM][8];
+// The expressions every schedule shares (base, onepass, dec), each written once here — the schedules differ only in
+// where the operands come from and where the results go, so their bits are the same by construction.
+// a slice warp's fn weights: the NM mixer rows' 8 values at q0
+template <int NM>
+__device__ __forceinline__ void load_fn(const float* __restrict__ fn, int q0, float (&w)[NM][8]) {
 #pragma unroll
   for (int m = 0; m < NM; m++) {
     const float4 a = *reinterpret_cast<const float4*>(fn + size_t(m) * kQ + q0);
@@ -69,66 +52,50 @@ __global__ void __launch_bounds__(32) k_stats(const float* __restrict__ fn, bf16
     w[m][0] = a.x, w[m][1] = a.y, w[m][2] = a.z, w[m][3] = a.w;
     w[m][4] = b.x, w[m][5] = b.y, w[m][6] = b.z, w[m][7] = b.w;
   }
-  const int t0 = blockIdx.y * tb, t1 = min(T, t0 + tb);
-  for (int t = t0; t < t1; t++) {
-    bf16* rp = R + size_t(t) * kQ + q0;
-    float f[8];
-    unpack8(*reinterpret_cast<const uint4*>(rp), f);
-    if constexpr (POST) {
-      float yy[8];
-      unpack8(*reinterpret_cast<const uint4*>(y + size_t(t) * kHidden + h), yy);
-      const float p = post[t * 4 + j];
-#pragma unroll
-      for (int v = 0; v < 8; v++) f[v] = rbf(fmaf(p, yy[v], f[v]));
-      *reinterpret_cast<uint4*>(rp) = pack8(f);
-    }
-    float acc[NM + 1];
-#pragma unroll
-    for (int n = 0; n <= NM; n++) acc[n] = 0.f;
-#pragma unroll
-    for (int v = 0; v < 8; v++) {
-#pragma unroll
-      for (int m = 0; m < NM; m++) acc[m] = fmaf(f[v], w[m][v], acc[m]);
-      acc[NM] = fmaf(f[v], f[v], acc[NM]);
-    }
-#pragma unroll
-    for (int n = 0; n <= NM; n++) acc[n] = fold32(acc[n]);
-    if (lane == 0) {
-#pragma unroll
-      for (int n = 0; n <= NM; n++) ws[(size_t(s) * T + t) * (NM + 1) + n] = acc[n];
-    }
-  }
 }
-
-// Finish: one 384-thread CTA a token. Gates, the gated reduction (ROUND: head form), the norm.
-template <int NM, bool ROUND>
-__global__ void __launch_bounds__(384) k_finish(const float* __restrict__ ws, const float* __restrict__ sb,
-                                                const bf16* __restrict__ normw, const bf16* __restrict__ R, int T,
-                                                float* __restrict__ post_out, bf16* __restrict__ out) {
-  const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  __shared__ float st[NM + 1], pre[4], red[12];
-  if (tid <= NM) {
-    float v = ws[size_t(t) * (NM + 1) + tid];
-    for (int s = 1; s < kSlices; s++) v = __fadd_rn(v, ws[(size_t(s) * T + t) * (NM + 1) + tid]);
-    st[tid] = v;
+// R' = bf16(fma(p, y, R)) of a lane's 8 values (the statistics kernels' POST)
+__device__ __forceinline__ void post8(float (&f)[8], const float (&yy)[8], float p) {
+#pragma unroll
+  for (int v = 0; v < 8; v++) f[v] = rbf(fmaf(p, yy[v], f[v]));
+}
+// a token's slice statistics: acc[m] = Σ_v f_v · w_m,v, acc[NM] = Σ_v f_v² (fma chains in v order), then the warp folds
+template <int NM>
+__device__ __forceinline__ void slice_stats(const float (&f)[8], const float (&w)[NM][8], float (&acc)[NM + 1]) {
+#pragma unroll
+  for (int n = 0; n <= NM; n++) acc[n] = 0.f;
+#pragma unroll
+  for (int v = 0; v < 8; v++) {
+#pragma unroll
+    for (int m = 0; m < NM; m++) acc[m] = fmaf(f[v], w[m][v], acc[m]);
+    acc[NM] = fmaf(f[v], f[v], acc[NM]);
   }
-  __syncthreads();
-  if (tid < 4) {
-    const float rstd = rsqrtf(__fadd_rn(__fdiv_rn(st[NM], float(kQ)), kEps));
-    pre[tid] = __fadd_rn(sigm(fmaf(__fmul_rn(st[tid], rstd), sb[NM], sb[tid])), 1e-6f);
-    if constexpr (NM == 8)
-      post_out[t * 4 + tid] =
-          __fadd_rn(__fmul_rn(2.f, sigm(fmaf(__fmul_rn(st[4 + tid], rstd), sb[NM + 1], sb[4 + tid]))), 1e-6f);
-  }
-  __syncthreads();
-  const int h = tid * 8;
+#pragma unroll
+  for (int n = 0; n <= NM; n++) acc[n] = fold32(acc[n]);
+}
+// the finish's gates (thread tid < 4 of the token's CTA, st: the NM + 1 summed statistics): pre[tid]; NM == 8 also
+// post_out[t · 4 + tid]. sbb = sb[tid], sbs0 = sb[NM], sbp = sb[4 + tid], sbs1 = sb[NM + 1] (the last two NM == 8 only)
+template <int NM>
+__device__ __forceinline__ void gates(const float* st, int tid, int t, float sbb, float sbs0, float sbp, float sbs1,
+                                      float* pre, float* post_out) {
+  const float rstd = rsqrtf(__fadd_rn(__fdiv_rn(st[NM], float(kQ)), kEps));
+  pre[tid] = __fadd_rn(sigm(fmaf(__fmul_rn(st[tid], rstd), sbs0, sbb)), 1e-6f);
+  if constexpr (NM == 8)
+    post_out[t * 4 + tid] = __fadd_rn(__fmul_rn(2.f, sigm(fmaf(__fmul_rn(st[4 + tid], rstd), sbs1, sbp))), 1e-6f);
+}
+// the finish's row (every thread of the 384-thread CTA, h = 8 · tid, after the gates are in pre): a = Σ_j pre_j · R_j
+// over the token's 4 stream rows rr at h (ROUND: the head form — products and sums rounded, a to bf16), the row's
+// RMSNorm (each thread's chain, the warp folds, the 12 warp sums in order through red) with the norm weights nw → out
+template <bool ROUND>
+__device__ __forceinline__ void mix_norm(const uint4 (&rr)[4], const float* pre, const float (&nw)[8], float* red,
+                                         bf16* out) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   float a[8];
 #pragma unroll
   for (int v = 0; v < 8; v++) a[v] = 0.f;
 #pragma unroll
   for (int jj = 0; jj < 4; jj++) {
     float r[8];
-    unpack8(*reinterpret_cast<const uint4*>(R + size_t(t) * kQ + jj * kHidden + h), r);
+    unpack8(rr[jj], r);
     const float p = pre[jj];
 #pragma unroll
     for (int v = 0; v < 8; v++) a[v] = ROUND ? __fadd_rn(a[v], __fmul_rn(p, r[v])) : fmaf(p, r[v], a[v]);
@@ -146,11 +113,87 @@ __global__ void __launch_bounds__(384) k_finish(const float* __restrict__ ws, co
 #pragma unroll
   for (int w = 1; w < 12; w++) tot = __fadd_rn(tot, red[w]);
   const float rn = rsqrtf(__fadd_rn(__fdiv_rn(tot, float(kHidden)), kEps));
-  float nw[8];
-  unpack8(*reinterpret_cast<const uint4*>(normw + h), nw);
 #pragma unroll
   for (int v = 0; v < 8; v++) a[v] = __fmul_rn(__fmul_rn(a[v], rn), nw[v]);
-  *reinterpret_cast<uint4*>(out + size_t(t) * kHidden + h) = pack8(a);
+  *reinterpret_cast<uint4*>(out) = pack8(a);
+}
+// the base layout's statistic n of token t: v = P_0 + P_1 + … + P_47 (slice order; ws[(s · T + t) · (NM + 1) + n])
+template <int NM>
+__device__ __forceinline__ float slice_sum(const float* __restrict__ ws, int T, int t, int n) {
+  float v = ws[size_t(t) * (NM + 1) + n];
+  for (int s = 1; s < kSlices; s++) v = __fadd_rn(v, ws[(size_t(s) * T + t) * (NM + 1) + n]);
+  return v;
+}
+// R'_j = bf16(fmaf(post_j, y, R_j)) of thread i's 8 elements (k_post, dec::k_post)
+__device__ __forceinline__ void post_elems(bf16* __restrict__ R, const bf16* __restrict__ y,
+                                           const float* __restrict__ post, int T) {
+  const size_t i = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+  if (i >= size_t(T) * kQ) return;
+  const int t = int(i / kQ), q = int(i % kQ), j = q / kHidden, h = q % kHidden;
+  float r[8], yy[8];
+  unpack8(*reinterpret_cast<const uint4*>(R + i), r);
+  unpack8(*reinterpret_cast<const uint4*>(y + size_t(t) * kHidden + h), yy);
+  const float p = post[t * 4 + j];
+#pragma unroll
+  for (int v = 0; v < 8; v++) r[v] = fmaf(p, yy[v], r[v]);
+  *reinterpret_cast<uint4*>(R + i) = pack8(r);
+}
+
+// R'_j = bf16(fmaf(post_j, y, R_j)), 8 elements a thread
+__global__ void k_post(bf16* __restrict__ R, const bf16* __restrict__ y, const float* __restrict__ post, int T) {
+  post_elems(R, y, post, T);
+}
+
+// Slice statistics: grid (48, ⌈T/tb⌉), one warp. ws[(s·T + t)·(NM+1) + n]: n < NM mixer partials, n = NM Σ F².
+template <int NM, bool POST>
+__global__ void __launch_bounds__(32) k_stats(const float* __restrict__ fn, bf16* __restrict__ R,
+                                              const bf16* __restrict__ y, const float* __restrict__ post, int T,
+                                              int tb, float* __restrict__ ws) {
+  const int s = blockIdx.x, lane = threadIdx.x;
+  const int q0 = s * kSliceQ + lane * 8, j = q0 / kHidden, h = q0 % kHidden;
+  float w[NM][8];
+  load_fn<NM>(fn, q0, w);
+  const int t0 = blockIdx.y * tb, t1 = min(T, t0 + tb);
+  for (int t = t0; t < t1; t++) {
+    bf16* rp = R + size_t(t) * kQ + q0;
+    float f[8];
+    unpack8(*reinterpret_cast<const uint4*>(rp), f);
+    if constexpr (POST) {
+      float yy[8];
+      unpack8(*reinterpret_cast<const uint4*>(y + size_t(t) * kHidden + h), yy);
+      post8(f, yy, post[t * 4 + j]);
+      *reinterpret_cast<uint4*>(rp) = pack8(f);
+    }
+    float acc[NM + 1];
+    slice_stats<NM>(f, w, acc);
+    if (lane == 0) {
+#pragma unroll
+      for (int n = 0; n <= NM; n++) ws[(size_t(s) * T + t) * (NM + 1) + n] = acc[n];
+    }
+  }
+}
+
+// Finish: one 384-thread CTA a token. Gates, the gated reduction (ROUND: head form), the norm.
+template <int NM, bool ROUND>
+__global__ void __launch_bounds__(384) k_finish(const float* __restrict__ ws, const float* __restrict__ sb,
+                                                const bf16* __restrict__ normw, const bf16* __restrict__ R, int T,
+                                                float* __restrict__ post_out, bf16* __restrict__ out) {
+  const int t = blockIdx.x, tid = threadIdx.x;
+  __shared__ float st[NM + 1], pre[4], red[12];
+  if (tid <= NM) st[tid] = slice_sum<NM>(ws, T, t, tid);
+  __syncthreads();
+  if (tid < 4) {
+    if constexpr (NM == 8) gates<NM>(st, tid, t, sb[tid], sb[NM], sb[4 + tid], sb[NM + 1], pre, post_out);
+    else gates<NM>(st, tid, t, sb[tid], sb[NM], 0.f, 0.f, pre, post_out);
+  }
+  __syncthreads();
+  const int h = tid * 8;
+  uint4 rr[4];
+#pragma unroll
+  for (int jj = 0; jj < 4; jj++) rr[jj] = *reinterpret_cast<const uint4*>(R + size_t(t) * kQ + jj * kHidden + h);
+  float nw[8];
+  unpack8(*reinterpret_cast<const uint4*>(normw + h), nw);
+  mix_norm<ROUND>(rr, pre, nw, red, out + size_t(t) * kHidden + h);
 }
 
 int tokens_per_cta(int T) { return T <= 64 ? 1 : 8; }  // weights reuse only; no effect on any value
@@ -198,15 +241,7 @@ __global__ void __launch_bounds__(384, 1) k_one(const float* __restrict__ fn, co
   const int s = c * NS + warp;
   const int q0 = s * kSliceQ + lane * 8, j = q0 / kHidden, h1 = q0 % kHidden;
   float w[NM][8];
-  if (act) {
-#pragma unroll
-    for (int m = 0; m < NM; m++) {
-      const float4 a = *reinterpret_cast<const float4*>(fn + size_t(m) * kQ + q0);
-      const float4 b = *reinterpret_cast<const float4*>(fn + size_t(m) * kQ + q0 + 4);
-      w[m][0] = a.x, w[m][1] = a.y, w[m][2] = a.z, w[m][3] = a.w;
-      w[m][4] = b.x, w[m][5] = b.y, w[m][6] = b.z, w[m][7] = b.w;
-    }
-  }
+  if (act) load_fn<NM>(fn, q0, w);
   __shared__ float st[NM + 1], pre[4], red[12];
   for (int g = blockIdx.y; g < ng; g += gridDim.y) {
     const int t0 = g * kG, nt = min(kG, T - t0);
@@ -236,21 +271,11 @@ __global__ void __launch_bounds__(384, 1) k_one(const float* __restrict__ fn, co
           if constexpr (POST) {
             float yy[8];
             unpack8(yv[u], yy);
-#pragma unroll
-            for (int v = 0; v < 8; v++) f[v] = rbf(fmaf(pv[u], yy[v], f[v]));
+            post8(f, yy, pv[u]);
             *reinterpret_cast<uint4*>(R + size_t(t) * kQ + q0) = pack8(f);
           }
           float acc[NM + 1];
-#pragma unroll
-          for (int n = 0; n <= NM; n++) acc[n] = 0.f;
-#pragma unroll
-          for (int v = 0; v < 8; v++) {
-#pragma unroll
-            for (int m = 0; m < NM; m++) acc[m] = fmaf(f[v], w[m][v], acc[m]);
-            acc[NM] = fmaf(f[v], f[v], acc[NM]);
-          }
-#pragma unroll
-          for (int n = 0; n <= NM; n++) acc[n] = fold32(acc[n]);
+          slice_stats<NM>(f, w, acc);
           if (lane == 0) {
 #pragma unroll
             for (int n = 0; n <= NM; n++) ws[(size_t(t) * kSlices + s) * (NM + 1) + n] = acc[n];
@@ -275,46 +300,17 @@ __global__ void __launch_bounds__(384, 1) k_one(const float* __restrict__ fn, co
       }
       __syncthreads();
       if (tid < 4) {
-        const float rstd = rsqrtf(__fadd_rn(__fdiv_rn(st[NM], float(kQ)), kEps));
-        pre[tid] = __fadd_rn(sigm(fmaf(__fmul_rn(st[tid], rstd), sb[NM], sb[tid])), 1e-6f);
-        if constexpr (NM == 8)
-          post_out[t * 4 + tid] =
-              __fadd_rn(__fmul_rn(2.f, sigm(fmaf(__fmul_rn(st[4 + tid], rstd), sb[NM + 1], sb[4 + tid]))), 1e-6f);
+        if constexpr (NM == 8) gates<NM>(st, tid, t, sb[tid], sb[NM], sb[4 + tid], sb[NM + 1], pre, post_out);
+        else gates<NM>(st, tid, t, sb[tid], sb[NM], 0.f, 0.f, pre, post_out);
       }
       __syncthreads();
       const int h = tid * 8;
-      float a[8];
-#pragma unroll
-      for (int v = 0; v < 8; v++) a[v] = 0.f;
       uint4 rr[4];
 #pragma unroll
       for (int jj = 0; jj < 4; jj++) rr[jj] = __ldcg(reinterpret_cast<const uint4*>(R + size_t(t) * kQ + jj * kHidden + h));
-#pragma unroll
-      for (int jj = 0; jj < 4; jj++) {
-        float r[8];
-        unpack8(rr[jj], r);
-        const float p = pre[jj];
-#pragma unroll
-        for (int v = 0; v < 8; v++) a[v] = ROUND ? __fadd_rn(a[v], __fmul_rn(p, r[v])) : fmaf(p, r[v], a[v]);
-      }
-      float sq = 0.f;
-#pragma unroll
-      for (int v = 0; v < 8; v++) {
-        if constexpr (ROUND) a[v] = rbf(a[v]);
-        sq = fmaf(a[v], a[v], sq);
-      }
-      sq = fold32(sq);
-      if (lane == 0) red[warp] = sq;
-      __syncthreads();
-      float tot = red[0];
-#pragma unroll
-      for (int ww = 1; ww < 12; ww++) tot = __fadd_rn(tot, red[ww]);
-      const float rn = rsqrtf(__fadd_rn(__fdiv_rn(tot, float(kHidden)), kEps));
       float nw[8];
       unpack8(*reinterpret_cast<const uint4*>(normw + h), nw);
-#pragma unroll
-      for (int v = 0; v < 8; v++) a[v] = __fmul_rn(__fmul_rn(a[v], rn), nw[v]);
-      *reinterpret_cast<uint4*>(out + size_t(t) * kHidden + h) = pack8(a);
+      mix_norm<ROUND>(rr, pre, nw, red, out + size_t(t) * kHidden + h);
       __syncthreads();  // st / pre / red reused by the next token
     }
   }
@@ -374,13 +370,7 @@ __global__ void __launch_bounds__(32) k_stats(const float* __restrict__ fn, bf16
   const int s = blockIdx.x, lane = threadIdx.x, t = blockIdx.y;
   const int q0 = s * kSliceQ + lane * 8, j = q0 / kHidden, h = q0 % kHidden;
   float w[NM][8];
-#pragma unroll
-  for (int m = 0; m < NM; m++) {
-    const float4 a = *reinterpret_cast<const float4*>(fn + size_t(m) * kQ + q0);
-    const float4 b = *reinterpret_cast<const float4*>(fn + size_t(m) * kQ + q0 + 4);
-    w[m][0] = a.x, w[m][1] = a.y, w[m][2] = a.z, w[m][3] = a.w;
-    w[m][4] = b.x, w[m][5] = b.y, w[m][6] = b.z, w[m][7] = b.w;
-  }
+  load_fn<NM>(fn, q0, w);
   float g[8];
   if constexpr (NORM) unpack8(*reinterpret_cast<const uint4*>(zw + h), g);
   pdl_wait();
@@ -418,22 +408,11 @@ __global__ void __launch_bounds__(32) k_stats(const float* __restrict__ fn, bf16
     } else {
       unpack8(*reinterpret_cast<const uint4*>(y + size_t(t) * kHidden + h), yy);
     }
-    const float p = post[t * 4 + j];
-#pragma unroll
-    for (int v = 0; v < 8; v++) f[v] = rbf(fmaf(p, yy[v], f[v]));
+    post8(f, yy, post[t * 4 + j]);
     *reinterpret_cast<uint4*>(rp) = pack8(f);
   }
   float acc[NM + 1];
-#pragma unroll
-  for (int n = 0; n <= NM; n++) acc[n] = 0.f;
-#pragma unroll
-  for (int v = 0; v < 8; v++) {
-#pragma unroll
-    for (int m = 0; m < NM; m++) acc[m] = fmaf(f[v], w[m][v], acc[m]);
-    acc[NM] = fmaf(f[v], f[v], acc[NM]);
-  }
-#pragma unroll
-  for (int n = 0; n <= NM; n++) acc[n] = fold32(acc[n]);
+  slice_stats<NM>(f, w, acc);
   if (lane == 0) {
 #pragma unroll
     for (int n = 0; n <= NM; n++) ws[(size_t(s) * T + t) * (NM + 1) + n] = acc[n];
@@ -446,7 +425,7 @@ __global__ void __launch_bounds__(384) k_finish(const float* __restrict__ ws, co
                                                 const bf16* __restrict__ normw, const bf16* __restrict__ R, int T,
                                                 float* __restrict__ post_out, bf16* __restrict__ out) {
   pdl_launch();
-  const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int t = blockIdx.x, tid = threadIdx.x;
   __shared__ float st[NM + 1], pre[4], red[12];
   const int h = tid * 8;
   float nw[8];
@@ -457,62 +436,21 @@ __global__ void __launch_bounds__(384) k_finish(const float* __restrict__ ws, co
     if constexpr (NM == 8) sbp = sb[4 + tid], sbs1 = sb[NM + 1];
   }
   pdl_wait();
-  if (tid <= NM) {
-    float v = ws[size_t(t) * (NM + 1) + tid];
-    for (int s = 1; s < kSlices; s++) v = __fadd_rn(v, ws[(size_t(s) * T + t) * (NM + 1) + tid]);
-    st[tid] = v;
-  }
+  if (tid <= NM) st[tid] = slice_sum<NM>(ws, T, t, tid);
   __syncthreads();
-  if (tid < 4) {
-    const float rstd = rsqrtf(__fadd_rn(__fdiv_rn(st[NM], float(kQ)), kEps));
-    pre[tid] = __fadd_rn(sigm(fmaf(__fmul_rn(st[tid], rstd), sbs0, sbb)), 1e-6f);
-    if constexpr (NM == 8)
-      post_out[t * 4 + tid] = __fadd_rn(__fmul_rn(2.f, sigm(fmaf(__fmul_rn(st[4 + tid], rstd), sbs1, sbp))), 1e-6f);
-  }
+  if (tid < 4) gates<NM>(st, tid, t, sbb, sbs0, sbp, sbs1, pre, post_out);
   __syncthreads();
-  float a[8];
+  uint4 rr[4];
 #pragma unroll
-  for (int v = 0; v < 8; v++) a[v] = 0.f;
-#pragma unroll
-  for (int jj = 0; jj < 4; jj++) {
-    float r[8];
-    unpack8(*reinterpret_cast<const uint4*>(R + size_t(t) * kQ + jj * kHidden + h), r);
-    const float p = pre[jj];
-#pragma unroll
-    for (int v = 0; v < 8; v++) a[v] = ROUND ? __fadd_rn(a[v], __fmul_rn(p, r[v])) : fmaf(p, r[v], a[v]);
-  }
-  float sq = 0.f;
-#pragma unroll
-  for (int v = 0; v < 8; v++) {
-    if constexpr (ROUND) a[v] = rbf(a[v]);
-    sq = fmaf(a[v], a[v], sq);
-  }
-  sq = fold32(sq);
-  if (lane == 0) red[warp] = sq;
-  __syncthreads();
-  float tot = red[0];
-#pragma unroll
-  for (int w = 1; w < 12; w++) tot = __fadd_rn(tot, red[w]);
-  const float rn = rsqrtf(__fadd_rn(__fdiv_rn(tot, float(kHidden)), kEps));
-#pragma unroll
-  for (int v = 0; v < 8; v++) a[v] = __fmul_rn(__fmul_rn(a[v], rn), nw[v]);
-  *reinterpret_cast<uint4*>(out + size_t(t) * kHidden + h) = pack8(a);
+  for (int jj = 0; jj < 4; jj++) rr[jj] = *reinterpret_cast<const uint4*>(R + size_t(t) * kQ + jj * kHidden + h);
+  mix_norm<ROUND>(rr, pre, nw, red, out + size_t(t) * kHidden + h);
 }
 
 // the base k_post with the PDL entry
 __global__ void k_post(bf16* __restrict__ R, const bf16* __restrict__ y, const float* __restrict__ post, int T) {
   pdl_launch();
   pdl_wait();
-  const size_t i = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
-  if (i >= size_t(T) * kQ) return;
-  const int t = int(i / kQ), q = int(i % kQ), j = q / kHidden, h = q % kHidden;
-  float r[8], yy[8];
-  unpack8(*reinterpret_cast<const uint4*>(R + i), r);
-  unpack8(*reinterpret_cast<const uint4*>(y + size_t(t) * kHidden + h), yy);
-  const float p = post[t * 4 + j];
-#pragma unroll
-  for (int v = 0; v < 8; v++) r[v] = fmaf(p, yy[v], r[v]);
-  *reinterpret_cast<uint4*>(R + i) = pack8(r);
+  post_elems(R, y, post, T);
 }
 
 template <typename... P, typename... A>

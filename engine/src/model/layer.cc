@@ -42,7 +42,7 @@ void Engine::build_program() {
   auto bufs = [&](Program& p) {
     B b;
     b.R = p.buf("R", R_, long(kHcDim) * 2), b.INP = p.buf("inp", inp_, kHidden * 2);
-    b.MH = p.buf("mhc", mix_, 72 * 4);  // (mix_, post_, comb_: written and read by the mHC ops alone)
+    b.MH = p.buf("mhc", post_, 4 * 4);  // (post_, comb_: written and read by the mHC ops alone; no collective moves it)
     b.AOUT = p.buf("aout", aout_, kHidden * 2), b.FOUT = p.buf("fout", fout_, kHidden * 2);
     b.ZH = p.buf("z.hca", zp_, long(kVhaRank) * kHeadDim * 4), b.ZD = p.buf("z.dsa", zp_, long(kVhaRank) * kMlaV * 4);
     b.O = p.buf("o", o_, 16384 * 2);

@@ -35,60 +35,16 @@
 #include "model/patches.h"
 #include "iface_bind.h"
 #include "lp_bind.h"
+#include "spec_bind.h"
 
 namespace {
 std::unique_ptr<e55::Engine> g_e;
 std::unique_ptr<e55::Spec> g_spec;  // the round loop (draft_init / dspark_init)
 e55::SpecTarget g_tg;
 
-// ---- sampling state --------------------------------------------------------------------------------------------
-struct Samp {
-  int cap = 0;  // sequences per call
-  float *temp = nullptr, *top_p = nullptr, *min_p = nullptr, *prob = nullptr;
-  int *top_k = nullptr, *tok = nullptr, *start = nullptr, *ids = nullptr;
-  uint64_t *seed = nullptr, *ctr = nullptr;
-  e55::PenSeq* seqs = nullptr;
-  int ids_cap = 0;
-};
-Samp g_s;
-std::vector<e55::PenSeen> g_pen;  // per slot; cnt == nullptr until the slot's first pen_begin
-
-template <typename T>
-T* dalloc(size_t n) {
-  T* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, n * sizeof(T)));
-  return p;
-}
-
-void samp_init(int cap) {
-  g_s.cap = cap;
-  g_s.temp = dalloc<float>(cap), g_s.top_p = dalloc<float>(cap), g_s.min_p = dalloc<float>(cap);
-  g_s.prob = dalloc<float>(cap);
-  g_s.top_k = dalloc<int>(cap), g_s.tok = dalloc<int>(cap), g_s.start = dalloc<int>(cap + 1);
-  g_s.seed = dalloc<uint64_t>(cap), g_s.ctr = dalloc<uint64_t>(cap);
-  g_s.seqs = dalloc<e55::PenSeq>(cap);
-  std::vector<int> st(cap + 1);
-  for (int i = 0; i <= cap; i++) st[i] = i;
-  CUDA_CHECK(cudaMemcpy(g_s.start, st.data(), st.size() * 4, cudaMemcpyHostToDevice));
-}
-void samp_free() {
-  for (void* p : {(void*)g_s.temp, (void*)g_s.top_p, (void*)g_s.min_p, (void*)g_s.prob, (void*)g_s.top_k,
-                  (void*)g_s.tok, (void*)g_s.start, (void*)g_s.ids, (void*)g_s.seed, (void*)g_s.ctr, (void*)g_s.seqs})
-    cudaFree(p);
-  for (auto& p : g_pen) cudaFree(p.cnt), cudaFree(p.ids), cudaFree(p.n);
-  g_pen.clear();
-  g_s = Samp{};
-}
-// device copy of host ids (grows)
-const int* dev_ids(const std::vector<int>& v, cudaStream_t s) {
-  if (int(v.size()) > g_s.ids_cap) {
-    cudaFree(g_s.ids);
-    g_s.ids_cap = std::max<int>(v.size(), 4096);
-    g_s.ids = dalloc<int>(g_s.ids_cap);
-  }
-  CUDA_CHECK(cudaMemcpyAsync(g_s.ids, v.data(), v.size() * 4, cudaMemcpyHostToDevice, s));
-  return g_s.ids;
-}
+// ---- sampling state (spec_bind.h) --------------------------------------------------------------------------------
+e55::spb::Samp g_s;  // run()'s, sequences per call: logit_rows
+e55::spb::Pens g_pen;  // per slot; cnt == nullptr until the slot's first pen_begin
 
 // ---- calls -----------------------------------------------------------------------------------------------------
 // P125 warm_up: a prefill chunk at this position too (DSA rows with ≥ 65,536 candidates take P2100's select, whose
@@ -106,12 +62,12 @@ void init_(const std::string& model, const std::string& table, int rank, const s
     if (ctx > kWarmLong + c.max_rows) c.pool_tokens = std::max(c.pool_tokens, (kWarmLong + c.max_rows + 64) / slots + 1);
   }
   g_e = std::make_unique<e55::Engine>(c);
-  samp_init(c.logit_rows);
-  g_pen.assign(slots, e55::PenSeen{nullptr, nullptr, nullptr});
+  g_s.init(c.logit_rows);
+  g_pen.init(slots, e55::kVocab);
 }
 void engine_close() {
   if (g_e) cudaStreamSynchronize(g_e->stream());
-  samp_free();
+  g_s.free_all(), g_pen.free_all();
   g_tg = e55::SpecTarget{};
   g_spec.reset();
   g_e.reset();
@@ -122,11 +78,7 @@ void engine_close() {
 torch::Tensor step_(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                     const std::vector<int>& seq_start, bool all_logits, const std::vector<int>& rows, bool prefill) {
   const float* lg = g_e->step(ids, pos, slot, seq_start, all_logits, rows, true, prefill);
-  const int R = g_e->logit_rows_last();
-  auto out = torch::empty({R, e55::kVocab}, torch::dtype(torch::kFloat32).device(torch::kCUDA));
-  cudaMemcpyAsync(out.data_ptr<float>(), lg, size_t(R) * e55::kVocab * 4, cudaMemcpyDeviceToDevice, g_e->stream());
-  cudaStreamSynchronize(g_e->stream());
-  return out;
+  return e55::spb::rows_out(lg, g_e->logit_rows_last(), e55::kVocab, g_e->stream());
 }
 
 // A step that only fills caches (a prompt chunk before its last): the logits of its last rows are not used. Always
@@ -154,78 +106,31 @@ std::vector<int> run_(const std::vector<int>& ids, const std::vector<int>& pos, 
   bool sp = e55::patch::on(e55::patch::sparse_wire);
   for (int b = 0; b < B && sp; b++) sp = e55::sparse_ok(float(temp[b]), top_k[b], float(top_p[b]), e55::kVocab);
   float* lg = const_cast<float*>(g_e->step(ids, pos, slot, seq_start, false, {}, !sp, prefill));
-  std::vector<float> t(B), tp(B), mp(B);
-  std::vector<uint64_t> sd(B), ct(B);
-  std::vector<e55::PenSeq> pq(B);
-  bool pen = false;
-  for (int b = 0; b < B; b++) {
-    t[b] = float(temp[b]), tp[b] = float(top_p[b]), mp[b] = float(min_p[b]);
-    sd[b] = uint64_t(seed[b]), ct[b] = uint64_t(ctr[b]);
-    const bool on = rep[b] != 1.0 || freq[b] != 0.0 || pres[b] != 0.0;
-    if (on && !g_pen.at(slot[b]).cnt) qlog::fail("run", "slot %d: penalties without pen_begin", slot[b]);
-    pq[b] = e55::PenSeq{on ? g_pen[slot[b]] : e55::PenSeen{nullptr, nullptr, nullptr}, float(rep[b]), float(freq[b]),
-                        float(pres[b])};
-    pen |= on;
-  }
-  CUDA_CHECK(cudaMemcpyAsync(g_s.temp, t.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.top_p, tp.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.min_p, mp.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.top_k, top_k.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.seed, sd.data(), B * 8, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.ctr, ct.data(), B * 8, cudaMemcpyHostToDevice, s));
-  if (pen) {
-    CUDA_CHECK(cudaMemcpyAsync(g_s.seqs, pq.data(), B * sizeof(e55::PenSeq), cudaMemcpyHostToDevice, s));
-    if (sp)  // this rank's half (ids rank·Vh …): the same values as on the full rows
-      e55::penalize_rows(lg, e55::kVocabHalf, g_e->rank() * e55::kVocabHalf, e55::kVocabHalf, e55::kVocab, B, g_s.start,
-                         nullptr, nullptr, B, g_s.seqs, s);
-    else
-      e55::penalize_rows(lg, e55::kVocab, 0, e55::kVocab, e55::kVocab, B, g_s.start, nullptr, nullptr, B, g_s.seqs, s);
-  }
+  const bool pen = g_s.put(g_pen, slot, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres, s);
+  if (!sp) return g_s.draw(lg, B, e55::kVocab, pen, s);  // (full rows: penalised, drawn, counted)
+  if (pen)  // this rank's half (ids rank·Vh …): the same values as on the full rows
+    e55::penalize_rows(lg, e55::kVocabHalf, g_e->rank() * e55::kVocabHalf, e55::kVocabHalf, e55::kVocab, B, g_s.start,
+                       nullptr, nullptr, B, g_s.seqs, s);
   std::vector<int> out(B);
-  if (sp) {
-    e55::sample_rows_sparse(g_e->sparse_cands(), B, B, e55::kVocab, g_s.temp, g_s.top_k, g_s.top_p, g_s.min_p,
-                            g_s.seed, g_s.ctr, g_s.tok, g_s.prob, s);
-    CUDA_CHECK(cudaMemcpyAsync(out.data(), g_s.tok, B * 4, cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaStreamSynchronize(s));
-    // kSparseDense: a NaN / inf in a half — the full rows (both ranks hold the same records: the same decision)
-    if (std::find(out.begin(), out.end(), e55::kSparseDense) == out.end()) {
-      if (pen) e55::penalty_add(g_s.seqs, B, g_s.tok, g_s.start, nullptr, nullptr, e55::kVocab, s);  // before the next step
-      return out;
-    }
-    lg = const_cast<float*>(g_e->gather_logits());
-  }
-  e55::sample_rows(lg, B, e55::kVocab, g_s.temp, g_s.top_k, g_s.top_p, g_s.min_p, g_s.seed, g_s.ctr, g_s.tok,
-                   g_s.prob, s);
-  if (pen) e55::penalty_add(g_s.seqs, B, g_s.tok, g_s.start, nullptr, nullptr, e55::kVocab, s);
+  e55::sample_rows_sparse(g_e->sparse_cands(), B, B, e55::kVocab, g_s.temp, g_s.top_k, g_s.top_p, g_s.min_p, g_s.seed,
+                          g_s.ctr, g_s.tok, g_s.prob, s);
   CUDA_CHECK(cudaMemcpyAsync(out.data(), g_s.tok, B * 4, cudaMemcpyDeviceToHost, s));
   CUDA_CHECK(cudaStreamSynchronize(s));
-  return out;
+  // kSparseDense: a NaN / inf in a half — the full rows (both ranks hold the same records: the same decision)
+  if (std::find(out.begin(), out.end(), e55::kSparseDense) == out.end()) {
+    if (pen) e55::penalty_add(g_s.seqs, B, g_s.tok, g_s.start, nullptr, nullptr, e55::kVocab, s);  // before the next step
+    return out;
+  }
+  lg = const_cast<float*>(g_e->gather_logits());
+  e55::sample_rows(lg, B, e55::kVocab, g_s.temp, g_s.top_k, g_s.top_p, g_s.min_p, g_s.seed, g_s.ctr, g_s.tok,
+                   g_s.prob, s);
+  return g_s.counted(B, e55::kVocab, pen, s);  // (the halves were penalised: not again)
 }
 
 // Penalty state of a slot: the prompt's tokens marked, no generated tokens yet (the slot's request is penalised).
-void pen_begin(int slot, const std::vector<int>& prompt) {
-  auto& p = g_pen.at(slot);
-  if (!p.cnt) p = e55::PenSeen{dalloc<uint32_t>(e55::kVocab), dalloc<int>(e55::kVocab), dalloc<int>(1)};
-  cudaStream_t s = g_e->stream();
-  e55::penalty_reset(p, e55::kVocab, s);
-  if (!prompt.empty()) e55::penalty_prompt(p, dev_ids(prompt, s), int(prompt.size()), e55::kVocab, s);
-  CUDA_CHECK(cudaStreamSynchronize(s));
-}
+void pen_begin(int slot, const std::vector<int>& prompt) { g_pen.begin(slot, prompt, g_e->stream()); }
 // Generated tokens the server put in itself (a forced </think>, tool_choice's forced call start) count as generated.
-void pen_add(int slot, const std::vector<int>& toks) {
-  auto& p = g_pen.at(slot);
-  if (!p.cnt || toks.empty()) return;
-  cudaStream_t s = g_e->stream();
-  e55::PenSeq q{p, 1.f, 0.f, 0.f};
-  e55::PenSeq* dq = dalloc<e55::PenSeq>(1);
-  int* st = dalloc<int>(2);
-  const int h[2] = {0, int(toks.size())};
-  CUDA_CHECK(cudaMemcpyAsync(dq, &q, sizeof q, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(st, h, 8, cudaMemcpyHostToDevice, s));
-  e55::penalty_add(dq, 1, dev_ids(toks, s), st, nullptr, nullptr, e55::kVocab, s);
-  CUDA_CHECK(cudaStreamSynchronize(s));
-  cudaFree(dq), cudaFree(st);
-}
+void pen_add(int slot, const std::vector<int>& toks) { g_pen.add(slot, toks, g_e->stream()); }
 
 // ---- DSpark speculative decoding (model/dspark.cc; core/spec.h SpecSeq, Spec) -----------------------------------
 // The server's calls (iface 1): draft_init once after init; per request: (pen_begin if penalised), the prompt through
@@ -262,25 +167,11 @@ void tables_in() {
 }
 // the drafts an anchor at position p makes: the block, fewer near the slot's end (0.7.0 scheduler _depth)
 int depth_at(long p) { return int(std::max<long>(1, std::min<long>(g_block, long(g_e->cfg().ctx) - p))); }
-std::vector<e55::SpecSeq*> seqs_of(const std::vector<int>& slots) {
-  std::vector<e55::SpecSeq*> v;
-  for (int s : slots) {
-    auto it = g_sq.find(s);
-    if (it == g_sq.end()) qlog::fail("spec", "slot %d has no speculative sequence (spec_begin)", s);
-    v.push_back(&it->second);
-  }
-  return v;
-}
+std::vector<e55::SpecSeq*> seqs_of(const std::vector<int>& slots) { return e55::spb::seqs_of(g_sq, slots); }
 // lrow: the row of this sequence in the last step's logits; depth: its drafts; gate: P803's verify gate (model.h)
 int spec_begin_(int slot, int depth, double temp, int64_t seed, int lrow, int top_k, double top_p, double min_p,
                 double rep, double freq, double pres, double gate, bool draft) {
-  e55::SpecSeq q;
-  q.slot = slot, q.temp = float(temp), q.seed = uint64_t(seed), q.top_k = top_k;
-  q.top_p = float(top_p), q.min_p = float(min_p), q.rep = float(rep), q.freq = float(freq), q.pres = float(pres);
-  if (rep != 1.0 || freq != 0.0 || pres != 0.0) {
-    if (!g_pen.at(slot).cnt) qlog::fail("spec", "slot %d: penalties without pen_begin", slot);
-    q.pen = g_pen[slot];
-  }
+  e55::SpecSeq q = e55::spb::seq_of(g_pen, slot, temp, seed, top_k, top_p, min_p, rep, freq, pres, "spec");
   g_e->set_depth(slot, depth), g_e->set_gate(slot, float(gate));
   g_sq[slot] = q;
   e55::SpecSeq& r = g_sq[slot];
@@ -295,11 +186,7 @@ int spec_begin_(int slot, int depth, double temp, int64_t seed, int lrow, int to
 // caps (optional, one per slot): the most tokens each sequence may emit this round (as spec_cap; kept for later rounds)
 std::vector<std::vector<int>> spec_round_(const std::vector<int>& slots, bool draft_next,
                                           const std::vector<int>& caps) {
-  auto v = seqs_of(slots);
-  if (!caps.empty()) {
-    if (caps.size() != slots.size()) qlog::fail("spec", "spec_round: %zu caps for %zu slots", caps.size(), slots.size());
-    for (size_t i = 0; i < v.size(); i++) v[i]->cap = caps[i];
-  }
+  auto v = e55::spb::round_seqs(g_sq, slots, caps, e55::spb::kCapsKeep);
   return g_spec->round(g_tg, v, draft_next, false, 0.f);  // (the verify lengths: the target's, P803 / P804 / P805)
 }
 // P168 copy rounds (server/copy.py): slot's round verifying `copy` in place of its drafts, at most cap tokens (0: no
@@ -316,10 +203,7 @@ void spec_commit(const std::vector<int>& keep) { g_e->spec_commit(keep); }
 torch::Tensor spec_logits() {
   int R = 0;
   const float* lg = g_e->spec_logits(&R);
-  auto out = torch::empty({R, e55::kVocab}, torch::dtype(torch::kFloat32).device(torch::kCUDA));
-  cudaMemcpyAsync(out.data_ptr<float>(), lg, size_t(R) * e55::kVocab * 4, cudaMemcpyDeviceToDevice, g_e->stream());
-  cudaStreamSynchronize(g_e->stream());
-  return out;
+  return e55::spb::rows_out(lg, R, e55::kVocab, g_e->stream());
 }
 // (ms_verify without the draft's context rows, ms_ctx: those — the model's split of Spec's ms_verify)
 std::map<std::string, double> spec_stats(bool reset) {
@@ -381,7 +265,7 @@ void warm_up() {
     return v;
   };
   for (int s = 0; s < S; s++) reset(s), pen_begin(s, {});
-  dev_ids(std::vector<int>(std::max(c.ctx, 4096)), g_e->stream());  // pen_begin's prompt copies (≤ ctx ids)
+  g_pen.put(std::vector<int>(std::max(c.ctx, 4096)), g_e->stream());  // pen_begin's prompt copies (≤ ctx ids)
   if (c.ctx > kWarmLong + c.max_rows) {  // first, on caches still all zero (finite inputs; the output is dropped)
     g_e->set_history(0, kWarmLong);
     fill_(ids(c.max_rows, 0), seq(kWarmLong, c.max_rows), {0}, {0, c.max_rows});
@@ -672,7 +556,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("kv_sole", [](int slot) { return g_e->kv_sole(slot); });
   m.def("kv_shared", [](long q) { return g_e->kv_shared(q); });
   m.def("kv_copies", [](long q) { return g_e->kv_copies(q); });
-  m.def("mem_free", []() { return g_e->mem_free_gib(); }, nogil());  // [rank0, rank1] MemFree GiB (collective)
+  m.def("mem_free", []() { return g_e->mem_free_gib(); }, nogil());  // [rank0, rank1] MemAvailable GiB (collective)
   m.def("history", &history);
   m.def("set_history", [](int s, int n) { g_e->set_history(s, n); });
   m.def("patch", [](const std::string& n, bool on) { e55::patch::set(n, on); });  // tests: A / B in one process

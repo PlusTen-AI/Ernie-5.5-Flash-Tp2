@@ -13,7 +13,7 @@ sys.path.insert(0, HERE)
 import ext  # noqa: E402
 
 E = ext.load("dspark", ["src/kernels/dspark/dspark.cu", "src/kernels/attn/hca.cu", "src/model/patches.cc"],
-             log="/work/dev/draft/build_attn.log")
+             log="/tmp/build_draft_attn.log")
 print(f"[draft_attn] device: {E.props()}", flush=True)
 torch.manual_seed(0)
 dev = "cuda"
@@ -86,6 +86,7 @@ for N in (4, 7):
     E.chain(True, base, w1t, w2q, w2s, mm, 1234, N, ws, part, d1)
     torch.cuda.synchronize()
     same = torch.equal(d0[:N], d1[:N])
+    ok &= same
     tt = []
     for fused in (False, True):
         for _ in range(5):
@@ -99,3 +100,5 @@ for N in (4, 7):
         tt.append(a_.elapsed_time(b_) / 50 * 1e3)
     print(f"[draft_chain] N={N}: drafts {d0[:N].tolist()} · bitwise {'YES' if same else 'NO'} · base {tt[0]:.1f} µs · "
           f"chain {tt[1]:.1f} µs ({tt[0] / N:.1f} → {tt[1] / N:.1f} µs a step)", flush=True)
+print(f"[draft_attn] all (attention + P3103 chain) bitwise: {'YES' if ok else 'NO'}", flush=True)
+sys.exit(0 if ok else 1)

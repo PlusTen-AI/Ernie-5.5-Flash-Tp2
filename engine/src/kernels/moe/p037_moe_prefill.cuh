@@ -1,12 +1,13 @@
-// p037_moe_prefill.cuh — P2701 moe_prefill: the routed experts of a prefill call (M > 64 rows), included by moe.cu
-// (base plan k_plan / k_scan and k_combine kept; k_up / k_down replaced).
+// p037_moe_prefill.cuh — P2701 moe_prefill's up kernel and tile layout: the routed experts' gate / up projection of a
+// prefill call (M > 64 rows), included by moe.cu. P2704 (p086) runs this up kernel and its down tile on this layout;
+// P2701's own launch pair (this up + its down kernel, the base plan, k_combine) is retired (12-14: P2704 took all its
+// calls). k_tiles37 stays as the base plan's tile list (the test reference of P2702's plan).
 //   CTA = (256 weight rows, one expert) × the expert's pairs in tiles of 64, 8 warps; both operands through a 3-stage
 //   cp.async pipeline in shared memory (2 k32 steps a stage), so weights stream while the tensor cores run and two
 //   CTAs fit an SM. Base: 64 rows × 64 pairs a CTA, weights from global into registers one 16-step stage at a time,
 //   86 KB of shared memory → one CTA of 4 warps per SM.
 //   up   : rows = 4 of the base's 32-dim blocks (gate 2 + up 2 tiles each); warp (block b, pair half) holds a block's
 //          gate and up tiles, so SiTU and the MXFP8 group (amax over the block's 32 dims) are formed in registers.
-//   down : rows = 16 latent tiles; warp (4 tiles, pair half) → y[pair][2048] fp32.
 // Bitwise the base: per (16-row tile, pair) the same A fragments, B fragments and scales into the same m16n8k32
 // MMA, k32 steps ascending into one fp32 accumulator from 0; the same SiTU / amax / quantization expressions.
 namespace p037 {
@@ -56,19 +57,19 @@ __global__ void __launch_bounds__(kExperts) k_tiles37(const int* __restrict__ of
 
 // grid (8, tiles bound): CTA = row block blockIdx.x × tile blockIdx.y (one expert, ≤ 64 of its pairs) — an expert's
 // tiles are neighbours in the launch order (resident together), so they share the weight stream through L2.
-// UP: rows [256·by, +256) of the expert's 2048 gate/up rows (= its blocks 4by … 4by+3), K 2048.
-// DOWN: latent tiles 16·by … +15, K 1024.
-template <bool UP, bool CS>
+// rows [256·by, +256) of the expert's 2048 gate/up rows (= its blocks 4by … 4by+3), K 2048. (P2701's down form —
+// latent tiles 16·by … +15, K 1024, y fp32 — retired with it; P2704's dn_tile is that tile.)
+template <bool CS>
 __global__ void __launch_bounds__(256, 2) k_mm37(const uint2* __restrict__ W, const uint8_t* __restrict__ WS,
                                                  const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                  const int* __restrict__ off, const int2* __restrict__ tiles,
                                                  const int* __restrict__ ntiles, const int* __restrict__ prow,
-                                                 uint8_t* hq, uint8_t* hs, float* y) {
+                                                 uint8_t* hq, uint8_t* hs) {
   if (blockIdx.y >= *ntiles) return;
   const int2 tile = tiles[blockIdx.y];
   const int by = blockIdx.x;
-  constexpr int KB = UP ? kUpKB : kDnKB;            // k32 steps
-  constexpr int XROW = UP ? kLatent : kInterR;      // activation bytes a row
+  constexpr int KB = kUpKB;                         // k32 steps
+  constexpr int XROW = kLatent;                     // activation bytes a row
   constexpr int SROW = XROW / 32;                   // activation scales a row
   constexpr int NS = KB / kKC;                      // stages
   const int e = tile.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -76,11 +77,11 @@ __global__ void __launch_bounds__(256, 2) k_mm37(const uint2* __restrict__ W, co
   const int rq = warp >> 1, ph = warp & 1;  // warp: tiles 4rq … 4rq+3 of the CTA's 16, pairs 32ph … 32ph+31
   extern __shared__ __align__(16) uint8_t smem[];
   uint8_t* sxs = smem + kST * kStageB;  // [kNP][kSS] activation scales of the tile
-  // the CTA's 16 tiles: global tile index (UP: (c·4 + w) with c = 4bx + tile/4; DOWN: 16bx + tile)
-  const uint2* wbase = W + (size_t)e * (UP ? kUpWords : kDnWords) + (size_t)(16 * by) * KB * 32;
-  constexpr int CT = UP ? kUpCT : kDnCT;  // CS: bytes a tile's scales
-  const uint8_t* wsbase = CS ? WS + (size_t)e * (UP ? kUpCs : kDnCs) + (size_t)(16 * by) * CT
-                             : WS + (size_t)e * (UP ? kUpScales : kDnScales) + (size_t)(16 * by) * KB * 16;
+  // the CTA's 16 tiles: global tile index (c·4 + w) with c = 4bx + tile/4
+  const uint2* wbase = W + (size_t)e * kUpWords + (size_t)(16 * by) * KB * 32;
+  constexpr int CT = kUpCT;  // CS: bytes a tile's scales
+  const uint8_t* wsbase = CS ? WS + (size_t)e * kUpCs + (size_t)(16 * by) * CT
+                             : WS + (size_t)e * kUpScales + (size_t)(16 * by) * KB * 16;
   const int rho = g + 8 * (lane & 1);
 
   {
@@ -89,7 +90,7 @@ __global__ void __launch_bounds__(256, 2) k_mm37(const uint2* __restrict__ W, co
     // this thread's activation source rows (one pair, one 16-B piece of a stage: 64 pairs × 4 pieces = 256)
     const int my_q = tid >> 2, my_c = tid & 3;
     const bool my_ok = my_q < nq;
-    const int my_row = my_ok ? (UP ? prow[p0 + q0 + my_q] : p0 + q0 + my_q) : 0;
+    const int my_row = my_ok ? prow[p0 + q0 + my_q] : 0;
     const uint8_t* my_x = xq + (size_t)my_row * XROW;
     auto load = [&](int st, int buf) {
       uint8_t* sw = smem + buf * kStageB;
@@ -112,7 +113,7 @@ __global__ void __launch_bounds__(256, 2) k_mm37(const uint2* __restrict__ W, co
     for (int i = tid; i < kNP * (SROW / 4); i += 256) {
       const int q = i / (SROW / 4), c4 = i % (SROW / 4);
       const bool ok = q < nq;
-      const int row = ok ? (UP ? prow[p0 + q0 + q] : p0 + q0 + q) : 0;
+      const int row = ok ? prow[p0 + q0 + q] : 0;
       cp_async4(sxs + q * kSS + c4 * 4, xs + (size_t)row * SROW + c4 * 4, ok);
     }
     if (CS && tid < 16) gk::cp16(smem + kBaseOff + tid * 16, wsbase + (size_t)tid * CT, true);
@@ -173,7 +174,7 @@ __global__ void __launch_bounds__(256, 2) k_mm37(const uint2* __restrict__ W, co
     }
     gk::cp_wait<0>();
     __syncthreads();  // all reads of the stages done before the next tile's prologue
-    if constexpr (UP) {
+    {
       // block c = 4bx + rq: tiles 0, 1 gate dims g, g+8 / 16+g, 24+g; tiles 2, 3 the up rows of the same dims
       const int c = 4 * by + rq;
 #pragma unroll
@@ -202,42 +203,8 @@ __global__ void __launch_bounds__(256, 2) k_mm37(const uint2* __restrict__ W, co
           }
         }
       }
-    } else {
-#pragma unroll
-      for (int mt = 0; mt < 4; mt++) {
-        const int r = 16 * (16 * by + 4 * rq + mt) + g;
-#pragma unroll
-        for (int nt = 0; nt < 4; nt++) {
-          if (nt < ntv) {
-#pragma unroll
-            for (int i = 0; i < 4; i++) {
-              const int q = 32 * ph + 8 * nt + 2 * t + (i & 1);
-              if (q < nq) y[(size_t)(p0 + q0 + q) * kLatent + r + (i < 2 ? 0 : 8)] = acc[mt][nt][i];
-            }
-          }
-        }
-      }
     }
   }
-}
-
-template <bool CS>
-void run_mm(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const uint8_t* xs, int P, cudaStream_t s) {
-  constexpr int sm = smem_of<CS>();
-  static bool attr = [] {
-    CUDA_CHECK(cudaFuncSetAttribute(k_mm37<true, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
-    CUDA_CHECK(cudaFuncSetAttribute(k_mm37<false, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
-    return true;
-  }();
-  (void)attr;
-  const int bound = cdiv(P, kNP) + std::min(P, kExperts);  // Σ_e ⌈n_e / 64⌉ ≤ P / 64 + experts used
-  k_tiles37<<<1, kExperts, 0, s>>>(S->off, S->tiles, S->ntiles);
-  k_mm37<true, CS><<<dim3(8, bound), 256, sm, s>>>(E->up, CS ? E->upc : E->ups, xq, xs, S->off, S->tiles, S->ntiles,
-                                                    S->prow, S->hq, S->hs, nullptr);
-  CUDA_CHECK(cudaGetLastError());
-  k_mm37<false, CS><<<dim3(8, bound), 256, sm, s>>>(E->dn, CS ? E->dnc : E->dns, S->hq, S->hs, S->off, S->tiles,
-                                                     S->ntiles, nullptr, nullptr, nullptr, S->y);
-  CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace p037

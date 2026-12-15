@@ -117,6 +117,8 @@ def defaults(root=REPO):
             raise SettingsError("serve.model.toml: [patches] — a patch's default is engine/src/model/patches.def")
         d = s.setdefault(sec, {})
         for k, v in kv.items():
+            if k in d and type(d[k]) is float and type(v) is int:
+                v = float(v)  # (a whole number where the default is a float: the same value)
             if k in d and type(v) is not type(d[k]):
                 raise SettingsError(f"serve.model.toml: {sec}.{k} must be a {type(d[k]).__name__}, got {v!r}")
             d[k] = v
@@ -157,9 +159,12 @@ def load(root=REPO, overrides=(), env=None):
                         raise SettingsError(f"{where}: patches.{k2} must be true or false")
                 elif k2 not in s[sec2]:
                     raise SettingsError(f"{where}: unknown key {sec}.{k} (known: {', '.join(s[sec2])})")
-                elif type(v) is not type(s[sec2][k2]):
-                    raise SettingsError(f"{where}: {sec}.{k} must be a {type(s[sec2][k2]).__name__}, got {v!r}")
-                s[sec2][k2] = v
+                else:
+                    if type(s[sec2][k2]) is float and type(v) is int:
+                        v = float(v)  # (a whole number where the default is a float: the same value)
+                    if type(v) is not type(s[sec2][k2]):
+                        raise SettingsError(f"{where}: {sec}.{k} must be a {type(s[sec2][k2]).__name__}, got {v!r}")
+                    s[sec2][k2] = v
 
     local = os.path.join(root, "serve.local.toml")
     if os.path.exists(local):
@@ -183,6 +188,14 @@ def load(root=REPO, overrides=(), env=None):
         raise SettingsError(f"server.slots must be 1 … 16 (the engine's verify step: ≤ 128 rows), got {sv['slots']}")
     if sv["decode_chunk"] < 0:
         raise SettingsError(f"server.decode_chunk must be ≥ 0, got {sv['decode_chunk']}")
+    if sv["decode_rounds"] < 1:
+        raise SettingsError(f"server.decode_rounds must be ≥ 1, got {sv['decode_rounds']}")
+    if sv["prefill_gather_idle_ms"] < 0:
+        raise SettingsError(f"server.prefill_gather_idle_ms must be ≥ 0, got {sv['prefill_gather_idle_ms']}")
+    if sv["prefill_shortest"] < 0:
+        raise SettingsError(f"server.prefill_shortest must be ≥ 0, got {sv['prefill_shortest']}")
+    if sv["pool_full"] not in ("end", "preempt"):
+        raise SettingsError(f'server.pool_full must be "end" or "preempt", got {sv["pool_full"]!r}')
     c = s["cluster"]
     if c["world"] < 2:
         raise SettingsError(f"cluster.world must be ≥ 2, got {c['world']}")
@@ -235,9 +248,22 @@ def env_sets(root=REPO, env=None):
             if (sec, k) != ("server", "api_key")]
 
 
-def patches_env(s):
-    """The [patches] section as a XX_PATCHES value ("+a,-b"; empty = all defaults)."""
-    return ",".join(("+" if v else "-") + k for k, v in s["patches"].items())
+def patches_env(s, root=REPO, overrides=(), env=None):
+    """The patch switches as one XX_PATCHES value ("+a,-b"; empty = all defaults; the engine takes the last word for a
+    name) in the settings' precedence: the [patches] section from the files (serve.local.toml), then a XX_PATCHES set in
+    the environment, then the patches the overrides set (--set, and XX_<SECTION>_<KEY> of an alias to a patch) — so
+    --set > environment > serve.local.toml for a patch as for any other key."""
+    env = os.environ if env is None else env
+    _, alias = defaults(root)
+    over = {}
+    for o in overrides:
+        key, raw = o.split("=", 1)
+        sec, k = alias.get(key, key.split(".", 1))
+        if sec == "patches":
+            over[k] = _typed(True, raw, f"--set {o}")
+    fmt = lambda d: ",".join(("+" if v else "-") + k for k, v in d.items())  # noqa: E731
+    files = {k: v for k, v in s["patches"].items() if k not in over}
+    return ",".join(x for x in (fmt(files), env.get(f"{env_prefix(root)}_PATCHES", ""), fmt(over)) if x)
 
 
 def worker_addrs(s):

@@ -29,7 +29,7 @@ Engine calls: iface 1 (docs/iface.md) — prompt chunks fill(PROMPT), the bitwis
 the source rows step(DECODE) (the binding's kind table picks the kernels: e.g. GLM's decode kernels for ≤ 16 rows).
 
 --seqs 1,4,8,16 (concurrency, engine/tests/conc_prof.py): max(seqs) slots, each prefilled to --ctx, then draft rounds
-over the first B slots for each B (rounds, phases, parts, verify widths, the verify_ms table); --content: several
+over the first B slots for each B (rounds, phases, parts, verify widths); --content: several
 contents in one run (e.g. prose + code), --variants with fixed=N and a B / content scope, --turns: conc_prof.py.
 --replies N: instead of those rounds, each variant on fresh replies of N tokens, one sequence at a time (conc_prof.py).
 

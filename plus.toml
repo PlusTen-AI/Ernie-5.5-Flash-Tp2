@@ -1,5 +1,5 @@
 # plus.toml — this engine's names and its common-layer pin. Read at run time by the server and the tests
-# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py, engine/CMakeLists.txt:
+# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py:
 # -DPLUS_NS=<short> -DPLUS_ENVP=<env> -D<env>_PATCH=PLUS_PATCH). Keep every line `key = "value"` (no quotes inside).
 short = "e55"                       # C++ namespace, metric prefix e55_, extension names (the rest: stem)
 env = "E55"                         # environment E55_<SECTION>_<KEY>, E55_PATCHES, …; patches.def entries E55_PATCH(…)

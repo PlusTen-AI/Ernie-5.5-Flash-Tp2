@@ -56,7 +56,7 @@ W = dict(wuk=kvd[:, :192, :].transpose(1, 2).contiguous().bfloat16(), wuv=kvd[:,
          knw=get(ix + "k_norm.weight").bfloat16().contiguous(), knb=get(ix + "k_norm.bias").bfloat16().contiguous())
 INV = m.inv8()
 WS = torch.empty(1 << 28, dtype=torch.float32, device=dev)
-DSA_PATCHES = ["dsa_attn_fast", "dsa_select_fast", "dsa_attn_ws", "dsa_select_pf", "dsa_attn_pf", "dsa_attn_ep",
+DSA_PATCHES = ["dsa_attn_fast", "dsa_select_fast", "dsa_select_pf", "dsa_attn_pf", "dsa_attn_ep",
                "dsa_select_long", "dsa_select_wide", "dsa_sel_v32", "dsa_bmm_dec", "dsa_bmm_pf", "dsa_bmm_f8",
                "dsa_sel_rec", "dsa_vha_q"]
 

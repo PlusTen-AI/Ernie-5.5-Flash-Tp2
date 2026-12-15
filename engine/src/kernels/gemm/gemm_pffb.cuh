@@ -51,7 +51,7 @@ struct PfaCfg {
   static constexpr int WB = BN * pfb::KS, STAGE = WB + BM * pfb::KS;  // weights (BN/16 tiles × 1 KB) + activation
   using C = Cfg<fmt_fp8b, BN, BM, ST, pfb::KS, NJ, 1>;                 // warps, epilogue (pf_store)
   static constexpr int SMEM = ST * STAGE > C::EB ? ST * STAGE : C::EB;
-  static_assert(C::NTH == NTH && C::WC == 2 && SMEM <= 50176, "pffa tile (2 CTAs an SM)");
+  static_assert(C::NTH == NTH && C::WC == 2 && SMEM <= kSmemHalf, "pffa tile (2 CTAs an SM)");
 };
 
 template <bool LATE>
@@ -203,7 +203,7 @@ struct PfbCfg {
   static constexpr int SC = ST * STAGE, SCN = BN / 16 + BM;  // the group's scales: [weight tiles][tokens] fp32
   using C = Cfg<fmt_fp8b, BN, BM, ST, pfb::KS, NJ, 2>;
   static constexpr int SMEM = SC + SCN * 4 > C::EB ? SC + SCN * 4 : C::EB;
-  static_assert(C::NTH == NTH && C::WC == 2 && SMEM <= 50176, "pffb tile (2 CTAs an SM)");
+  static_assert(C::NTH == NTH && C::WC == 2 && SMEM <= kSmemHalf, "pffb tile (2 CTAs an SM)");
 };
 
 template <bool LATE>

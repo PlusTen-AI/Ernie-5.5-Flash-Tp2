@@ -1,5 +1,6 @@
 // p086_moe_dn.cuh — P2704 moe_pf_dn: the down projection + combine of a prefill call (M > 64 rows), included by moe.cu
-// after P2702 (its plan, chain states and park buffer; P2701's up kernel and down tile unchanged).
+// after p065 (P2702's plan, chain states and park buffer) and p037 (P2701's up kernel and tile layout; P2701 / P2702
+// retired 12-14 — this file took all their calls).
 //   P2702 applies a pair's 64-dim y segment to its row's running sum by ONE lane (16 lanes a warp, each with 16
 //   uncoalesced float4 loads / stores). Measured on a real layer with real routing, that epilogue costs +1.7 ms
 //   (4096 rows) / +5.2 ms (8192) over P2702's GEMM alone — data movement: the same time with relaxed atomics, and with
@@ -218,7 +219,7 @@ void run(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const uint8_t* x
          int M, OutT* part, int ld, cudaStream_t s) {
   constexpr int sm = p037::smem_of<CS>();
   static bool attr = [] {
-    CUDA_CHECK(cudaFuncSetAttribute(p037::k_mm37<true, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+    CUDA_CHECK(cudaFuncSetAttribute(p037::k_mm37<CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
     return true;
   }();
   (void)attr;
@@ -226,8 +227,8 @@ void run(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const uint8_t* x
   const int bound = cdiv(P, kNP) + std::min(P, kExperts);
   p065::plan(S, ids, P, s);
   CUDA_CHECK(cudaGetLastError());
-  p037::k_mm37<true, CS><<<dim3(8, bound), 256, sm, s>>>(E->up, CS ? E->upc : E->ups, xq, xs, S->off, S->tiles,
-                                                          S->ntiles, S->prow, S->hq, S->hs, nullptr);
+  p037::k_mm37<CS><<<dim3(8, bound), 256, sm, s>>>(E->up, CS ? E->upc : E->ups, xq, xs, S->off, S->tiles, S->ntiles,
+                                                    S->prow, S->hq, S->hs);
   CUDA_CHECK(cudaGetLastError());
   if (M <= 4096) launch_dn<4, OutT, CS>(E, S, w, bound, part, ld, s);  // 2 passes of 4 256-row latent blocks
   else launch_dn<8, OutT, CS>(E, S, w, bound, part, ld, s);             // 1 pass

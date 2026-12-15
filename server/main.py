@@ -75,6 +75,13 @@ if COPY and not 2 <= dc["copy_rows"] <= VROWS:
     qlog.fail("serve", f"decode.copy_rows must be 2 … {VROWS} (the engine's verify rows of one sequence), got "
                        f"{dc['copy_rows']}")
 LOGIT_ROWS = max(sv["slots"] * (BLOCK + 1), dc["copy_rows"] if COPY else 0)
+# MODEL (server/model.py, optional): STEP_ROWS — the most rows the engine's verify step takes over all its sequences
+# (e.g. a decode-kind kernel's cap); the logit rows (slots × (drafts + 1), copy_rows) must fit (none: not checked here)
+STEP_ROWS = getattr(model, "STEP_ROWS", None)
+if STEP_ROWS and LOGIT_ROWS > STEP_ROWS:
+    qlog.fail("serve", f"server.slots {sv['slots']} × (drafts {BLOCK} + 1)" + (f" / decode.copy_rows {dc['copy_rows']}"
+              if COPY else "") + f" = {LOGIT_ROWS} rows a verify step; this engine's verify step takes at most "
+              f"{STEP_ROWS} (server/model.py STEP_ROWS) — at most {STEP_ROWS // (BLOCK + 1)} slots")
 # decode.copy_shared: copy drafts in shared rounds too — the engine's optional spec_round_copy (checked after init)
 COPY_SHARED = COPY and bool(dc.get("copy_shared", False))
 # init's cfg.draft (every rank): the drafter an engine declares at init (decode.draft with a drafter: MODEL:
@@ -98,6 +105,10 @@ if not 1 <= sv["context"] <= MAX_CONTEXT:
 if sv["max_media_tokens"] < 0:
     qlog.fail("serve", f"server.max_media_tokens {sv['max_media_tokens']}: 0 (the model's own) or a token count")
 MEDIA_TOKENS = sv["max_media_tokens"] or int(getattr(model, "MAX_MEDIA_TOKENS", 0) or 0)
+# server.fetch_urls: http(s) media URLs fetched (public addresses only) or data: URLs only — mediaurl.py, which a
+# model's server/media.py fetches through
+import mediaurl  # noqa: E402
+mediaurl.URLS = bool(sv["fetch_urls"])
 # P125 kv_pool (patches.kv_pool; the engine reads the same switch from XX_PATCHES, set from [patches] by the launcher)
 KV_POOL = S["patches"].get("kv_pool", settings.patch_names(ROOT).get("kv_pool", False))
 for x in os.environ.get(names.env("PATCHES"), "").split(","):
@@ -297,7 +308,7 @@ link.hello(socks, 0, digest())
 link.watch(socks, closing, peer_gone)
 
 from chat import Chat  # noqa: E402
-from scheduler import Scheduler, VerifyCost  # noqa: E402
+from scheduler import Scheduler  # noqa: E402
 
 eng = load_engine(0)
 facts = init_engine(eng, 0)
@@ -312,7 +323,7 @@ if BLOCK:
     t0 = time.time()
     m.draft_init(model.DRAFTER, model.draft_args(S))  # the drafter on every rank
     vl = (model.verify_note(S) if hasattr(model, "verify_note")  # MODEL: the drafter's own verify rule, in words
-          else "verify lengths by cost (P230)" if settings.patch_on(eng, "verify_cost") else "every one verified")
+          else "every one verified")
     qlog.ok("engine", f"drafter · {BLOCK} drafts a round, {vl} · {time.time() - t0:.0f} s")
 from kvguard import KvGuard  # noqa: E402
 if COPY_SHARED and not hasattr(eng, "spec_round_copy"):
@@ -325,27 +336,29 @@ if sv["checkpoint_inside"] and not hasattr(eng, "fill_ckpt"):
 if KV_POOL:  # (the binding's kv_pool_init(reserve_gib, max_gib, warm); positional: the link forwards no keywords)
     m.kv_pool_init(float(sv["memory_free_gib"]), float(sv["kv_pool_gib"]), True)
 kv = KvGuard(eng, sv["context"], sv["output_reserve"], float(sv["memory_floor_gib"]), WORLD, MEM_FIELD,
-             float(sv["memory_wait_seconds"]))
+             float(sv["memory_wait_seconds"]), str(sv["pool_full"]))
 sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_end=chat.think_end,
                   loop_guard=S["thinking"]["loop_guard"], block=BLOCK, kv=kv,
                   checkpoints=sv["checkpoints"], checkpoint_every=sv["checkpoint_every"],
                   prefill_marks=bool(sv["prefill_marks"]), copy=COPY and settings.patch_on(eng, "copy_draft"),
                   copy_rows=dc["copy_rows"], copy_match=dc["copy_match"], decode_chunk=sv["decode_chunk"],
+                  prefill_shortest=int(sv["prefill_shortest"]),
                   copy_shared=LOGIT_ROWS if COPY_SHARED and hasattr(eng, "spec_round_copy") else 0,
-                  prob_drafts=bool(model.PROB_DRAFTS), msg_start=chat.msg_start,
+                  msg_start=chat.msg_start,
                   think_open=getattr(chat, "think_open", None), think_other=getattr(chat, "think_other", ()),
                   think_answer=getattr(chat, "think_answer", None), ckpt_align=getattr(model, "CKPT_ALIGN", 1),
                   chunk_big=getattr(model, "CHUNK_BIG", 0), pack=bool(sv["prefill_pack"]),
                   ck_inside=bool(sv["checkpoint_inside"]), gather_ms=float(sv["prefill_gather_ms"]),
-                  vcost=VerifyCost(BLOCK, dc["verify_ms"], dc["draft_ms"]) if BLOCK and settings.patch_on(eng, "verify_cost")
-                  else None)
+                  pack_rows=int(sv["prefill_pack_rows"]), gather_idle_ms=float(sv["prefill_gather_idle_ms"]),
+                  decode_rounds=int(sv["decode_rounds"]))
 SERVED = sv["served_name"] or names.SERVED  # the model name in the API (empty setting: plus.toml served)
 GUIDE = None
 if settings.patch_on(eng, "tool_grammar"):  # P808: tool_choice required / named under the call's grammar (grammar.py)
     import grammar  # noqa: E402
     GUIDE, why = grammar.make(chat, facts["vocab"], eng)
     (qlog.ok if GUIDE is not None else qlog.warn)("grammar", f"P808 tool_grammar · {why}")
-front.app = build(chat, sched, SERVED, kv.max_tokens(), S["thinking"], int(sv["max_tokens"]), guide=GUIDE)
+front.app = build(chat, sched, SERVED, kv.max_tokens(), S["thinking"], int(sv["max_tokens"]), guide=GUIDE,
+                  vocab=int(facts["vocab"]))
 d = chat.defaults
 pool = (f"KV pool {kv.total * 2 / 1024:.1f} GiB · ≤ {kv.max_tokens():,} tokens a request" if kv.pool else
         f"{sv['context'] // 1024}K each")

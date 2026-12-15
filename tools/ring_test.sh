@@ -38,36 +38,13 @@ on_in() {  # on_in <i> <cmd> — the same with this script's stdin passed on
 say() { echo "[ring] $*"; }
 die() { echo "[ring] $*"; exit 1; }
 
-# the node's RDMA-backed IPv4 interfaces, or (with peer addresses) the route to each: dev, src, RDMA device
-PROBE='
-import json, os, subprocess, sys
-def hca(dev):
-    p = f"/sys/class/net/{dev}/device/infiniband"
-    h = sorted(os.listdir(p)) if os.path.isdir(p) else []
-    return h[0] if h else ""
-if len(sys.argv) < 2:
-    out = []
-    for dev in sorted(os.listdir("/sys/class/net")):
-        h = hca(dev)
-        a = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", dev], capture_output=True, text=True).stdout.split()
-        if not h or "inet" not in a:
-            continue
-        ip, pre = a[a.index("inet") + 1].split("/")
-        st = open(f"/sys/class/infiniband/{h}/ports/1/state").read().split(":")[-1].strip()
-        out.append({"dev": dev, "hca": h, "ip": ip, "prefix": int(pre), "state": st})
-else:
-    out = []
-    for peer in sys.argv[1:]:
-        r = subprocess.run(["ip", "-o", "route", "get", peer], capture_output=True, text=True).stdout.split()
-        dev = r[r.index("dev") + 1] if "dev" in r else ""
-        src = r[r.index("src") + 1] if "src" in r else ""
-        out.append({"peer": peer, "dev": dev, "src": src, "hca": hca(dev) if dev else ""})
-print(json.dumps(out))
-'
+# the node's RDMA-backed IPv4 interfaces (ifaces), or the route to each peer address (routes: dev, src, RDMA device) —
+# server/settings.py's own probe, the one the server's ring setup uses (stdin: run with the node's python3)
+SETTINGS=server/settings.py
 probe_all() {  # → $T/links.<r> per rank ("next=…;prev=…"), $T/loop.<i> (hca,hca ip,ip toward next)
   local i
   for ((i = 0; i < N; i++)); do
-    on_in $i "python3 - " <<<"$PROBE" > "$T/if.$i" || die "probe on node $i failed"
+    on_in $i "python3 - ifaces" < "$SETTINGS" > "$T/if.$i" || die "probe on node $i failed"
   done
   python3 - "$T" "$N" <<'EOF' || die "no ring found in the interfaces (see $T/if.*)"
 import ipaddress, json, sys
@@ -92,7 +69,7 @@ for r in range(N):
 EOF
   for ((i = 0; i < N; i++)); do  # the route to each neighbour address: interface → RDMA device, source = our rail
     local peers; peers=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(" ".join(p for s in ("next","prev") for _,p in d[s]))' "$T/pairs.$i")
-    on_in $i "python3 - $peers" <<<"$PROBE" > "$T/route.$i" || die "route probe on node $i failed"
+    on_in $i "python3 - routes $peers" < "$SETTINGS" > "$T/route.$i" || die "route probe on node $i failed"
     python3 - "$T" "$i" > "$T/links.$i" <<'EOF' || die "node $i: a neighbour is not routed over its cable (see $T/route.$i)"
 import json, sys
 T, i = sys.argv[1], sys.argv[2]

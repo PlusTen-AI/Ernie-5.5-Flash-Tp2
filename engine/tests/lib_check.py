@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """lib_check.py — the common kernel libraries against a pinned common revision, bit for bit, without weights: every
 library path that has a test binding runs on synthetic inputs (fixed seeds) in two builds — this tree, and the same
-engine on the base revision's common layer (--base, default common-1.3.1) — one process each, and every case's outputs
+engine on the base revision's common layer (--base, default the newest common-* tag) — one process each, and every case's outputs
 are compared by sha256: with the common patches at their defaults, and once with all of them off (P001–P999 on by
 default switched off through XX_PATCHES; the format GEMM's prefill / glu switches off too). Both builds use this
 tree's bindings (tests/bind) and ext.py — only the library sources (engine/src) are each tree's — so a call the base
@@ -10,7 +10,7 @@ base moves its pin (no weights, one GPU; the two builds ~2.5 min on a GB10).
   Mac, in a dev export of any engine:   python3 engine/tests/lib_check.py --agent <name> [--base <rev>]
       = --prep (scratch/lib_check/<rev>: tools/export.sh <this model> --common <rev>, this tree's tests/bind and ext.py
         laid over it), then tools/agent.sh <name> --gpu python3 engine/tests/lib_check.py --base <rev>
-  node (dev container, after --prep):  python3 engine/tests/lib_check.py [--base <rev>] [--only linear,gemm,idxsel,exl3]
+  node (dev container, after --prep):  python3 engine/tests/lib_check.py [--base <rev>] [--only linear,gemm,idxsel,exl3,exl3d,ihc]
       [--build: compile both builds only]
 Cases (each in both patch states):
   linear  kernels/linear (tests/bind/tune.cpp): bf16, MXFP8 W8A16, bf16 + the P013 12-bit copy, the 12-bit copy only
@@ -30,6 +30,11 @@ Cases (each in both patch states):
           / epilogue entries (K 8 M 8, K 5 M 32), an output row stride (ldy 2·out); "off" = every Exl3Model switch off
           (the base paths). A tree without the library (bases before it) builds and runs nothing for it: its cases
           are "new, no base"
+  ihc     kernels/mhc ihc_lib.cuh (tests/bind/ihclib.cpp + ihclib_k.cu): the iHC boundary under Hy4's policy shape (D 3072,
+          ε 1e-5) — sublayer pre <8> with / without the post step, the head <4>: base k_stats + k_finish at T 1 / 6 / 64 /
+          65 / 300 / 4096, onepass (P2410) at T 65 / 300 / 4096, dec (P2411) at T 1 / 6 / 24 / 64, dec + norm (P2412) at
+          T 1 / 6 / 64; the post step alone (k_post, dec::post). The schedules are called directly (no patch switch),
+          so both patch states run the same calls
 Exit 1 when a case differs (or is missing in this tree, or a build fails); paths new since the base are listed."""
 import argparse
 import hashlib
@@ -47,24 +52,28 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENG = os.path.dirname(HERE)          # engine/
 TREE = os.path.dirname(ENG)          # the export (repo root)
-FAMS = ("linear", "gemm", "idxsel", "exl3", "exl3d")
+FAMS = ("linear", "gemm", "idxsel", "exl3", "exl3d", "ihc")
 BUILD = {  # family → (binding, engine-relative sources): the same lists as the family's own test / tools/tune.py
     "linear": ("tune", ["src/kernels/linear/linear.cu", "src/core/weights.cc", "src/model/patches.cc"]),
     "gemm": ("gemmlib", ["tests/bind/gemmlib_inst.cu", "src/core/weights.cc"]),
     "idxsel": ("idxsel", ["tests/bind/idxsel_k.cu"]),
     "exl3": ("exl3lib", ["tests/bind/exl3lib_k.cu"]),
     "exl3d": ("exl3d", ["tests/bind/exl3d_k.cu"]),
+    "ihc": ("ihclib", ["tests/bind/ihclib_k.cu"]),
 }
-LIB = {"exl3d": "kernels/exl3/exl3_dense.h"}  # a family whose library a base may not have yet (then: skipped there)
+LIB = {"exl3d": "kernels/exl3/exl3_dense.h", "ihc": "kernels/mhc/ihc_lib.cuh"}  # a family whose library a base may not have yet (then: skipped there)
 # library paths this tool does not run, and where they are checked (printed with every run)
 ELSEWHERE = [
     ("kernels/expert fmt_nvfp4_a4 (W4A4) + pair_chain, kernels/moe_common (route / top-k / plan / chain / sync)",
      "the engines' MoE bindings: test_moe_common.py --engine glm|ernie|hy4 --old <export on the base> --new ."),
     ("kernels/latent", "the engine's attention cores: test_latent.py --old scratch/lib_check/<rev> (GLM, ERNIE, HY4)"),
-    ("kernels/mhc", "the engine's MhcPolicy (kernels/mhc/mhc.h): test_mhc.py in an engine that has one"),
+    ("kernels/mhc mhc_lib / hc_lib (ihc_lib: the ihc family here)",
+     "the engine's MhcPolicy (kernels/mhc/mhc.h): test_mhc.py in an engine that has one"),
     ("kernels/delta", "the engine's gdn / kda family: test_delta.py --old <base engine/src> (GLM, Qwen)"),
-    ("kernels/sample", "no common binding (each engine's step and server checks)"),
-    ("kernels/comm + core/comm (all-reduce, gathers)", "TP2 only: test_comm.cu, test_ring.cu — not covered"),
+    ("kernels/sample", "test_sample.py + test_penalty.py + test_strict.py (against references, not vs the base; "
+     "tools/common_check.sh unit)"),
+    ("kernels/comm + core/comm (all-reduce, gathers)", "TP2 only: test_comm.py --parts bits (tools/common_check.sh tp2), "
+     "test_comm.cu, test_ring.cu"),
     ("core frame (program, cache, lanes, misc)", "test_frame.py, the fake engine (eager == derived, not vs the base)"),
 ]
 # tree features new since the base (file under engine/src, token): reported as "new, no base" when only this tree has them
@@ -76,7 +85,8 @@ FEATURES = [
 ]
 
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-ap.add_argument("--base", default="common-1.3.1", help="the plus revision (tag / commit) whose common layer is the base")
+ap.add_argument("--base", default="", help="the plus revision (tag / commit) whose common layer is the base (default: "
+                "the newest common-* tag of the plus tree; on a node, the one base tree --prep wrote)")
 ap.add_argument("--only", default="", help="comma list of " + ", ".join(FAMS))
 ap.add_argument("--build", action="store_true", help="compile both builds only")
 ap.add_argument("--prep", action="store_true", help="Mac: write the base tree (scratch/lib_check/<rev>)")
@@ -86,6 +96,27 @@ ap.add_argument("--side", choices=["base", "new"], help=argparse.SUPPRESS)
 ap.add_argument("--off", action="store_true", help=argparse.SUPPRESS)
 ap.add_argument("--out", default="", help=argparse.SUPPRESS)
 a = ap.parse_args()
+
+
+def default_base():
+    """the newest common-* tag of the plus tree this export is under (Mac); else (a node: no git tree) the one base tree
+    --prep wrote under scratch/lib_check"""
+    plus = a.plus or subprocess.run(["git", "-C", TREE, "rev-parse", "--show-toplevel"], capture_output=True,
+                                    text=True).stdout.strip()
+    if plus:
+        tags = subprocess.run(["git", "-C", plus, "tag", "-l", "common-*", "--sort=-v:refname"], capture_output=True,
+                              text=True).stdout.split()
+        if tags:
+            return tags[0]
+    d = os.path.join(TREE, "scratch", "lib_check")
+    have = sorted(x for x in os.listdir(d) if os.path.isdir(os.path.join(d, x))) if os.path.isdir(d) else []
+    if len(have) == 1:
+        return have[0]
+    raise SystemExit(f"[lib_check] no --base: no plus git tree here and {len(have)} base trees in {d} — pass --base <rev>")
+
+
+if not a.base and not a.side:
+    a.base = default_base()
 ONLY = [f for f in (a.only.split(",") if a.only else FAMS) if f]
 bad = sorted(set(ONLY) - set(FAMS))
 if bad:
@@ -448,11 +479,50 @@ def side():
             for op, nm in ((0, "linear2"), (1, "silu"), (2, "round"), (3, "acc_bf16")):
                 put(f"exl3d pair K {bits} M {M} {nm}", X.pair(op, list(A), list(B), x, DEC, y0=y0))
 
+    # ---- ihc ----
+    def ihc():
+        m = load("ihc")
+        D = m.hidden()
+        Q = 4 * D
+        g = seed("ihc")
+
+        def bf(*shape, s=1.0):
+            return (torch.randn(*shape, generator=g) * s).bfloat16().to(dev)
+
+        def mixer(nm):  # fn ~ hc_fn's spread (mix · rstd ≈ O(1)), base / scales so the sigmoids stay off their ends
+            fn = (torch.randn(nm, Q, generator=g) * 0.01).to(dev)
+            sb = torch.cat([torch.randn(nm, generator=g) * 0.5, torch.rand(2, generator=g) + 0.5]).to(dev)
+            return fn, sb, bf(D, s=0.1) + 1
+
+        e = torch.empty(0, device=dev)
+        eb = e.bfloat16()
+        Tmax = 4096
+        R0, Y0, Z0 = bf(Tmax, 4, D), bf(Tmax, D), bf(Tmax, D, s=3.0)
+        P0 = (torch.rand(Tmax, 4, generator=g) * 2).to(dev)
+        zw = bf(D, s=0.1) + 1
+        SCHED = {0: ("base", (1, 6, 64, 65, 300, 4096)), 1: ("onepass", (65, 300, 4096)), 2: ("dec", (1, 6, 24, 64)),
+                 3: ("dec+norm", (1, 6, 64))}
+        for nm, lab in ((8, "pre"), (4, "head")):
+            fn, sb, nw = mixer(nm)
+            for sc, (sname, Ts) in SCHED.items():
+                if sc == 3 and nm == 4:
+                    continue
+                for T in Ts:
+                    R = R0[:T].contiguous()
+                    for withy in ((True,) if sc == 3 else (False, True)):
+                        y = (Z0 if sc == 3 else Y0)[:T].contiguous() if withy else eb
+                        p = P0[:T].contiguous() if withy else e
+                        put(f"ihc {lab} {sname} T {T} {'post' if withy else 'no post'}",
+                            m.run(sc, nm, fn, sb, nw, R, y, zw if sc == 3 else eb, p))
+        for sc, sname, Ts in ((0, "k_post", (1, 300, 4096)), (2, "dec::post", (1, 6, 64))):
+            for T in Ts:
+                put(f"ihc post {sname} T {T}", m.post(sc, R0[:T].contiguous(), Y0[:T].contiguous(), P0[:T].contiguous()))
+
     t = time.time()
     for fam in ONLY:
         if fam in absent:
             continue
-        {"linear": linear, "gemm": gemm, "idxsel": idxsel, "exl3": exl3, "exl3d": exl3d}[fam]()
+        {"linear": linear, "gemm": gemm, "idxsel": idxsel, "exl3": exl3, "exl3d": exl3d, "ihc": ihc}[fam]()
     torch.cuda.synchronize()
     res["_s"] = round(time.time() - t, 1)
     with open(a.out, "w") as f:

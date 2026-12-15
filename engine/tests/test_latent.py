@@ -27,6 +27,7 @@ import contextlib
 import io
 import math
 import os
+import re
 import statistics
 import sys
 
@@ -162,6 +163,22 @@ def patch(name, on):
     OLD.patch(name, on), NEW.patch(name, on)
 
 
+def names_of(tree):
+    """the patch names of a tree's patches.def (a side may predate a retired patch, e.g. ERNIE P2005 12-14)"""
+    with open(os.path.join(tree, "engine", "src", "model", "patches.def")) as f:
+        return set(re.findall(r"^\w+_PATCH\(\d+,\s*(\w+),", f.read(), re.M))
+
+
+KNOWN = {NEW: names_of(a.new)} if a.patch else {OLD: names_of(a.old), NEW: names_of(a.new)}
+
+
+def patch_known(name, on):
+    """patch() on the sides whose build has the name (patch::set stops on an unknown one)"""
+    for side, have in KNOWN.items():
+        if name in have:
+            side.patch(name, on)
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 if eng == "glm":
     LD, LAT = 2056, 512
@@ -187,7 +204,8 @@ if eng == "glm":
 
     ws = torch.zeros(NEW.ws_bytes() // 4, dtype=torch.float32, device=dev)
     # (split, H, M, kind, fp8, part: None final / True bf16 / False f32, base: the library's kernels — P2017 / P2016 off,
-    # bf16 Q / P; else the defaults: P2017 + the library's fold, P2028 FP8 Q / P — the mla_dev helpers)
+    # bf16 Q / P — P2036 in the new tree, the env in the old; else the defaults: P2017 + the library's fold, P2028 FP8 Q / P —
+    # the mla_dev helpers)
     for split, H, M, kind, fp8, part_bf16, base in [(1, 32, 4, 0, False, None, True), (2, 64, 4, 0, True, True, True),
                                                      (2, 64, 32, 0, False, False, True), (1, 32, 32, 0, True, None, True),
                                                      (2, 64, 128, 1, False, True, True), (1, 32, 128, 1, True, None, True),
@@ -206,14 +224,17 @@ if eng == "glm":
             outs = [part, lse]
         if base:
             patch("mla_dec_ws", False), patch("mla_pf_ws", False)  # P2017 / P2016: their own schedules of these bits
-            if kind == 1 and fp8:
-                os.environ["G53_MLA_QP_FP8"] = "0"  # bf16 Q / P in prefill too (the default there: FP8, P2028)
+            if kind == 1 and fp8:  # bf16 Q / P in prefill too (the default there: FP8, P2028) — the old tree by its env,
+                os.environ["G53_MLA_QP_FP8"] = "0"  # the new one by P2036 mla_pf_qp16 (a name the old tree does not have)
+                NEW.patch("mla_pf_qp16", True)
         kv = f8 if fp8 else bf
         name = f"mla_attn {'kDec' if kind == 0 else 'kPrefill'} {'fp8' if fp8 else 'bf16'} split{split} H{H} M{M} " + \
             ("final" if part_bf16 is None else "part " + ("bf16" if part_bf16 else "f32")) + ("" if base else " (default)")
         case(name, outs, lambda m: m.attn(P(q), H, P(lst), LD, P(cnt), P(slot), M, P(kv), rows, split, 0 if M == 4 else 1,
                                           fp8, P(o), P(o32), P(part), bool(part_bf16), P(lse), P(ws), kind))
         os.environ.pop("G53_MLA_QP_FP8", None)
+        if base and kind == 1 and fp8:
+            NEW.patch("mla_pf_qp16", False)
         patch("mla_dec_ws", True), patch("mla_pf_ws", True)
     M = 64
     for bf in (True, False):
@@ -248,7 +269,7 @@ elif eng == "ernie":
 
     ws = torch.empty(64 << 20, dtype=torch.float32, device=dev)
     for p in ("hca_attn_dec", "hca_attn_tc", "hca_attn_ws", "dsa_attn_ep", "dsa_attn_pf", "dsa_attn_ws", "dsa_attn_fast"):
-        patch(p, False)  # the base paths (P2001 / P2000 / P2004, P2010 / P2008 / P2005 / P2002: their own schedules)
+        patch_known(p, False)  # the base paths (P2001 / P2000 / P2004, P2010 / P2008 / P2005 (retired 12-14) / P2002)
     # HCA: one sequence, 64 rows at 40000 …: 312–313 compressed entries + the 128-row window (2 chunks)
     M, p0, MC = 64, 40000, 400
     meta = torch.tensor([[p0 + i, 0, 0, p0, p0 + M - 1] for i in range(M)], dtype=torch.int32, device=dev)

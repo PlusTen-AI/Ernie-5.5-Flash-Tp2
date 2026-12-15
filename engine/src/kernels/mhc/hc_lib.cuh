@@ -56,6 +56,33 @@ __device__ __forceinline__ void mma(float (&c)[4], const uint4& a, uint32_t b0, 
 __device__ __forceinline__ float bfr(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }  // round to bf16
 __device__ __forceinline__ float b2f(bf16 x) { return __bfloat162float(x); }
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
+// K2b's finish of one down output z (row n of the 324, token m): lora = bf16(silu(bf16(z) / 4)), inj = bf16(z) — the
+// one copy the decode reduce (k_reduce, its pack12 form), pre::k_down and p3 store through
+__device__ __forceinline__ void lora_inj(float z, int n, int m, bf16* lora, bf16* inj) {
+  const float zb = bfr(z);
+  if (n < kHcRank) {
+    const float x = zb * 0.25f;
+    lora[size_t(m) * kHcRank + n] = __float2bfloat16_rn(x * sigm(x));
+  } else if (inj) {
+    inj[m * kStreams + n - kHcRank] = __float2bfloat16_rn(zb);
+  }
+}
+// K3's gate mix, the one copy of k_up, its pack12 form, pre::k_up and p3: the 4 streams' gate logits of this lane's
+// column from its MMA fragment cc and its partner's (lane ^ 16; e: which column of the pair — every lane of the warp
+// calls gate_logits: shuffles), then u = bf16(¼ Σ_s σ(bf16(G_s)) · x_s) in stream order (sig: sigm or p3's sigm_bf —
+// the same bits)
+__device__ __forceinline__ void gate_logits(const float (&cc)[4], int e, float (&G)[4]) {
+  const float pa = __shfl_xor_sync(~0u, e ? cc[0] : cc[1], 16);
+  const float pb = __shfl_xor_sync(~0u, e ? cc[2] : cc[3], 16);
+  G[0] = e ? pa : cc[0], G[1] = e ? cc[1] : pa, G[2] = e ? pb : cc[2], G[3] = e ? cc[3] : pb;
+}
+template <class Sig>
+__device__ __forceinline__ bf16 gate_mix(const float (&G)[4], const float (&x)[kStreams], Sig sig) {
+  float acc = 0.f;
+#pragma unroll
+  for (int s = 0; s < kStreams; s++) acc = __fmaf_rn(sig(bfr(G[s])), x[s], acc);
+  return __float2bfloat16_rn(acc * 0.25f);
+}
 
 __device__ __forceinline__ void unpack8(const uint4& v, float (&f)[8]) {
   const uint32_t w[4] = {v.x, v.y, v.z, v.w};
@@ -230,13 +257,7 @@ __global__ void __launch_bounds__(256) k_down_reduce(const float* part, bf16* lo
   float z = 0.f;
 #pragma unroll
   for (int kc = 0; kc < kDnChunks; kc++) z += part[size_t(kc) * N * M + idx];
-  const float zb = bfr(z);
-  if (n < kHcRank) {
-    const float x = zb * 0.25f;
-    lora[m * kHcRank + n] = __float2bfloat16_rn(x * sigm(x));
-  } else if (inj) {
-    inj[m * kStreams + n - kHcRank] = __float2bfloat16_rn(zb);
-  }
+  lora_inj(z, n, m, lora, inj);
 }
 
 // ---- K3: up projection + sigmoid gate + mean over streams ----------------------------------------------------
@@ -284,15 +305,11 @@ __global__ void __launch_bounds__(WU * 32) k_up(const uint4* __restrict__ Wu, co
 #pragma unroll
     for (int nt = 0; nt < NG; nt++) {
       // e=0 needs streams 1,3 of column 2t from the partner (its c0, c2); e=1 needs streams 0,2 of column 2t+1 (c1, c3)
-      const float pa = __shfl_xor_sync(~0u, e ? c[nt][0] : c[nt][1], 16);
-      const float pb = __shfl_xor_sync(~0u, e ? c[nt][2] : c[nt][3], 16);
-      const float G[4] = {e ? pa : c[nt][0], e ? c[nt][1] : pa, e ? pb : c[nt][2], e ? c[nt][3] : pb};
+      float G[4];
+      gate_logits(c[nt], e, G);
       const int m = (p0 + nt) * 8 + 2 * tq + e;
       if (m >= M) continue;
-      float acc = 0.f;
-#pragma unroll
-      for (int s = 0; s < kStreams; s++) acc = __fmaf_rn(sigm(bfr(G[s])), xn[nt][s], acc);
-      u[size_t(m) * H + h] = __float2bfloat16_rn(acc * 0.25f);
+      u[size_t(m) * H + h] = gate_mix(G, xn[nt], [](float v) { return sigm(v); });
     }
   }
 }
@@ -452,13 +469,7 @@ __global__ void __launch_bounds__(512 * WM / NJ, 1) k_down(const uint4* __restri
         for (int e = 0; e < 2; e++) {
           const int m = m0 + wm * 8 * NJ + j * 8 + 2 * tq + e;
           if (m >= M) continue;
-          const float zb = bfr(z[i][j][2 * h + e]);
-          if (n < kHcRank) {
-            const float x = zb * 0.25f;
-            lora[size_t(m) * kHcRank + n] = __float2bfloat16_rn(x * sigm(x));
-          } else if (inj) {
-            inj[m * kStreams + n - kHcRank] = __float2bfloat16_rn(zb);
-          }
+          lora_inj(z[i][j][2 * h + e], n, m, lora, inj);
         }
       }
   }
@@ -511,15 +522,14 @@ __global__ void __launch_bounds__(kUbW * 32, 1) k_up(const uint4* __restrict__ W
   }
   // gate-mix epilogue of one n8 tile of chunk c (rows 8nt + 2tq + e)
   auto epi = [&](int c, int nt, const float (&cc)[4], const bf16 (&xv)[kStreams]) {
-    const float pa = __shfl_xor_sync(~0u, e ? cc[0] : cc[1], 16);
-    const float pb = __shfl_xor_sync(~0u, e ? cc[2] : cc[3], 16);
-    const float G[4] = {e ? pa : cc[0], e ? cc[1] : pa, e ? pb : cc[2], e ? cc[3] : pb};
+    float G[4];
+    gate_logits(cc, e, G);
     const int m = (c0 + c) * kUbRows + nt * 8 + 2 * tq + e;
     if (m >= M) return;
-    float acc = 0.f;
+    float x[kStreams];
 #pragma unroll
-    for (int s = 0; s < kStreams; s++) acc = __fmaf_rn(sigm(bfr(G[s])), b2f(xv[s]), acc);
-    u[size_t(m) * H + h] = __float2bfloat16_rn(acc * 0.25f);
+    for (int s = 0; s < kStreams; s++) x[s] = b2f(xv[s]);
+    u[size_t(m) * H + h] = gate_mix(G, x, [](float v) { return sigm(v); });
   };
   // chunk c: MMAs into cc, this lane's xn (rows 8nt + 2tq + e, 4 streams) into xv; the epilogue of chunk pc (< 0:
   // none) is interleaved with the MMAs (in-order issue: it must not wait behind all of them)
@@ -627,7 +637,7 @@ constexpr int kPd = 5;                           // producer units in flight per
 constexpr int kXpt = kBM * 4 / (32 * kVW);       // X' pieces (16 B) per loader / converter thread
 constexpr int kRrs = kSt * kCst, kBar = kRrs + 2 * kBM * 4;
 constexpr int kSmem = kBar + (3 * kSt + 4) * 8;
-static_assert(kCst % 128 == 0 && kSmem <= 101376, "layout");
+static_assert(kCst % 128 == 0 && kSmem <= kSmemBlock, "layout");
 static_assert(kLW == kVW && kW / 16 == 8 * 32 * kLW, "loader: 8 weight pieces (one per tile) per thread");
 
 #ifdef P3_PROF
@@ -800,13 +810,7 @@ __global__ void __launch_bounds__(kNTH, 1) k_fused(const uint4* __restrict__ Wd,
               for (int e = 0; e < 2; e++) {
                 const int m = m0 + wm * 32 + j * 8 + 2 * tq + e;
                 if (m >= M) continue;
-                const float zb = bfr(z[i][j][2 * h + e]);
-                if (n < kHcRank) {
-                  const float x = zb * 0.25f;
-                  lora[size_t(m) * kHcRank + n] = __float2bfloat16_rn(x * sigm(x));
-                } else if (inj) {
-                  inj[m * kStreams + n - kHcRank] = __float2bfloat16_rn(zb);
-                }
+                lora_inj(z[i][j][2 * h + e], n, m, lora, inj);
               }
             }
         }
@@ -985,7 +989,7 @@ __global__ void __launch_bounds__(kNTH, 1) k_fused(const uint4* __restrict__ Wd,
 // hc_norm1 — and rrms) and hand them over by mbarrier (full / empty). Same CTA grid as pre::k_up.
 constexpr int kUW = pre::kUbW, kUL = 4, kUTH = 32 * (kUW + kUL), kUSt = 3, kULA = 1;
 constexpr int kUSmem = kUSt * pre::kUbStage + 2 * kUSt * 8;
-static_assert(pre::kUbStage % 16 == 0 && kUSmem <= 101376, "k_up layout");
+static_assert(pre::kUbStage % 16 == 0 && kUSmem <= kSmemBlock, "k_up layout");
 
 // σ(x) = 1/(1 + e^-x) with div.rn's fast path (MUFU.RCP + Newton, operands scaled by 2^-64 when b > 2^64; b = +inf → 0)
 // instead of the `/` call: the same bits as sigm() — checked for all 65536 bf16 x (the gate mix takes σ(bf16(G))).
@@ -1018,15 +1022,14 @@ __global__ void __launch_bounds__(kUTH, 1) k_up(const uint4* __restrict__ Wu, co
 #pragma unroll
     for (int ks = 0; ks < kUpKs; ks++) a[ks] = __ldcg(Wu + (size_t(j) * kUpKs + ks) * 32 + lane);
     auto epi = [&](int c, int nt, const float (&cc)[4], const bf16 (&xv)[kStreams]) {  // as pre::k_up
-      const float pa = __shfl_xor_sync(~0u, e ? cc[0] : cc[1], 16);
-      const float pb = __shfl_xor_sync(~0u, e ? cc[2] : cc[3], 16);
-      const float G[4] = {e ? pa : cc[0], e ? cc[1] : pa, e ? pb : cc[2], e ? cc[3] : pb};
+      float G[4];
+      gate_logits(cc, e, G);
       const int m = (c0 + c) * kUbRows + nt * 8 + 2 * tq + e;
       if (m >= M) return;
-      float acc = 0.f;
+      float x[kStreams];
 #pragma unroll
-      for (int s = 0; s < kStreams; s++) acc = __fmaf_rn(sigm_bf(bfr(G[s])), b2f(xv[s]), acc);
-      u[size_t(m) * H + h] = __float2bfloat16_rn(acc * 0.25f);
+      for (int s = 0; s < kStreams; s++) x[s] = b2f(xv[s]);
+      u[size_t(m) * H + h] = gate_mix(G, x, [](float v) { return sigm_bf(v); });
     };
     // chunk c: MMAs into cc, this lane's xn (rows 8nt + 2tq + e, 4 streams) into xv; the epilogue of chunk pc (< 0:
     // none) is interleaved with the MMAs (in-order issue)
@@ -1472,13 +1475,7 @@ __global__ void __launch_bounds__(256) k_reduce(const float* part, bf16* lora, b
     asm volatile("discard.global.L2 [%0], 128;\n" ::"l"(part + size_t(kc) * S + idx - lane) : "memory");
   if (idx >= N * M) return;
   const int n = idx / M, m = idx - n * M;
-  const float zb = bfr(z);
-  if (n < kHcRank) {
-    const float x = zb * 0.25f;
-    lora[m * kHcRank + n] = __float2bfloat16_rn(x * sigm(x));
-  } else if (inj) {
-    inj[m * kStreams + n - kHcRank] = __float2bfloat16_rn(zb);
-  }
+  lora_inj(z, n, m, lora, inj);
 }
 
 // ---- K3: up projection + gate mix from the packed copy (hc.cu k_up after the weight prologue) ------------------------
@@ -1555,15 +1552,11 @@ __global__ void __launch_bounds__(WU * 32) k_up(const uint4* __restrict__ P, con
           mma(c[nt], a[ks], ls[(nt * 8 + gq) * kLsW + ks * 8 + tq], ls[(nt * 8 + gq) * kLsW + ks * 8 + tq + 4]);
 #pragma unroll
     for (int nt = 0; nt < NG; nt++) {
-      const float pa = __shfl_xor_sync(~0u, e ? c[nt][0] : c[nt][1], 16);
-      const float pb = __shfl_xor_sync(~0u, e ? c[nt][2] : c[nt][3], 16);
-      const float G[4] = {e ? pa : c[nt][0], e ? c[nt][1] : pa, e ? pb : c[nt][2], e ? c[nt][3] : pb};
+      float G[4];
+      gate_logits(c[nt], e, G);
       const int m = (p0 + nt) * 8 + 2 * tq + e;
       if (m >= M) continue;
-      float acc = 0.f;
-#pragma unroll
-      for (int s = 0; s < kStreams; s++) acc = __fmaf_rn(sigm(bfr(G[s])), xn[nt][s], acc);
-      u[size_t(m) * H + h] = __float2bfloat16_rn(acc * 0.25f);
+      u[size_t(m) * H + h] = gate_mix(G, xn[nt], [](float v) { return sigm(v); });
     }
   }
 }

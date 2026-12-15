@@ -1,6 +1,6 @@
-// p172_hca_attn_long2.cuh — P2012 hca_attn_long2: P2011's long-context hca_attn_fused with its tile loop's gather
-// rescheduled. Included by hca.cu after p150_hca_attn_long.cuh (uses P2007's Row / MMA / ldmatrix / barrier wrappers and
-// P2011's dq8 / cache-hint helpers).
+// p172_hca_attn_long2.cuh — P2012 hca_attn_long2: P2011's long-context hca_attn_fused (retired 12-14: P2012 took all its
+// calls) with its tile loop's gather rescheduled. Included by hca.cu after p088_hca_attn_pf.cuh (uses P2007's Row / MMA /
+// ldmatrix / barrier wrappers); holds P2011's dq8 / cache-hint helpers (p210 uses them too).
 //
 // Why (measured, one GPU, 2048 rows × 32 heads at 524,288; clock64 traces of CTA 0 and timing-only knock-out variants):
 // a 32-key tile took ~5,400 cycles against ~2,100 of tensor work; without the K dequantization the score warps' chains
@@ -47,7 +47,7 @@ constexpr int kSW = 8, kVW = 8, kST = 32 * kSW, kVT = 32 * kVW, kTh = kST + kVT;
 enum { kBarP = 1, kBarK = 3, kBarV = 5, kBarM = 6, kBarL = 8, kBarA = 10, kBarS = 11 };
 constexpr int kBarPK = 32 * (kVW + 4);  // one score group + the P·V warps
 constexpr int kMaxRows = 16384;         // rows per pass (per-row counters)
-constexpr int kMinCh = 5;               // dispatch: max_keys of ≥ 5 chunks (fewer: P2011 / P2007)
+constexpr int kMinCh = 5;               // dispatch: max_keys of ≥ 5 chunks (fewer: P2007)
 constexpr int kMaxCh = 48;              // … and ≤ 48 chunks (12,288 keys; more: P2007)
 
 __device__ int g_cnt[kMaxRows];  // per row of the pass: finished items (zero between launches)
@@ -70,14 +70,52 @@ struct Smem {
   int lastf;   // P·V warps: this CTA merges the row
 };
 
-using p150::discard_l2;
-using p150::dq8;
-using p150::ld2;
-using p150::pol_first;
-using p150::pol_last;
-using p150::st1;
-using p150::st2;
-using p150::stu;
+// cache-hint loads / stores and the exact integer dequantization (from P2011 hca_attn_long, retired 12-14; also P2014's)
+__device__ __forceinline__ uint64_t pol_last() {
+  uint64_t p;
+  asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(p));
+  return p;
+}
+__device__ __forceinline__ uint64_t pol_first() {
+  uint64_t p;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(p));
+  return p;
+}
+__device__ __forceinline__ void st2(float* a, float x, float y, uint64_t pol) {
+  asm volatile("st.global.L2::cache_hint.v2.f32 [%0], {%1, %2}, %3;\n" ::"l"(a), "f"(x), "f"(y), "l"(pol) : "memory");
+}
+__device__ __forceinline__ void st1(float* a, float x, uint64_t pol) {
+  asm volatile("st.global.L2::cache_hint.f32 [%0], %1, %2;\n" ::"l"(a), "f"(x), "l"(pol) : "memory");
+}
+__device__ __forceinline__ void stu(void* a, uint32_t x, uint64_t pol) {
+  asm volatile("st.global.L2::cache_hint.b32 [%0], %1, %2;\n" ::"l"(a), "r"(x), "l"(pol) : "memory");
+}
+__device__ __forceinline__ uint2 ld2(const uint2* a, uint64_t pol) {
+  uint2 v;
+  asm volatile("ld.global.nc.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n" : "=r"(v.x), "=r"(v.y) : "l"(a), "l"(pol));
+  return v;
+}
+__device__ __forceinline__ void discard_l2(const void* p) {
+  asm volatile("discard.global.L2 [%0], 128;\n" ::"l"(p) : "memory");
+}
+
+// eight e4m3 codes (one 64-dim group, UE8M0 code sc) → 8 bf16 (uint4): P2007's values (float(e4m3) · 2^(sc − 127),
+// exact) built with integer ops — a normal code s EEEE MMM is the bf16 s | (E + sc − 7) << 7 | MMM << 4; a word with a
+// zero / subnormal (E = 0) or NaN code, or a scale that would leave the normal range, takes P2007's conversions (dq2)
+__device__ __forceinline__ uint32_t dqi2(uint32_t x, uint32_t sel, uint32_t B) {
+  const uint32_t t = __byte_perm(x, 0, sel);  // two codes in the high bytes of the 16-bit halves
+  return (((t >> 4) & 0x07f007f0u) + B) | (t & 0x80008000u);
+}
+__device__ __forceinline__ uint4 dq8(uint2 w, uint32_t sc) {
+  const uint32_t ea = ((w.x & 0x78787878u) + 0x78787878u) & ((w.y & 0x78787878u) + 0x78787878u);  // bit 7: E ≠ 0
+  const uint32_t na = ((w.x & 0x7f7f7f7fu) + 0x01010101u) | ((w.y & 0x7f7f7f7fu) + 0x01010101u);  // bit 7: NaN
+  if (((ea & ~na) & 0x80808080u) == 0x80808080u && sc - 7u < 233u) {
+    const uint32_t B = (sc - 7u) * 0x00800080u;
+    return make_uint4(dqi2(w.x, 0x1404, B), dqi2(w.x, 0x3424, B), dqi2(w.y, 0x1404, B), dqi2(w.y, 0x3424, B));
+  }
+  const float s = gk::ue8m0_f32(sc);
+  return make_uint4(p088::dq2(w.x, s), p088::dq2(w.x >> 16, s), p088::dq2(w.y, s), p088::dq2(w.y >> 16, s));
+}
 
 // one K tile's gather by 256 threads: thread (key i / 8, piece vp = i % 8) moves nope words vp + 8i (i < 7: 8 codes of
 // scale group i) and rope words 56 + vp, 64 + vp of the 584-byte row (the key's 8 pieces read 64 contiguous bytes a
@@ -458,11 +496,10 @@ __global__ void __launch_bounds__(kTh, 1)
   }
 }
 
-// rows of kMinCh … kMaxCh chunks (host: max_keys); G: most chunks per item (0: 2 from 24 chunks, else 3); cap > 0: at
-// most cap CTAs (tests: the overlap gate's SM split)
+// rows of kMinCh … kMaxCh chunks (host: max_keys); G: most chunks per item (0: 2 from 24 chunks, else 3)
 inline void launch(const bf16* q, const uint8_t* rows, const RowMeta* meta, HcaCache c, const float* sink,
                    const float* inv, const float* U, int M, int max_keys, bf16* o, float* zp, float* ws, size_t ws_bytes,
-                   int G, int cap, cudaStream_t s) {
+                   int G, cudaStream_t s) {
   static int nsm = 0;
   if (!nsm) {
     int dev;
@@ -477,10 +514,9 @@ inline void launch(const bf16* q, const uint8_t* rows, const RowMeta* meta, HcaC
   const int most = int(std::min<size_t>({size_t(M), size_t(kMaxRows), ws_bytes / per_row}));
   if (most < 1) qlog::fail("hca", "attention workspace %zu B < one row's %zu B", ws_bytes, per_row);
   const int npass = (M + most - 1) / most, pass = (M + npass - 1) / npass;  // equal passes
-  const int ctas = cap > 0 ? std::min(cap, nsm) : nsm;
   for (int r0 = 0; r0 < M; r0 += pass) {
     const int n = std::min(pass, M - r0);
-    const int grid = int(std::min<long>(ctas, long(n) * ng));
+    const int grid = int(std::min<long>(nsm, long(n) * ng));
     k_attn<<<grid, kTh, sizeof(Smem), s>>>(q + (size_t)r0 * kLH * kD, rows, meta + r0, c, sink, inv, U, n, ng, nch,
                                            o + (size_t)r0 * kLH * kD, zp + (size_t)r0 * kVhaRank * kD, ws);
     CUDA_CHECK(cudaGetLastError());

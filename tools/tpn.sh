@@ -19,9 +19,7 @@ n=${1:?name}; shift
 [[ $n =~ ^[a-z0-9-]+$ ]] || bad tpn "name: lowercase letters, digits, -"
 [ -n "${NODES+x}" ] && [ "${#NODES[@]}" -ge 3 ] || bad tpn "site.local.sh NODES: the ring's nodes, head first (3 or more)"
 W=${#NODES[@]}
-X=(--exclude .git --exclude .claude --exclude .venv --exclude '__pycache__' --exclude .DS_Store --exclude /ref
-   --exclude /results --exclude /.work --exclude build --exclude CLAUDE.md --exclude tools/site.local.sh)
-on A "mkdir -p $WORK/src" && hsync -a --delete "${X[@]}" ./ "$HEAD:$WORK/src/" || bad tpn "copy to ${HN} failed"
+on A "mkdir -p $WORK/src" && hsync -a --delete "${SYNC_X[@]}" ./ "$HEAD:$WORK/src/" || bad tpn "copy to ${HN} failed"
 workers=$(IFS=,; echo "${NODES[*]:1}")
 sets=(--set "cluster.world=$W" --set "cluster.nodes=$workers" --set cluster.worker= --set cluster.worker_addr=
       --set "paths.work=$WORK" --set "paths.weights=$MODELS/$CKPT")

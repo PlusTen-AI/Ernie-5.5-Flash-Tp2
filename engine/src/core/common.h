@@ -37,6 +37,11 @@ __host__ __device__ inline float ue8m0_to_float(uint8_t s) {  // 2^(s-127)
 #endif
 }
 
+// ---- GB10 (sm_121a) shared memory (queried 12-10: 101,376 B a block, 102,400 B an SM, 1 KiB reserved a CTA) --------
+constexpr int kSmemBlock = 101376;      // a block at most (99 KiB: dynamic after the opt-in + static)
+constexpr int kSmemHalf = 50176;        // a block at most with two CTAs an SM: (102,400 − 2 · 1,024) / 2
+constexpr int kSmemDefault = 48 * 1024;  // dynamic shared memory without the opt-in (CUDA's default limit)
+
 // ---- small helpers -----------------------------------------------------------------------------------------------
 __host__ __device__ constexpr int cdiv(int a, int b) { return (a + b - 1) / b; }
 

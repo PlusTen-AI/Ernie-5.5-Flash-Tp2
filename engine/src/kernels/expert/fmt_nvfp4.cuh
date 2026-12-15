@@ -6,8 +6,11 @@
 // a6,a7 = (r+8, 2q+8…) — so a shift + mask puts code (s, e1 e0, m) in a bf16's sign / low exponent / top mantissa bits
 // = e2m1 · 2^-126 exactly (pack_word, dq_fp4). Times a bf16 scale broadcast s · 2^c: A = e2m1 · s · 2^(c − 126), ≤ 6
 // significant bits, exact. Two scale forms:
-//   sc_fp4   e4m3 bytes shifted into a bf16 exponent: s · 2^118 (normal scales; zero scales replaced at load — the group's
-//            codes zeroed, the product is zero either way), A = e2m1 · s · 2^-8 (Qwen experts, kernels/linear)
+//   sc_fp4   e4m3 bytes shifted into a bf16 exponent: s · 2^118 (normal scales only: a subnormal byte 0000 0mmm reads
+//            as 2^-7 · (1 + m/8) instead of m · 2^-9; zero scales replaced at load — the group's codes zeroed, the
+//            product is zero either way), A = e2m1 · s · 2^-8 (Qwen experts — their stored scales, unchanged here)
+//   sc_fp4_cvt  the same broadcasts by cvt.rn.bf16x2.e4m3x2 (exact for every byte: subnormal and zero too) × 2^118
+//            (exact): sc_fp4's bits for every normal scale; kernels/linear's NVFP4 copies (drafter / draft lm_head)
 //   dq_pair  cvt.rn.bf16x2.e4m3x2 (exact, subnormal and zero scales included) × 2^119 (exact), A = e2m1 · s · 2^-7; the
 //            fp32 sum then carries 2^-7, so the global scale is applied as acc · (g · kLift) (b12x native_nvfp4_scales)
 //
@@ -57,6 +60,15 @@ __device__ __forceinline__ void sc_fp4(uint32_t two, uint32_t& lo, uint32_t& hi)
   const uint32_t bits = (__byte_perm(two, 0, 0x4140) << 4) + 0x77007700u;
   lo = __byte_perm(bits, 0, 0x1010);
   hi = __byte_perm(bits, 0, 0x3232);
+}
+// the same broadcasts for every e4m3 byte (subnormal: m · 2^-9 · 2^118 = m · 2^109, a normal bf16; zero: 0): cvt is
+// exact and × 2^118 (0x7A80) is exact, so a normal scale gives sc_fp4's bits
+__device__ __forceinline__ void sc_fp4_cvt(uint32_t two, uint32_t& lo, uint32_t& hi) {
+  uint32_t b;
+  asm("{ .reg .b16 l, u; mov.b32 {l, u}, %1; cvt.rn.bf16x2.e4m3x2 %0, l; }" : "=r"(b) : "r"(two));
+  b = hmul2(b, 0x7A807A80u);
+  lo = __byte_perm(b, 0, 0x1010);
+  hi = __byte_perm(b, 0, 0x3232);
 }
 // a lane's word (8 e2m1 codes) and its rows' scale broadcasts → A fragment (bf16x2 × 4) = e2m1 · 2^-126 × scale
 __device__ __forceinline__ void dq_fp4(uint32_t q, uint32_t lo, uint32_t hi, uint32_t a[4]) {

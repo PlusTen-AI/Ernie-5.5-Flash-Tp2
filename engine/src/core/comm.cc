@@ -103,12 +103,32 @@ static void recv_all(int fd, void* p, size_t n) {
     c += k, n -= k;
   }
 }
+// how long a bootstrap waits for the other side (a rank may still be compiling or loading): XX_BOOT_TIMEOUT_S, 900 s —
+// the head for every rank's check-in, a worker for the head to listen (the same limit on both sides: a head that
+// recompiles while the worker's build is cached must not outlast the worker's retries)
+static int boot_wait_s() {
+  const char* bt = std::getenv(PLUS_ENV("BOOT_TIMEOUT_S"));
+  return bt ? std::max(1, std::atoi(bt)) : 900;
+}
+// a worker's connection to the head: retried every 100 ms until boot_wait_s() has passed
+static int connect_head(const sockaddr_in& a, const std::string& head_ip, int port) {
+  const int wait_s = boot_wait_s();
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(wait_s);
+  for (;;) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(fd, (const sockaddr*)&a, sizeof a) == 0) return fd;
+    close(fd);
+    if (std::chrono::steady_clock::now() >= end) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  qlog::fail("comm", "cannot reach the head %s:%d (%d s, " PLUS_ENV("BOOT_TIMEOUT_S") ")", head_ip.c_str(), port, wait_s);
+}
 
 // world > 2 (no NCCL id to hand out): every rank checks in with rank 0, which answers once all world − 1 have — the
 // ranks then start the ring's own bootstrap (neighbours only) together, so its limit (XX_RING_BOOT_S) never has to
 // cover another rank's compile or load. Rank 0 listens on every address (a worker reaches the head on whichever
 // address it has a route to: XX_HEAD_IP is per rank there), waits XX_BOOT_TIMEOUT_S (900 s) like world 2; a worker
-// retries for 300 s. A rank number twice, or another world, stops the start.
+// retries for as long (boot_wait_s). A rank number twice, or another world, stops the start.
 void Comm::rendezvous(const std::string& head_ip, int port) {
   struct Hi { uint32_t magic, world, rank; };
   constexpr uint32_t kMagic = 0x504c5553;  // "PLUS"
@@ -120,8 +140,7 @@ void Comm::rendezvous(const std::string& head_ip, int port) {
     int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, world_)) qlog::fail("comm", "cannot listen on port %d", port);
-    const char* bt = std::getenv(PLUS_ENV("BOOT_TIMEOUT_S"));
-    const int wait_s = bt ? std::max(1, std::atoi(bt)) : 900;
+    const int wait_s = boot_wait_s();
     std::vector<int> fd(size_t(world_), -1);
     for (int k = 1; k < world_; k++) {
       pollfd pf{ls, POLLIN, 0};
@@ -145,14 +164,7 @@ void Comm::rendezvous(const std::string& head_ip, int port) {
     return;
   }
   if (inet_pton(AF_INET, head_ip.c_str(), &a.sin_addr) != 1) qlog::fail("comm", "bad address: %s", head_ip.c_str());
-  int fd = -1;
-  for (int i = 0; i < 3000; i++) {  // the head may start later (e.g. still compiling): retry for 300 s
-    fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (connect(fd, (sockaddr*)&a, sizeof a) == 0) break;
-    close(fd), fd = -1;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  if (fd < 0) qlog::fail("comm", "cannot reach the head %s:%d (300 s)", head_ip.c_str(), port);
+  const int fd = connect_head(a, head_ip, port);  // the head may start later (e.g. still compiling)
   const Hi me{kMagic, uint32_t(world_), uint32_t(rank_)};
   send_all(fd, &me, sizeof me);
   Hi go{};
@@ -198,8 +210,7 @@ Comm::Comm(const Topo& t, size_t staging, int channels) : rank_(t.rank), world_(
     if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, world_)) qlog::fail("comm", "cannot listen on %s:%d", head_ip.c_str(), port);
     // the other ranks may still be compiling or loading: wait up to XX_BOOT_TIMEOUT_S (default 900 s) for each, then
     // stop instead of waiting forever for a rank that died before it connected
-    const char* bt = std::getenv(PLUS_ENV("BOOT_TIMEOUT_S"));
-    const int wait_s = bt ? std::max(1, std::atoi(bt)) : 900;
+    const int wait_s = boot_wait_s();
     for (int k = 1; k < world_; k++) {
       pollfd pf{ls, POLLIN, 0};
       int pr;
@@ -214,14 +225,7 @@ Comm::Comm(const Topo& t, size_t staging, int channels) : rank_(t.rank), world_(
     }
     close(ls);
   } else {
-    int fd = -1;
-    for (int i = 0; i < 3000; i++) {  // the head may start later (e.g. still compiling): retry for 300 s
-      fd = socket(AF_INET, SOCK_STREAM, 0);
-      if (connect(fd, (sockaddr*)&a, sizeof a) == 0) break;
-      close(fd), fd = -1;
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    if (fd < 0) qlog::fail("comm", "cannot reach the head %s:%d (300 s)", head_ip.c_str(), port);
+    const int fd = connect_head(a, head_ip, port);  // the head may start later (e.g. still compiling)
     recv_all(fd, &id, sizeof id);
     close(fd);
   }
@@ -677,11 +681,6 @@ void Comm::all_reduce_add_norm(const ArNorm& a, cudaStream_t s) {
     qlog::fail("comm", "all_reduce_add_norm posted while %d asynchronous collectives are outstanding (join them first)",
                n_ch_[0]);
   issue(s, [=](cudaStream_t x) { ar_norm(a, x); }, 'N', arn_bytes(a));
-}
-int Comm::all_reduce_add_norm_async(const ArNorm& a, cudaStream_t s) {
-  CT('n', arn_bytes(a));
-  if (!a.part) qlog::fail("comm", "all_reduce_add_norm_async: posted partials go stream-ordered (the plain call)");
-  return issue_async(s, [=](cudaStream_t x) { ar_norm(a, x); }, 'N', arn_bytes(a));
 }
 bool Comm::post_dst(PostDst* d) const { return world_ > 2 && rd_ && rd_->post_dst(d); }
 

@@ -2,7 +2,7 @@
 // accumulation order, NOT P2007 / P2011 / P2012's bits. Chosen in hca_attn_fused by the step's kind (step_prefill(),
 // core/step_kind.h) for EVERY prefill row (any M, any key count: a row's arithmetic must not depend on the call it
 // is in), never in decode / verify / draft steps. Included by hca.cu after p172 (uses p041::key_row, p088::ldsm4t,
-// p150::dq8 / ld2 / pol_last).
+// p172::dq8 / ld2 / pol_last).
 //
 // Arithmetic of a row (one fixed chain whatever M, the chunk, the other rows, the CTA):
 //   q prep   q_h · rsqrt(Σ x² / 512 + 1e-6) then RoPE on dims 448… (the base's products, angles fl(pos · inv[i]),
@@ -118,7 +118,7 @@ struct Producer {
   Row LR;
   uint64_t pol;
   __device__ __forceinline__ void init(int t, const RowMeta* meta, int M) {
-    pt = t, pk = t / kPP, pp = t % kPP, lr = blockIdx.x, lj = 0, pol = p150::pol_last();
+    pt = t, pk = t / kPP, pp = t % kPP, lr = blockIdx.x, lj = 0, pol = p172::pol_last();
     if (lr < M) LR.init(meta, lr);
   }
   // the next item's raw words into s (loads in flight until put)
@@ -140,10 +140,10 @@ struct Producer {
     if (s.ok) {
       const uint2* src = reinterpret_cast<const uint2*>(p041::key_row(k0 + pk, LR.ncomp, LR.nwin, LR.p, LR.mt, rows, c));
 #pragma unroll
-      for (int i = 0; i < kNW; i++) s.nw[i] = p150::ld2(src + pp + kPP * i, pol);
+      for (int i = 0; i < kNW; i++) s.nw[i] = p172::ld2(src + pp + kPP * i, pol);
 #pragma unroll
-      for (int i = 0; i < kNR; i++) s.rw[i] = p150::ld2(src + kNope / 8 + pp + kPP * i, pol);
-      s.sc = p150::ld2(src + 72, pol);
+      for (int i = 0; i < kNR; i++) s.rw[i] = p172::ld2(src + kNope / 8 + pp + kPP * i, pol);
+      s.sc = p172::ld2(src + 72, pol);
     }
     lj++;
   }
@@ -166,15 +166,15 @@ struct Producer {
         const uint32_t na = ((w.x & 0x7f7f7f7fu) + 0x01010101u) | ((w.y & 0x7f7f7f7fu) + 0x01010101u);
         bad |= (~(ea & ~na) & 0x80808080u) | (e - 7u >= 233u ? 1u : 0u);
         const uint32_t B = (e - 7u) * 0x00800080u;
-        const uint4 v = make_uint4(p150::dqi2(w.x, 0x1404, B), p150::dqi2(w.x, 0x3424, B), p150::dqi2(w.y, 0x1404, B),
-                                   p150::dqi2(w.y, 0x3424, B));
+        const uint4 v = make_uint4(p172::dqi2(w.x, 0x1404, B), p172::dqi2(w.x, 0x3424, B), p172::dqi2(w.y, 0x1404, B),
+                                   p172::dqi2(w.y, 0x3424, B));
         *reinterpret_cast<uint4*>(dst + 8 * (pp + kPP * i)) = s.ok ? v : make_uint4(0, 0, 0, 0);
       }
       if (__any_sync(0xffffffffu, s.ok && bad)) {
 #pragma unroll
         for (int i = 0; i < kNW; i++) {
           const uint32_t e = ((i < 4 ? s.sc.x : s.sc.y) >> (8 * (i & 3))) & 0xFF;
-          if (s.ok) *reinterpret_cast<uint4*>(dst + 8 * (pp + kPP * i)) = p150::dq8(s.nw[i], e);
+          if (s.ok) *reinterpret_cast<uint4*>(dst + 8 * (pp + kPP * i)) = p172::dq8(s.nw[i], e);
         }
       }
 #pragma unroll

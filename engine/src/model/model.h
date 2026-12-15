@@ -227,7 +227,7 @@ class Engine {
   MoeScratch* moe_ = nullptr;
   // activations [max_rows, …]
   bf16 *R_, *inp_, *t1_, *t2_, *t3_, *t4_, *q_, *o_, *aout_, *fout_;
-  float *mix_, *post_, *comb_, *ckv_, *zp_, *lgr_, *part_, *wts_, *mw_;
+  float *post_, *comb_, *ckv_, *zp_, *lgr_, *part_, *wts_, *mw_;
   uint8_t *xq_, *xs_, *rows_, *oq_, *os_, *qf4_, *qs_;
   int *d_ids_, *d_list_, *d_cnt_, *d_moe_ids_, *d_rows_;
   RowMeta* d_meta_ = nullptr;

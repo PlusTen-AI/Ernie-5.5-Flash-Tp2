@@ -30,14 +30,12 @@ fi
 # measurement on that node (compiles took CPU and memory bandwidth from timed runs: noisy ms)
 lock=""; [ "${1:-}" = --gpu ] && { lock="flock $WORK/cache/gpu.lock flock -x $WORK/cache/gpu.share"; shift; }
 [ $# -gt 0 ] || bad agent "no command"
-X=(--exclude .git --exclude .claude --exclude .venv --exclude '__pycache__' --exclude .DS_Store --exclude /ref
-   --exclude /results --exclude /.work --exclude build --exclude CLAUDE.md --exclude tools/site.local.sh)
 home=B; for x in ${AGENT_HOME_A:-}; do [ "$x" = "$n" ] && home=A; done
 node=$(penv NODE); node=${node:-$home}; [ -z "$lock" ] && [ "$node" = any ] && node=$home
 case $node in A|B|"$HN"|"$WN"|any) to=$WORKER tn=$WN ;;
   *) in_nodes "$node" || bad agent "${N_ENV}_NODE=$node: A, B, any or a node of site.local.sh NODES"
      to=$node tn=$node ;; esac
-on A "mkdir -p $D/src" && hsync -a --delete "${X[@]}" ./ "$HEAD:$D/src/" || bad agent "copy to $HN failed"
+on A "mkdir -p $D/src" && hsync -a --delete "${SYNC_X[@]}" ./ "$HEAD:$D/src/" || bad agent "copy to $HN failed"
 on A "ssh -n -o BatchMode=yes $to 'mkdir -p $D/src $D/ext' && rsync -a --delete -e 'ssh -o BatchMode=yes' $D/src/ $to:$D/src/" \
   || bad agent "copy ${HN}→$tn failed"
 cmd="$(printf '%q ' "$@")"

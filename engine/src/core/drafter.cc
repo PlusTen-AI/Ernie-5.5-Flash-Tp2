@@ -1,7 +1,8 @@
 // drafter.cc — the common DSpark drafter (contract: drafter.h; kernels: kernels/dsk). From Inkling's DSpark frame
 // (models/inkling-2-small model/dspark.cc: inputs, graphs, the chain loop, sampling, P684, agree) made model-free; the
 // math of the built-in kinds: vLLM @b338d208 model_executor/models/qwen3_dflash.py (layers, context K / V),
-// qwen3_dspark.py (Markov / confidence heads), v1/worker/gpu/spec_decode/dspark/speculator.py (anchor-first chain).
+// qwen3_dspark.py (Markov / confidence heads), v1/worker/gpu/spec_decode/dspark/speculator.py (anchor-first chain);
+// StFile: the engines' one safetensors header parser (drafter files, adapters).
 #include "core/drafter.h"
 
 #include <algorithm>
@@ -19,6 +20,196 @@
 #include "kernels/sample/sample.h"
 
 namespace PLUS_NS {
+
+// ---- StFile ----------------------------------------------------------------------------------------------------------
+namespace {
+// the header's JSON read in order: p over [b, e) (a NUL follows e: the header is a std::string)
+struct Js {
+  const char *b, *p, *e;
+  const std::string& path;
+  const std::string& tag;
+  [[noreturn]] void bad(const char* want) const {
+    qlog::fail(tag.c_str(), "%s: safetensors header: %s expected at byte %ld", path.c_str(), want, long(p - b));
+  }
+  void ws() {
+    while (p < e && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++;
+  }
+  bool eat(char c) {
+    ws();
+    if (p < e && *p == c) return p++, true;
+    return false;
+  }
+  std::string str() {
+    ws();
+    if (p >= e || *p != '"') bad("a string");
+    std::string s;
+    for (p++; p < e && *p != '"'; p++) {
+      if (*p != '\\') {
+        s += *p;
+        continue;
+      }
+      if (++p >= e) break;
+      switch (*p) {
+        case 'n': s += '\n'; break;
+        case 't': s += '\t'; break;
+        case 'r': s += '\r'; break;
+        case 'b': s += '\b'; break;
+        case 'f': s += '\f'; break;
+        case 'u':  // (no tensor name needs one: a placeholder)
+          if (e - p < 5) bad("\\uXXXX");
+          s += '?', p += 4;
+          break;
+        default: s += *p;
+      }
+    }
+    if (p >= e) bad("a string's end");
+    p++;
+    return s;
+  }
+  uint64_t uint() {
+    ws();
+    if (p >= e || *p < '0' || *p > '9') bad("a number");
+    char* q = nullptr;
+    const unsigned long long v = std::strtoull(p, &q, 10);
+    p = q;
+    return v;
+  }
+  void skip() {  // any value
+    ws();
+    if (p >= e) bad("a value");
+    if (*p == '"') {
+      str();
+      return;
+    }
+    if (*p == '{' || *p == '[') {
+      const bool obj = *p == '{';
+      const char close = obj ? '}' : ']';
+      p++;
+      if (eat(close)) return;
+      for (;;) {
+        if (obj) {
+          str();
+          if (!eat(':')) bad("':'");
+        }
+        skip();
+        if (eat(',')) continue;
+        if (eat(close)) return;
+        bad(obj ? "',' or '}'" : "',' or ']'");
+      }
+    }
+    const char* a = p;  // a number, true, false, null
+    while (p < e && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') p++;
+    if (p == a) bad("a value");
+  }
+};
+}  // namespace
+
+StFile::StFile(const std::string& path, const std::string& tag) : path_(path), tag_(tag) {
+  uint64_t n = 0;
+  weights_read(path, &n, 8, 0);
+  if (n == 0 || n > (64u << 20)) qlog::fail(tag_.c_str(), "%s: header of %llu bytes", path.c_str(), (unsigned long long)n);
+  std::string h(n, '\0');
+  weights_read(path, h.data(), n, 8);
+  hdr_ = n;
+  parse(h);
+}
+
+StFile::StFile(const std::string& path, std::vector<uint8_t> file, const std::string& tag)
+    : path_(path), tag_(tag), file_(std::move(file)) {
+  uint64_t n = 0;
+  if (file_.size() >= 8) std::memcpy(&n, file_.data(), 8);
+  if (n == 0 || n > (64u << 20) || file_.size() < 8 + n)
+    qlog::fail(tag_.c_str(), "%s: not a safetensors file (header %llu bytes, file %zu)", path.c_str(),
+               (unsigned long long)n, file_.size());
+  hdr_ = n;
+  parse(std::string(reinterpret_cast<const char*>(file_.data()) + 8, n));
+}
+
+void StFile::parse(const std::string& h) {
+  Js j{h.data(), h.data(), h.data() + h.size(), path_, tag_};
+  if (!j.eat('{')) j.bad("'{'");
+  if (j.eat('}')) return;
+  for (;;) {
+    const std::string name = j.str();
+    if (!j.eat(':')) j.bad("':'");
+    if (name == "__metadata__") {
+      j.skip();
+    } else {
+      Ent en;
+      bool dt = false, sh = false, of = false;
+      uint64_t b0 = 0, b1 = 0;
+      if (!j.eat('{')) j.bad("a tensor's '{'");
+      if (!j.eat('}'))
+        for (;;) {
+          const std::string k = j.str();
+          if (!j.eat(':')) j.bad("':'");
+          if (k == "dtype") {
+            en.dtype = j.str(), dt = true;
+          } else if (k == "shape") {
+            if (!j.eat('[')) j.bad("'['");
+            if (!j.eat(']'))
+              for (;;) {
+                en.shape.push_back(int64_t(j.uint()));
+                if (j.eat(',')) continue;
+                if (j.eat(']')) break;
+                j.bad("',' or ']'");
+              }
+            sh = true;
+          } else if (k == "data_offsets") {
+            if (!j.eat('[')) j.bad("'['");
+            b0 = j.uint();
+            if (!j.eat(',')) j.bad("','");
+            b1 = j.uint();
+            if (!j.eat(']')) j.bad("']'");
+            of = true;
+          } else {
+            j.skip();
+          }
+          if (j.eat(',')) continue;
+          if (j.eat('}')) break;
+          j.bad("',' or '}'");
+        }
+      if (!dt || !sh || !of || b1 < b0)
+        qlog::fail(tag_.c_str(), "%s: tensor %s: dtype, shape and data_offsets expected", path_.c_str(), name.c_str());
+      en.off = 8 + hdr_ + b0, en.len = b1 - b0;
+      t_[name] = en;
+    }
+    if (j.eat(',')) continue;
+    if (j.eat('}')) break;
+    j.bad("',' or '}'");
+  }
+}
+
+const StFile::Ent& StFile::at(const std::string& name) const {
+  const auto it = t_.find(name);
+  if (it == t_.end()) qlog::fail(tag_.c_str(), "%s: no tensor %s", path_.c_str(), name.c_str());
+  return it->second;
+}
+
+std::vector<uint8_t> StFile::bytes(const Ent& e) const {
+  std::vector<uint8_t> v(e.len);
+  if (!e.len) return v;
+  if (!file_.empty()) {
+    if (e.off + e.len > file_.size()) qlog::fail(tag_.c_str(), "%s: a tensor past the file's end", path_.c_str());
+    std::memcpy(v.data(), file_.data() + e.off, e.len);
+  } else {
+    weights_read(path_, v.data(), e.len, e.off);
+  }
+  return v;
+}
+
+std::vector<uint8_t> StFile::get(const std::string& name, const std::string& dtype,
+                                 const std::vector<int64_t>& shape) const {
+  const Ent& e = at(name);
+  int64_t n = 1;
+  for (int64_t d : shape) n *= d;
+  const int64_t es = dtype == "F32" ? 4 : dtype == "BF16" || dtype == "F16" ? 2 : dtype == "U8" || dtype == "F8_E4M3" ? 1 : 0;
+  if (e.dtype != dtype || e.shape != shape || (es && uint64_t(n * es) != e.len))
+    qlog::fail(tag_.c_str(), "%s: %s is %s of another shape or size (%s expected)", path_.c_str(), name.c_str(),
+               e.dtype.c_str(), dtype.c_str());
+  return bytes(e);
+}
+
 namespace dsk {
 
 namespace {
@@ -47,91 +238,37 @@ int64_t numel(const std::vector<int64_t>& s) {
   return n;
 }
 
-// safetensors header entries (dtype, shape, absolute offset, bytes)
-struct Ent {
-  std::string dtype;
-  std::vector<int64_t> shape;
-  uint64_t off = 0, len = 0;
-};
-struct St {
-  std::string path;
-  std::map<std::string, Ent> t;
-  explicit St(const std::string& p) : path(p) {
-    uint64_t n = 0;
-    weights_read(p, &n, 8, 0);
-    if (n == 0 || n > (64u << 20)) qlog::fail("drafter", "%s: header of %llu bytes", p.c_str(), (unsigned long long)n);
-    std::string h(n, '\0');
-    weights_read(p, h.data(), n, 8);
-    size_t i = 0;
-    auto str = [&](size_t& k) {  // the JSON string at h[k] == '"' → its text, k past it
-      const size_t e = h.find('"', k + 1);
-      std::string s = h.substr(k + 1, e - k - 1);
-      k = e + 1;
-      return s;
-    };
-    while ((i = h.find('"', i)) != std::string::npos) {
-      const std::string name = str(i);
-      const size_t brace = h.find_first_not_of(" :", i);
-      if (brace == std::string::npos || h[brace] != '{') continue;
-      const size_t end = h.find('}', brace);
-      const std::string o = h.substr(brace, end - brace);
-      i = end + 1;
-      if (name == "__metadata__") continue;
-      Ent e;
-      size_t a = o.find("\"dtype\"");
-      a = o.find('"', a + 7);
-      e.dtype = o.substr(a + 1, o.find('"', a + 1) - a - 1);
-      a = o.find('[', o.find("\"shape\""));
-      for (const char* c = o.c_str() + a + 1; *c && *c != ']';) {
-        char* q;
-        const long long v = std::strtoll(c, &q, 10);
-        if (q == c) { c++; continue; }
-        e.shape.push_back(v), c = q;
-      }
-      a = o.find('[', o.find("\"data_offsets\""));
-      unsigned long long b0 = 0, b1 = 0;
-      if (std::sscanf(o.c_str() + a, "[%llu ,%llu]", &b0, &b1) != 2 && std::sscanf(o.c_str() + a, "[%llu,%llu]", &b0, &b1) != 2)
-        qlog::fail("drafter", "%s: offsets of %s", p.c_str(), name.c_str());
-      e.off = 8 + n + b0, e.len = b1 - b0;
-      t[name] = e;
-    }
-  }
-  std::vector<uint8_t> bytes(const Ent& e) const {
-    std::vector<uint8_t> v(e.len);
-    if (e.len) weights_read(path, v.data(), e.len, e.off);
-    return v;
-  }
-};
 constexpr int kPiece = 1024;  // context rows a pass (buffers)
+
+// st_source's tensor: BF16 / F32 as stored, NVFP4 as codes + _scale + _scale_2
+Tensor tensor_of(const StFile& st, const std::string& name) {
+  const StFile::Ent& e = st.at(name);
+  Tensor t;
+  t.shape = e.shape;
+  if (e.dtype == "BF16") {
+    t.fmt = kTBF16, t.w = st.bytes(e);
+  } else if (e.dtype == "F32") {
+    t.fmt = kTF32, t.w = st.bytes(e);
+  } else if (e.dtype == "U8") {  // NVFP4: codes, <name>_scale, <name>_scale_2
+    const auto sc = st.tensors().find(name + "_scale"), g2 = st.tensors().find(name + "_scale_2");
+    if (sc == st.tensors().end() || g2 == st.tensors().end() || sc->second.dtype != "F8_E4M3" ||
+        g2->second.dtype != "F32" || e.shape.size() != 2 || sc->second.shape.size() != 2 ||
+        sc->second.shape[0] != e.shape[0] || sc->second.shape[1] * 8 != e.shape[1])
+      qlog::fail("drafter", "%s: %s is not NVFP4 (codes, _scale, _scale_2)", st.path().c_str(), name.c_str());
+    t.fmt = kTNVFP4, t.w = st.bytes(e), t.sc = st.bytes(sc->second);
+    const std::vector<uint8_t> g = st.bytes(g2->second);
+    std::memcpy(&t.g, g.data(), 4);
+    t.shape = {e.shape[0], e.shape[1] * 2};
+  } else {
+    qlog::fail("drafter", "%s: %s of dtype %s", st.path().c_str(), name.c_str(), e.dtype.c_str());
+  }
+  return t;
+}
 }  // namespace
 
 Source st_source(const std::string& file) {
-  auto st = std::make_shared<St>(file);
-  return [st](const std::string& name) {
-    auto it = st->t.find(name);
-    if (it == st->t.end()) qlog::fail("drafter", "%s: no tensor %s", st->path.c_str(), name.c_str());
-    const Ent& e = it->second;
-    Tensor t;
-    t.shape = e.shape;
-    if (e.dtype == "BF16") {
-      t.fmt = kTBF16, t.w = st->bytes(e);
-    } else if (e.dtype == "F32") {
-      t.fmt = kTF32, t.w = st->bytes(e);
-    } else if (e.dtype == "U8") {  // NVFP4: codes, <name>_scale, <name>_scale_2
-      auto sc = st->t.find(name + "_scale"), g2 = st->t.find(name + "_scale_2");
-      if (sc == st->t.end() || g2 == st->t.end() || sc->second.dtype != "F8_E4M3" || g2->second.dtype != "F32" ||
-          e.shape.size() != 2 || sc->second.shape.size() != 2 || sc->second.shape[0] != e.shape[0] ||
-          sc->second.shape[1] * 8 != e.shape[1])
-        qlog::fail("drafter", "%s: %s is not NVFP4 (codes, _scale, _scale_2)", st->path.c_str(), name.c_str());
-      t.fmt = kTNVFP4, t.w = st->bytes(e), t.sc = st->bytes(sc->second);
-      const std::vector<uint8_t> g = st->bytes(g2->second);
-      std::memcpy(&t.g, g.data(), 4);
-      t.shape = {e.shape[0], e.shape[1] * 2};
-    } else {
-      qlog::fail("drafter", "%s: %s of dtype %s", st->path.c_str(), name.c_str(), e.dtype.c_str());
-    }
-    return t;
-  };
+  auto st = std::make_shared<StFile>(file, "drafter");
+  return [st](const std::string& name) { return tensor_of(*st, name); };
 }
 
 namespace {
@@ -461,7 +598,7 @@ void Drafter::ctx_dev(const bf16* taps, const CtxRow* meta, int M, cudaStream_t 
 
 // DFlash2's draft chain (Markov::kSelector; drafter.h): the candidates of every block row, the scores of every
 // (predecessor, candidate) pair of the drafts, then the walk — a pick or a draw a draft
-void Drafter::selector(int B, bool drawn, bool pdl, Spec* sp, cudaStream_t s) {
+void Drafter::selector(int B, bool drawn, bool gc, bool pdl, Spec* sp, cudaStream_t s) {
   const Config& c = C_;
   const int M = c.block * B, row0 = 1, N = nd_, n = B * N * kSelTop;
   sample_cands(base_, M, Vp_, R_ * Vp_, rec_, s);  // this rank's vocabulary part: its candidates from the top
@@ -479,16 +616,23 @@ void Drafter::selector(int B, bool drawn, bool pdl, Spec* sp, cudaStream_t s) {
   sel_edges(prow_, srow_, ux_, hpr_, B, c.block, row0, N, c.mrank, S_, s, pdl);
   for (int t = 0; t < N; t++) {
     if (!drawn) {
+      // P809: the walk row (from the predecessor, before the pick moves prev_) → its softmax at the pick, T 1
+      if (gc) sel_row(S_, ids_, prev_, B, c.block, row0, N, t, zf_, c.vocab, old_, s, pdl);
       sel_pick(S_, ids_, B, c.block, row0, N, t, nd_, prev_, drafts_, qp_, s, pdl);
+      if (gc) {
+        greedy_conf_rows(zf_, B, c.vocab, p_temp_, prev_, prob_, s);
+        put_qp(prob_, B, t, nd_, qp_, s, false);
+      }
     } else {  // the q row (−inf off the candidates), the draw at the temperature, the row kept for the accept
       sel_row(S_, ids_, prev_, B, c.block, row0, N, t, zf_, c.vocab, old_, s, pdl);
       sample_rows(zf_, B, c.vocab, p_temp_, p_topk_, p_topp_, p_minp_, p_seed_, p_ctr_ + size_t(t) * B, tok_, prob_, s);
+      if (gc) greedy_conf_rows(zf_, B, c.vocab, p_temp_, tok_, prob_, s);  // P809: the call's greedy rows (T 0)
       put(tok_, prob_, B, t, nd_, prev_, drafts_, qp_, zf_, c.vocab, seq_, p_temp_, sp->qs, s, false);
     }
   }
 }
 
-void Drafter::forward(int B, int hmax, bool drawn, bool pdl, bool agree, Spec* sp, cudaStream_t s) {
+void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree, Spec* sp, cudaStream_t s) {
   const Config& c = C_;
   const int M = c.block * B, H = c.hidden, grp = c.qheads / c.kvheads;
   const size_t HB = size_t(M) * H;
@@ -535,7 +679,7 @@ void Drafter::forward(int B, int hmax, bool drawn, bool pdl, bool agree, Spec* s
   const int row0 = c.anchor_first ? 0 : 1, nb = logit_blocks(Vp_);
   const bool st = sp && sp->strict.on();  // P807
   const bool sel = c.markov == Markov::kSelector;
-  if (sel) selector(B, drawn, pdl, sp, s);  // (P807's mask is not applied to its drafts: the q rows are what was drawn)
+  if (sel) selector(B, drawn, gc, pdl, sp, s);  // (P807's mask is not applied to its drafts: the q rows are what was drawn)
   for (int i = 0; i < (sel ? 0 : nd_); i++) {
     // vanilla Markov: e = w1[prev] (also kept for the confidence head), bias = e · w2ᵀ (this rank's part)
     nvfp4_rows(w1c_, w1s_, w1g_, c.mrank, prev_, B, lat_, mem_ + size_t(i) * B * c.mrank, s, pdl);
@@ -554,6 +698,17 @@ void Drafter::forward(int B, int hmax, bool drawn, bool pdl, bool agree, Spec* s
         comm_->gather_rows(&pc, 1, B, s, false);
       }
       pick(W_ > 1 ? cands_ : cand_, W_, B, i, nd_, prev_, drafts_, qp_, s, pdl);
+      if (gc) {  // P809: the full row on every rank (as a draw's), its softmax at the pick (prev_), T 1
+        const bf16* full = zh;
+        if (W_ > 1) {
+          const AgPiece pc{zh, full_, 2LL * Vp_, 2LL * c.vocab, 0, 2LL * Vp_, 2 * Vp_};
+          comm_->gather_rows(&pc, 1, B, s, false);
+          full = full_;
+        }
+        qrows(full, B, c.vocab, c.vocab_real, zf_, s, pdl);
+        greedy_conf_rows(zf_, B, c.vocab, p_temp_, prev_, prob_, s);
+        put_qp(prob_, B, i, nd_, qp_, s, false);
+      }
     } else {  // drawn: the full rows on every rank, the same draws; q rows kept for the accept
       const bf16* full = zh;
       if (W_ > 1) {
@@ -563,6 +718,7 @@ void Drafter::forward(int B, int hmax, bool drawn, bool pdl, bool agree, Spec* s
       }
       qrows(full, B, c.vocab, c.vocab_real, zf_, s, pdl);
       sample_rows(zf_, B, c.vocab, p_temp_, p_topk_, p_topp_, p_minp_, p_seed_, p_ctr_ + size_t(i) * B, tok_, prob_, s);
+      if (gc) greedy_conf_rows(zf_, B, c.vocab, p_temp_, tok_, prob_, s);  // P809: the call's greedy rows (T 0)
       // a plain launch: it reads the draw (a programmatic dependent of the sampler's cluster kernel may read the token
       // before the probability landed — Inkling 12-03)
       put(tok_, prob_, B, i, nd_, prev_, drafts_, qp_, zf_, c.vocab, seq_, p_temp_, sp->qs, s, false);
@@ -593,9 +749,14 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
   const int B = int(go.size());
   if (!B) return;
   if (B > slots_) qlog::fail("drafter", "draft: %d sequences (load: %d)", B, slots_);
-  bool drawn = false;
+  bool drawn = false, greedy = false;
   int hmax = 0;
-  for (SpecSeq* q : go) drawn |= q->temp > 0.f, hmax = std::max(hmax, q->pos + c.block);
+  for (SpecSeq* q : go) drawn |= q->temp > 0.f, greedy |= !(q->temp > 0.f), hmax = std::max(hmax, q->pos + c.block);
+  // P684 / P809: the rule (this drafter's own, else Spec's) cuts the call's sequences when it has ≤ solo of them;
+  // gc: the greedy ones' q probabilities are computed for it (P809)
+  const SpecRule* rule = sw.rule ? sw.rule : sp ? &sp->rule : nullptr;
+  const bool cut = sw.adapt && sp && B <= rule->solo;
+  const bool gc = cut && sw.greedy && greedy;
   const bool st = sp && sp->strict.on();  // P807: each sequence's block open after `last` (its first step's mode)
   std::vector<int> hf(st ? B : 0);
   for (int b = 0; b < int(hf.size()); b++) hf[b] = sp->strict.after(sp->strict.state(go[b]->slot), go[b]->last);
@@ -624,8 +785,9 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
                            {p_minp_, tf.data() + 2 * B, size_t(B) * 4}, {p_topk_, tk.data(), size_t(B) * 4},
                            {p_seed_, sd.data(), size_t(B) * 8},      {p_ctr_, ct.data(), ct.size() * 8},
                            {sflag_, hf.data(), hf.size() * 4}};
-    const uint8_t* end = drawn ? reinterpret_cast<const uint8_t*>(p_ctr_ + ct.size()) : in_.at(2);
-    int n = drawn ? 8 : 2;
+    // (P809 greedy-only call: the temperatures too — greedy_conf_rows reads them)
+    const uint8_t* end = drawn ? reinterpret_cast<const uint8_t*>(p_ctr_ + ct.size()) : in_.at(gc ? 3 : 2);
+    int n = drawn ? 8 : gc ? 3 : 2;
     if (st) up[n++] = up[8], end = reinterpret_cast<const uint8_t*>(sflag_ + B);  // (P807: the block past the flags)
     in_.send_pinned(up, n, size_t(end - in_.base()), s);
   } else {
@@ -641,6 +803,8 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
       stage(p_temp_, tf.data(), size_t(B) * 4), stage(p_topp_, tf.data() + B, size_t(B) * 4);
       stage(p_minp_, tf.data() + 2 * B, size_t(B) * 4), stage(p_topk_, tk.data(), size_t(B) * 4);
       stage(p_seed_, sd.data(), size_t(B) * 8), stage(p_ctr_, ct.data(), ct.size() * 8);
+    } else if (gc) {
+      stage(p_temp_, tf.data(), size_t(B) * 4);  // P809: greedy_conf_rows reads the temperatures
     }
     if (st) stage(sflag_, hf.data(), size_t(B) * 4);
   }
@@ -651,14 +815,14 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
     int hb = 1024;
     while (hb < hmax && hb < 32768) hb *= 2;
     if (hb < hmax) hb = 1 << 24;
-    auto run = [&] { forward(B, hb, drawn, pdl, agree, sp, s); };
+    auto run = [&] { forward(B, hb, drawn, gc, pdl, agree, sp, s); };
     const long qs = drawn ? long(reinterpret_cast<intptr_t>(sp->qs)) : 0L;
-    const size_t nodes = graphs_.run({B, long(drawn), hb, long(pdl) | long(agree) << 1 | long(st) << 2, qs}, 1, 32, s, run,
-                                     [&](int) { run(); });
+    const size_t nodes = graphs_.run({B, long(drawn), hb, long(pdl) | long(agree) << 1 | long(st) << 2 | long(gc) << 3, qs},
+                                     1, 32, s, run, [&](int) { run(); });
     if (nodes && (++gn_ & (gn_ - 1)) == 0)
       qlog::info("graph", "rank%d · draft graph %ld (B %d%s): %zu nodes", R_, gn_, B, drawn ? ", drawn" : "", nodes);
   } else {
-    forward(B, hmax, drawn, pdl, agree, sp, s);
+    forward(B, hmax, drawn, gc, pdl, agree, sp, s);
   }
   // read back: drafts, q probabilities, conf (rank 0's under agree) — one wait
   std::vector<int> dr(size_t(B) * nd_);
@@ -685,12 +849,12 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
     SpecSeq& q = *go[b];
     const bool pr = q.temp > 0.f;
     int n = nd_;
-    // P684: a sampled sequence in a call of ≤ solo sequences stops at the rule (a stopping time of the drafts); greedy
-    // sequences and calls of more sequences verify the rule's fixed count (a length chosen before the draws)
-    const SpecRule* rule = sw.rule ? sw.rule : sp ? &sp->rule : nullptr;  // (this drafter's own rule, else Spec's)
-    if (sw.adapt && sp && pr && B <= rule->solo) {
+    // P684: a sampled sequence in a call of ≤ solo sequences stops at the rule (a stopping time of the drafts); with
+    // P809 a greedy one too, on its argmax probabilities against thg (one rule for every temperature). Calls of more
+    // sequences — and greedy ones without P809 — verify the rule's fixed count (a length chosen before the draws)
+    if (cut && (pr || sw.greedy)) {
       n = 1;
-      while (rule->next(&qp[size_t(b) * nd_], n, nd_)) n++;
+      while (rule->next(&qp[size_t(b) * nd_], n, nd_, !pr)) n++;
     } else if (sw.adapt && sp) {
       n = std::min(nd_, std::max(1, rule->fixed));
     }

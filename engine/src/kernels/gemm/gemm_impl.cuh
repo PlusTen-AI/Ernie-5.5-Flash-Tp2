@@ -46,7 +46,7 @@ using gk::fmt_fp8b;
 using gk::fmt_mx4_a8;
 using gk::fmt_mxfp8_a8;
 
-constexpr int kMaxSmem = 99 * 1024;
+constexpr int kMaxSmem = kSmemBlock;
 
 template <class F>
 void parallel_for(int n, F f) {

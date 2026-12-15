@@ -14,7 +14,7 @@ sys.path.insert(0, HERE)
 import ext  # noqa: E402
 
 E = ext.load("dspark", ["src/kernels/dspark/dspark.cu", "src/kernels/attn/hca.cu", "src/model/patches.cc"],
-             log="/work/dev/dec/build_markov.log")
+             log="/tmp/build_markov.log")
 dev = "cuda"
 torch.manual_seed(0)
 Vh, V, R = 100608, 201216, 256
@@ -79,3 +79,4 @@ for K in (1, 4):
     print(f"[markov] K {K} · µs a step (7-step chain, warm launches, cold L2 at the chain's start): " +
           " · ".join(f"{'alternating' if alt else 'forwards'} {v:.1f}" for alt, v in res.items()), flush=True)
 print(f"[markov] all: {'PASS' if ok else 'FAIL'}", flush=True)
+sys.exit(0 if ok else 1)

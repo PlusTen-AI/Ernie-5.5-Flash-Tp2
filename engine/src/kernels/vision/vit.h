@@ -1,7 +1,7 @@
 // vit.h — vision-tower blocks shared by the engines (the ViT encoders of multimodal checkpoints), library code with the
 // shapes as arguments. First member: the bidirectional per-sequence attention of GLM-5.3-Flash's tower (its
-// kernels/vision k_attn, moved here unchanged in arithmetic; GLM keeps its own copy until its common pin moves),
-// also Inkling-2-Small's (16 heads × 64, TP2: 8 a rank).
+// kernels/vision k_attn, moved here unchanged in arithmetic; GLM-5.3-Flash calls this one now), also
+// Inkling-2-Small's (16 heads × 64, TP2: 8 a rank).
 //
 //   attn   per sequence (one image / one video temporal group: rows [start, start + len) of the call), per head h:
 //          o = softmax(q kᵀ / 8) v over the sequence's own rows, no mask — S fp32 (one m16n8k16 bf16 MMA chain over the

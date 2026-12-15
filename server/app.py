@@ -5,7 +5,12 @@ the engine's first output — not before the prefill; a reply whose first tokens
 token); `stream_options.include_usage` adds a usage chunk (completion_tokens = every generated token: hidden ones and
 the end token too, as vLLM); usage carries prompt_tokens_details.cached_tokens (prefix reuse: the prompt tokens not read
 again — a slot's history continued, or a prefix checkpoint restored). A dropped client cancels its request. Parameters
-the engine does not implement (logprobs, n > 1, guided decoding) are refused with 400 rather than silently ignored.
+the engine does not implement (logprobs, n > 1, guided decoding, stop_token_ids, min_tokens, suffix, `echo` without
+logprobs, several prompts in one /v1/completions request) are refused with 400 rather than silently ignored.
+A prompt is checked before it is queued (vLLM's 400s): an empty prompt (no tokens — `[]`, or text that encodes to none)
+and token ids that are not integers in 0 … vocab − 1 (the engine's logit width; /detokenize too) are refused.
+/v1/completions `prompt`: a string, token ids, or a list of one of them (vLLM's batch form, one prompt only). `stop`
+(a string or a list of them) ends the text there as in the chat endpoint (not returned, finish "stop").
 Prompt log-probabilities (/v1/completions, not streamed, an engine with the optional prompt_lp call — docs/iface.md
 §1.2; without it the fields stay refused): vLLM's two forms. `echo: true` + `logprobs: N` → choices[0].logprobs
 {tokens, token_logprobs, top_logprobs, text_offset} over the prompt's tokens and the reply's first token (the first
@@ -109,7 +114,38 @@ UNSUPPORTED = {
     # "json_schema"
     "response_format": (None, "response_format json_object / json_schema is unavailable on this server (no guided "
                               "decoding)"),
+    "stop_token_ids": (None, "stop_token_ids are unavailable on this server"),  # ([] is neutral too)
+    "min_tokens": (0, "min_tokens is unavailable on this server"),
+    "suffix": (None, "suffix is not currently supported"),  # (/v1/completions; vLLM's text)
 }
+INT32 = 1 << 31  # token ids reach the engine as int32 (the binding's std::vector<int>)
+
+
+def check_ids(ids, vocab=None, what="prompt", empty=False):
+    """Token ids a client sent → the list, or BadRequest (vLLM's texts): not a list of integers, an empty one (unless
+    empty), or an id outside 0 … vocab − 1 (vocab: the engine's logit width; None: inside int32)."""
+    if not isinstance(ids, list) or any(type(x) is not int for x in ids):  # (bool is not a token id)
+        raise BadRequest(f"{what} must be a list of integer token ids", what)
+    if not ids:
+        if empty:
+            return ids
+        raise BadRequest("The decoder prompt cannot be empty", what)
+    hi = vocab if vocab else INT32
+    lo, top = min(ids), max(ids)
+    if lo < 0 or top >= hi:
+        raise BadRequest(f"Token id {lo if lo < 0 else top} is out of vocabulary", what)
+    return ids
+
+
+def stop_list(b):
+    """`stop` (vLLM's: a string or a list of strings) → [non-empty strings]."""
+    s = b.get("stop")
+    if s is None:
+        return []
+    s = [s] if isinstance(s, str) else s
+    if not isinstance(s, list) or any(not isinstance(x, str) for x in s):
+        raise BadRequest("stop must be a string or a list of strings", "stop")
+    return [x for x in s if x]
 # requests whose images / video are encoded at once (MODEL: the media module bounds its own work inside one request,
 # e.g. the clips decoding at once over all requests)
 MEDIA_THREADS = 2
@@ -129,8 +165,9 @@ def _lpv(x):
     return None if x != x else max(float(x), -9999.0)
 
 
-def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
-    """guide: P808's grammar.Guide (None: tool_choice forcing places the call's opening only)"""
+def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, vocab=None):
+    """guide: P808's grammar.Guide (None: tool_choice forcing places the call's opening only); vocab: the engine's
+    logit width (init facts) — token ids a client sends must be below it (None: inside int32 only)"""
     think_cfg = think_cfg or {}
     app = FastAPI()
     media_pool = ThreadPoolExecutor(MEDIA_THREADS, thread_name_prefix="media")
@@ -246,7 +283,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
         for k, (v, msg) in UNSUPPORTED.items():
             if k in served:  # (prompt log-probabilities this request is served: lp_want)
                 continue
-            if b.get(k) is not None and b[k] != v and not (k == "response_format" and b[k] == {"type": "text"}):
+            if b.get(k) is not None and b[k] != v and not (k == "response_format" and b[k] == {"type": "text"}) \
+                    and not (k == "stop_token_ids" and b[k] == []):
                 raise BadRequest(msg, k, b[k])
         d = chat.defaults
         temp = float(b["temperature"]) if b.get("temperature") is not None else float(d["temperature"])
@@ -316,6 +354,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
         return tc, None
 
     def submit(prompt, b, label, thinking=False, budget=None, **attrs):
+        if not len(prompt):  # (a text that encodes to no token: the engine has no row to read)
+            raise BadRequest("The decoder prompt cannot be empty", "prompt")
         temp, top_k, top_p, seed, min_p, pen = sampling(b, attrs.pop("lp_fields", ()))
         mt = limits(b, len(prompt))
         if attrs.get("lp_gen") and mt > 1:
@@ -481,7 +521,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
     async def detokenize(req: Request):
         try:
             b = await parse(await req.body())
-            ids = [int(x) for x in b["tokens"]]
+            ids = check_ids(b["tokens"], vocab, "tokens", empty=True)
             return {"prompt": await off(chat.tok.decode, ids, skip_special_tokens=False)}
         except (ValueError, KeyError, TypeError) as e:
             return err(400, str(e))
@@ -659,8 +699,18 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
             return err(400, f"invalid JSON body: {e}")
         try:
             p = b["prompt"]
-            given = isinstance(p, list) and all(isinstance(x, int) for x in p)  # token ids already
-            prompt = list(p) if given else await off(chat.encode, str(p))
+            if isinstance(p, list) and p and all(isinstance(x, (str, list)) for x in p):  # vLLM's batch form
+                if len(p) > 1:
+                    raise BadRequest(f"a list of {len(p)} prompts is unavailable on this server (one prompt a "
+                                     "request)", "prompt")
+                p = p[0]
+            if not isinstance(p, (str, list)):
+                raise BadRequest("prompt must be a string, a list of token ids, or a list of one of them", "prompt")
+            given = isinstance(p, list)  # token ids already
+            prompt = check_ids(list(p), vocab) if given else await off(chat.encode, p)
+            stops = stop_list(b)
+            if b.get("echo") and not b.get("logprobs"):  # (with logprobs: lp_want's form, or refused by sampling)
+                raise BadRequest("echo without logprobs is unavailable on this server", "echo", b["echo"])
             want, attrs = lp_want(b), {}
             if want is not None:  # (lp: the top tokens a row the engine keeps — ≥ 1 for the reply's first token)
                 attrs = {"lp": max(want[0] or 0, want[1] or 0, 1 if want[0] is not None else 0),
@@ -675,34 +725,59 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
             return {"id": cid, "object": "text_completion", "created": created, "model": served,
                     "choices": [{"index": 0, "text": text, "finish_reason": finish, "logprobs": None}]}
 
+        hold = max((len(s) for s in stops), default=1) - 1
+
+        def stop_cut(held, txt, f):
+            """`stop`: (text to send now, held back, finish) — the text before the first stop string (the reply ends
+            there: finish "stop", the request cancelled), else all but the last len − 1 characters (a stop may span
+            pieces; all of it at the reply's end)"""
+            held += txt
+            hits = [held.find(s) for s in stops if s in held]
+            if hits:
+                r.cancelled = True
+                return held[:min(hits)], "", "stop"
+            cut = len(held) if f else max(0, len(held) - hold)
+            return held[:cut], held[cut:], f
+
         if b.get("stream"):
             inc = (b.get("stream_options") or {}).get("include_usage", False)
 
             async def sse():
-                det, n = Detok(chat), 0
+                det, n, held = Detok(chat), 0, ""
                 try:
                     async for t, f in tokens(r, q, req):
                         n += len(t)
                         txt = (det.add(t) if t else "") + (det.flush() if f else "")
+                        f0 = f
+                        if stops:
+                            txt, held, f = stop_cut(held, txt, f)
                         if txt or f:
                             yield f"data: {json.dumps(chunk(txt, None if not f else ('stop' if f == 'abort' else f)), ensure_ascii=False)}\n\n"
                         if f and inc:  # vLLM: one last chunk with no choices and the usage
                             u = {"id": cid, "object": "text_completion", "created": created, "model": served,
                                  "choices": [], "usage": usage(r, n)}
                             yield f"data: {json.dumps(u)}\n\n"
+                        if f and not f0:  # (a stop string: the request is cancelled, its tokens not read further)
+                            break
                 except EngineGone as e:
                     yield f"data: {json.dumps({'error': {'message': str(e), 'type': ERR_TYPE[503], 'param': None, 'code': 503}})}\n\n"
                 yield "data: [DONE]\n\n"
             return StreamingResponse(sse(), media_type="text/event-stream")
-        ids, fin = [], "stop"
+        ids, fin, det, text, held = [], "stop", Detok(chat) if stops else None, "", ""
         try:
             async for t, f in tokens(r, q, req):
                 ids += t
+                f0 = f
+                if stops:  # (the text as it comes, to end at a stop string and cancel the rest)
+                    txt, held, f = stop_cut(held, (det.add(t) if t else "") + (det.flush() if f else ""), f)
+                    text += txt
                 if f:
                     fin = "stop" if f == "abort" else f
+                    if not f0:  # (a stop string: the request is cancelled, its tokens not read further)
+                        break
         except EngineGone as e:
             return err(503, str(e), retry=e.retry)
-        out = chunk(await off(chat.decode, ids), fin)
+        out = chunk(text if stops else await off(chat.decode, ids), fin)
         if want is not None:
             echo, pls = await off(lp_reply, r, ids, *want)
             c = out["choices"][0]

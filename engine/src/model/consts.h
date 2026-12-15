@@ -17,7 +17,7 @@
 
 namespace e55 {
 
-// ---- model constants (config.json; checked against the config at load) -------------------------------------------
+// ---- model constants (config.json; fixed here — the engine does not read config.json) ----------------------------
 constexpr int kHidden = 4096, kLayers = 43, kStreams = 4, kHcDim = kStreams * kHidden, kHcMix = 24;
 constexpr int kVocab = 201216, kVocabHalf = 100608;
 // HCA attention (37 layers): 64 heads × 512 (448 nope + 64 rope), one shared KV row, q_lora 1024, 8 groups × 1024
@@ -32,7 +32,7 @@ constexpr int kIdxRowBytes = 68;   // 64 B packed e2m1 + 4 UE8M0 (MXFP4)
 constexpr int kDenseInter = 14336, kExperts = 512, kTopK = 10, kLatent = 2048, kExpInter = 2048, kSharedInter = 2048;
 constexpr float kEps = 1e-6f;
 constexpr int kVhaRank = 16;
-// config.json compress_ratios: -2 (DSA) at layers 7, 14, 21, 28, 35, 42; 128 (HCA) elsewhere (checked at load)
+// config.json compress_ratios: -2 (DSA) at layers 7, 14, 21, 28, 35, 42; 128 (HCA) elsewhere
 inline bool is_dsa(int i) { return i > 0 && i % 7 == 0; }
 
 // ---- number formats (device) -------------------------------------------------------------------------------------

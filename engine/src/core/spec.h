@@ -56,10 +56,10 @@ struct SpecSeq {
 // whose step j + 1 is "draw from q_{j+1}" while the rule continues and "draw from the target p_{j+1}" once it stopped
 // (a choice made from drafts ≤ j, before the draw) — those oracle drafts are accepted with probability 1 and the
 // bonus then comes from p, so stopping there is the same output law; any fixed-length verification is exact for any
-// drafter. Greedy sequences, every sequence of a larger call and a sequence's first drafts after its prompt: the first
-// `fixed` drafts (the base's count; any length is exact for greedy). Stopping early also skips the drafter's later
-// chain steps when no sequence of the call continues. Larger calls keep `fixed`: there the chain runs to the longest
-// sequence's length (draft ms about doubled at 4 sequences where it was measured).
+// drafter. Greedy sequences (without P809, below), every sequence of a larger call and a sequence's first drafts after
+// its prompt: the first `fixed` drafts (the base's count; any length is exact for greedy). Stopping early also skips
+// the drafter's later chain steps when no sequence of the call continues. Larger calls keep `fixed`: there the chain
+// runs to the longest sequence's length (draft ms about doubled at 4 sequences where it was measured).
 // th from expected tokens per ms, no tuning: draft j is worth its row when the tokens it is expected to add,
 // P(drafts 1 … j accepted | drafts < j), reach λ · ΔT_j. Estimate: the drafts already drawn are accepted with their own
 // q probability (a draft's confidence as its acceptance, EAGLE-2), draft j with the measured conditional rate r_j =
@@ -76,7 +76,7 @@ struct SpecSeq {
 // more sequences and the first drafts after the prompt keep `fixed`.
 constexpr int kSpecRuleMax = 16;
 struct SpecRule {
-  int fixed = 2;  // drafts a round for greedy sequences and in calls of more than solo sequences (MODEL)
+  int fixed = 2;  // drafts a round in calls of more than solo sequences, and for greedy ones without P809 (MODEL)
   int solo = 1;   // the rule runs in draft calls of at most this many sequences
   float th[kSpecRuleMax + 1] = {0.f,  0.f,  .56f, .61f, .58f, .59f, .59f, .59f, .59f,
                                 .59f, .59f, .59f, .59f, .59f, .59f, .59f, .59f};  // MODEL: th[2 …] (above)

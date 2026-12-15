@@ -28,7 +28,7 @@ METRIC = f"{SHORT}_"          # the prefix of the engine's own /metrics names
 # an engine whose public names predate plus.toml keeps its own, e.g. ernie55 beside the namespace e55)
 STEM = _N.get("stem") or SHORT
 # optional: common engine sources (repo-relative, e.g. engine/src/core/cache.cc) this engine's build leaves out — a
-# frame part the model does not use (engine/tests/ext.py engine_sources, engine/CMakeLists.txt)
+# frame part the model does not use (engine/tests/ext.py engine_sources)
 BUILD_SKIP = tuple(_N.get("build_skip", ()))
 
 

@@ -119,6 +119,9 @@ void qrows(const bf16* full, int B, int V, int vreal, float* out, cudaStream_t s
 // q row (rows [B][V]) copied to qs[(slot · nd + i) · V] (core/spec.h Spec::qs)
 void put(const int* tok, const float* prob, int B, int i, int nd, int* prev, int* drafts, float* qp, const float* rows,
          int V, const Seq* seq, const float* temp, float* qs, cudaStream_t s, bool pdl = false);
+// P809 (core/drafter.h Switches::greedy): qp[b · nd + i] = prob[b] — a greedy draft's q probability (kernels/sample
+// greedy_conf_rows' value of the draft row at its argmax), B rows
+void put_qp(const float* prob, int B, int i, int nd, float* qp, cudaStream_t s, bool pdl = false);
 // confidence logits (DSpark confidence head with the Markov embedding): conf[b · nd + i] = bias + Σ_k w[k] · x_k,
 // x = [H row (b · block + row0 + i) (hidden) ; mem[i][b] (r)] in fp32 (one warp a draft, fixed order)
 void confidence(const bf16* H, int block, int row0, const bf16* mem, int B, int nd, int hidden, int r, const float* w,

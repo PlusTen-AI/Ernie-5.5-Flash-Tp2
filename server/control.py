@@ -61,7 +61,7 @@ PASS_ENV = (names.env("RDMA_INIT"), names.env("RDMA_TIMEOUT_S"), names.env("SYNC
             names.env("RING_BLOCKS"))  # if set here
 SYNC_EXCLUDE = (".git", ".claude", ".venv", "__pycache__", ".DS_Store", "results/raw", "build")
 SCREEN = r"^(.\[36m)?\[[^]]+\]"  # the `[tag] line` screen lines in a container log
-KEEP_DAYS = 7  # a run's saved logs (rank<R>-<time>.log, timing-<time>.log) are removed after this many days
+KEEP_DAYS = 7  # a run's saved logs (rank<R>-, timing-, http-, build<R>-<time>.log) are removed after this many days
 # MODEL (server/model.py, what each is: there): the download variants, the files they share with the checkpoint, the
 # MemAvailable a start needs, the checkpoint's weight files (shell globs in its folder)
 VARIANTS = getattr(model, "VARIANTS", {})
@@ -359,7 +359,9 @@ class Ctl:
         xm, xe, xoff = self.extras(rank)  # MODEL: EXTRA_FILES
         mounts += xm
         env.update(xe)
-        pt = ",".join(x for x in (settings.patches_env(self.S), *xoff, os.environ.get(names.env("PATCHES"), "")) if x)
+        # (serve.local.toml's [patches] < a XX_PATCHES in this shell < --set — the engine takes a name's last word; a
+        # patch whose file this node lacks off whatever was set)
+        pt = ",".join(x for x in (settings.patches_env(self.S, REPO, self.overrides), *xoff) if x)
         if pt:
             env[names.env("PATCHES")] = pt
         for k in PASS_ENV:
@@ -456,14 +458,16 @@ class Ctl:
         return r.stdout.rstrip()
 
     def keep_logs(self, rank, name, folder):
-        """docker logs → <work>/results/<folder>/rank<R>-<time>.log on that node, and the head's timing.log (one line
-        per request) next to it as timing-<time>.log; saved logs there older than KEEP_DAYS days are removed. → the path"""
+        """docker logs → <work>/results/<folder>/rank<R>-<time>.log on that node, and the run's own files beside it
+        moved to <name>-<time>.log — the head's timing.log (one line per request) and http.log (uvicorn's lines), the
+        rank's engine build log build<R>.log; saved logs there older than KEEP_DAYS days are removed. → the path"""
         d, t = f"{self.work[rank]}/results/{folder}", time.strftime('%Y%m%d-%H%M%S')
         f = f"{d}/rank{rank}-{t}.log"
-        self.sh(rank, f"mkdir -p {q(d)} && docker logs {name} > {q(f)} 2>&1; "
-                      f"if [ -f {q(d + '/timing.log')} ]; then mv {q(d + '/timing.log')} {q(f'{d}/timing-{t}.log')}; fi; "
-                      f"find {q(d)} -maxdepth 1 -type f \\( -name 'rank[0-9]-*.log' -o -name 'timing-*.log' \\) "
-                      f"-mmin +{KEEP_DAYS * 1440} -delete")
+        mv = "".join(f"if [ -f {q(f'{d}/{x}.log')} ]; then mv {q(f'{d}/{x}.log')} {q(f'{d}/{x}-{t}.log')}; fi; "
+                     for x in ("timing", "http", f"build{rank}"))
+        self.sh(rank, f"mkdir -p {q(d)} && docker logs {name} > {q(f)} 2>&1; {mv}"
+                      f"find {q(d)} -maxdepth 1 -type f \\( -name 'rank[0-9]-*.log' -o -name 'timing-*.log' "
+                      f"-o -name 'http-*.log' -o -name 'build[0-9]-*.log' \\) -mmin +{KEEP_DAYS * 1440} -delete")
         return f
 
     def busy(self):
@@ -1136,6 +1140,7 @@ class Ctl:
                           ("the head only" if self.world == 2 else "the others"))
         ranks = (0,) + tuple(wr for wr in self.wranks if reach[wr])
         st = {r: self.state(r, SERVE) for r in ranks}
+        base = {r: self.others(r, SERVE if st[r] else None) for r in ranks}  # (what is not this server's, now)
         if st[0].startswith("running"):
             if not quiet:
                 qlog.info("stop", f"stopping · running requests get up to {drain} s (server.drain_seconds)")
@@ -1160,7 +1165,7 @@ class Ctl:
             self.clear_build_locks(r)
         left, mem = [], []
         for r in ranks:
-            x, free = self.leftovers(r)
+            x, free = self.leftovers(r, base=base[r])
             left += [f"{self.node(r)} {y}" for y in x]
             mem.append(f"{self.node(r)} {free}")
         if left:
@@ -1194,7 +1199,10 @@ def resident(f):  # bytes of f in the page cache (mincore over a read-only mappi
         return sum(b & 1 for b in v.raw) * PG
     finally:
         os.close(fd)
-files = sorted(glob.glob(os.path.join(sys.argv[1], "*.safetensors")))
+# the checkpoint folder's weight files at any depth (WEIGHT_GLOBS' subfolders, a drafter folder inside it) and the
+# files named after it (EXTRA_FILES: a drafter beside the checkpoint)
+files = sorted(set(glob.glob(os.path.join(sys.argv[1], "**", "*.safetensors"), recursive=True) +
+                   [f for f in sys.argv[2:] if os.path.isfile(f)]))
 before = sum(resident(f) for f in files)
 if before:
     for f in files:
@@ -1213,28 +1221,100 @@ print(before, sum(resident(f) for f in files) if before else 0)
         if n and n[0] != "0":
             qlog.info("build", f"{self.node(rank)}: {n[0]} lock of an interrupted engine build removed")
 
-    def leftovers(self, rank, name=SERVE):
+    # What is on a node now, without what belongs to the container whose full ID is argv[1] (empty: none): GPU
+    # processes, this user's server processes (server/main.py), this user's NCCL / CUDA files in /dev/shm (one the
+    # container's processes map or hold open is its), RDMA queue pairs of a process (by QP number) — JSON lists.
+    OTHERS = r"""
+import glob, json, os, subprocess, sys
+cid, uid, ours = sys.argv[1], os.getuid(), set()
+def pid(p):
+    return int(p.split("/")[2])
+def text(p, mode="r"):
+    try:
+        with open(p, mode) as f:
+            return f.read()
+    except OSError:
+        return "" if mode == "r" else b""
+def run(a):
+    try:
+        return subprocess.run(a, capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+if cid:
+    ours = {pid(p) for p in glob.glob("/proc/[0-9]*/cgroup") if cid in text(p)}
+gpu = {int(x) for x in run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"]).split() if x.isdigit()}
+srv, needle = set(), b"server" + b"/main.py"  # (split: this probe's own command line holds its text)
+for p in glob.glob("/proc/[0-9]*/cmdline"):
+    try:
+        if os.stat(p).st_uid == uid and needle in text(p, "rb"):
+            srv.add(pid(p))
+    except OSError:
+        pass
+qp = set()
+for line in run(["rdma", "resource", "show", "qp"]).splitlines():
+    w = line.split()
+    n = w[w.index("pid") + 1] if "pid" in w[:-1] else ""
+    if n.isdigit() and "lqpn" in w[:-1] and len(w) > 1 and int(n) not in ours:
+        qp.add(w[0] + "/" + w[1] + "/" + w[w.index("lqpn") + 1])
+held = set()
+for p in ours:
+    held |= {x.rsplit("/", 1)[1] for x in text(f"/proc/{p}/maps").split() if x.startswith("/dev/shm/")}
+    for fd in glob.glob(f"/proc/{p}/fd/*"):
+        try:
+            t = os.readlink(fd)
+        except OSError:
+            continue
+        if t.startswith("/dev/shm/"):
+            held.add(t.rsplit("/", 1)[1])
+shm = set()
+for f in glob.glob("/dev/shm/nccl*") + glob.glob("/dev/shm/cuda*"):
+    try:
+        if os.stat(f).st_uid == uid and os.path.basename(f) not in held:
+            shm.add(os.path.basename(f))
+    except OSError:
+        pass
+print(json.dumps({"g": sorted(gpu - ours), "p": sorted(srv - ours), "s": sorted(shm), "q": sorted(qp)}))
+"""
+
+    def others(self, rank, name=None):
+        """OTHERS on that node: what is there now that is not container `name`'s (None: no container of ours — e.g.
+        before a pair run starts) → {kind: set}, or None when the probe gave nothing (then leftovers counts it all, as
+        before). A leftover is then only what was not there or was this container's: another GPU job, another engine's
+        server, its /dev/shm files and queue pairs are not counted (one that starts between the two looks is)."""
+        cid = self.sh(rank, f"docker inspect -f '{{{{.Id}}}}' {name} 2>/dev/null").stdout.strip() if name else ""
+        try:
+            return {k: set(v) for k, v in json.loads(self.sh(rank, f"python3 -c {q(self.OTHERS)} {q(cid)}",
+                                                             timeout=60).stdout).items()}
+        except ValueError:
+            return None
+
+    def leftovers(self, rank, name=SERVE, base=None):
         """What a stopped server (or pair run: its container `name`) could leave on a node: its container, GPU
         processes, server processes, listening ports (HTTP, NCCL bootstrap, RDMA all-reduce, command link), NCCL / CUDA
-        files in /dev/shm, user RDMA queue pairs, and the checkpoint's pages in the page cache (the engine drops them
-        after loading; any still cached are dropped here). → (problems, "N GiB free")"""
+        files in /dev/shm, user RDMA queue pairs, and the checkpoint's pages in the page cache (the checkpoint folder's
+        weight files at any depth and EXTRA_FILES; the engine drops them after loading; any still cached are dropped
+        here). base: others() from before the stop / run — GPU processes, server processes, /dev/shm files and queue
+        pairs that were there then and not this run's are not counted (None: every one on the node is). → (problems,
+        "N GiB free")"""
         sv, cl = self.S["server"], self.S["cluster"]
         ports = [sv["port"], cl["nccl_port"], cl["nccl_port"] + 1, cl["link_port"]]
         if self.world > 2:  # (P714 comm2: the second ring's bootstrap)
             ports.append(cl["nccl_port"] + 17)
         sport = " or ".join(f"sport = :{p}" for p in ports)
         probe = (f"echo c=$(docker ps -aq --filter name=^{name}$ | wc -l); "
-                 "echo g=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | wc -l); "
-                 "echo p=$(pgrep -u $(id -u) -fc '[s]erver/main.py'); "
                  f"echo l=$(ss -ltnH '( {sport} )' 2>/dev/null | wc -l); "
-                 "echo s=$(find /dev/shm -maxdepth 1 -user $(id -u) \\( -name 'nccl*' -o -name 'cuda*' \\) 2>/dev/null | wc -l); "
-                 "echo q=$(rdma resource show qp 2>/dev/null | grep -c pid); "
                  "echo m=$(awk '/MemAvailable/{printf \"%d\", $2/1048576}' /proc/meminfo)")
         out = dict(x.split("=", 1) for x in self.sh(rank, probe, timeout=30).stdout.split() if "=" in x)
         names = {"c": "container", "g": "GPU processes", "p": "server processes", "l": "listening ports",
                  "s": "/dev/shm files", "q": "RDMA queue pairs"}
+        now = self.others(rank)
+        if now is None:
+            out.update(g="?", p="?", s="?", q="?")
+        else:
+            out.update({k: str(len(v - (base or {}).get(k, set()))) for k, v in now.items()})
         bad = [f"{v} {names[k]}" for k, v in out.items() if k in names and v.strip() not in ("0", "")]
-        pc = self.sh(rank, f"python3 -c {q(self.LEFT)} {q(self.S['paths']['weights'])}", timeout=120).stdout.split()
+        ex = " ".join(q(self.extra_path(e)) for e in EXTRA)
+        pc = self.sh(rank, f"python3 -c {q(self.LEFT)} {q(self.S['paths']['weights'])} {ex}", timeout=120).stdout.split()
         if len(pc) == 2:
             b, a = (int(x) / 2**30 for x in pc)
             if a > 0.05:
@@ -1266,6 +1346,7 @@ print(before, sum(resident(f) for f in files) if before else 0)
         self.images()
         logd = f"{self.work[0]}/results/runs/{tag}-{name}-{time.strftime('%Y%m%d-%H%M%S')}"
         self.sh(0, f"mkdir -p {q(logd)}")
+        base = {r: self.others(r) for r in self.ranks}  # (what is on the nodes before the run: not its leftovers)
         for r in sorted(self.ranks, reverse=True):
             self.run(r, cname, cmd, models_parent)
         qlog.info(tag, f"{name} · rank 0 {self.host} · {self.workers_txt()} · {self.link_line()}")
@@ -1291,7 +1372,7 @@ print(before, sum(resident(f) for f in files) if before else 0)
                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             self.sh(wr, f"docker rm -f {cname} >/dev/null")
         print(self.sh(0, f"grep -aE {q(SCREEN)} {q(logd)}/rank0.log").stdout.rstrip(), flush=True)
-        left = [f"{self.node(r)} {y}" for r in self.ranks for y in self.leftovers(r, cname)[0]]
+        left = [f"{self.node(r)} {y}" for r in self.ranks for y in self.leftovers(r, cname, base[r])[0]]
         if left:  # (as ./stop.sh checks a server's ranks)
             qlog.warn(tag, "left over: " + "; ".join(left))
         else:

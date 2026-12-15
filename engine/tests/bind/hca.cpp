@@ -1,23 +1,22 @@
 // Test binding for the HCA attention family (engine/src/kernels/attn/hca.cu): every stage of attn_hca between the
 // projections (q prep, KV rows, compressor, attention, ring, VHA) on caller-owned tensors, the decode-fused chain, patch
-// switches, and GPU helpers for timing (L2 flush, spin).
+// switches, the step kind (core/step_kind.h: P2014 is taken only when a prefill step is running — test_hca_pf.py), and
+// GPU helpers for timing (L2 flush, spin).
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
 #include <cmath>
 
+#include "core/step_kind.h"
 #include "kernels/attn/hca.h"
 #include "model/patches.h"
 
-namespace e55 {
-void hca_attn_long2_tune(int min_ch, int cap);  // hca.cu (tests): P2012's dispatch bound and CTA cap
-}
 namespace {
 using e55::bf16;
 cudaStream_t st() { return c10::cuda::getCurrentCUDAStream().stream(); }
 bf16* B(torch::Tensor t) { return reinterpret_cast<bf16*>(t.data_ptr()); }
 const e55::RowMeta* MT(torch::Tensor m) {
-  TORCH_CHECK(m.dtype() == torch::kInt32 && m.size(1) == 5);
+  TORCH_CHECK(m.dtype() == torch::kInt32 && m.size(1) == 5 && m.is_contiguous());
   return reinterpret_cast<const e55::RowMeta*>(m.data_ptr<int>());
 }
 e55::HcaCache C(torch::Tensor ring, torch::Tensor comp, torch::Tensor state) {
@@ -46,8 +45,8 @@ torch::Tensor inv_freq() {
 }
 
 void patch(const std::string& n, bool on) { e55::patch::set(n, on); }
-void long_tune(int G, int min_ch) { e55::hca_attn_long_tune(G, min_ch); }
-void long2_tune(int min_ch, int cap) { e55::hca_attn_long2_tune(min_ch, cap); }
+void set_prefill(bool on) { e55::set_step_prefill(on); }  // the step kind the dispatchers read (this module's copy)
+void long_tune(int G, int min_ch) { e55::hca_attn_long_tune(G, min_ch); }  // P2012: chunks a work item, lower bound
 void q_prep(torch::Tensor q, torch::Tensor meta, torch::Tensor inv) {
   e55::hca_q_prep(B(q), MT(meta), inv.data_ptr<float>(), int(meta.size(0)), st());
 }
@@ -111,8 +110,8 @@ void flush() {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("inv_freq", &inv_freq);
   m.def("patch", &patch);
+  m.def("set_prefill", &set_prefill);
   m.def("long_tune", &long_tune);
-  m.def("long2_tune", &long2_tune);
   m.def("q_prep", &q_prep);
   m.def("kv_rows", &kv_rows);
   m.def("compress", &compress);

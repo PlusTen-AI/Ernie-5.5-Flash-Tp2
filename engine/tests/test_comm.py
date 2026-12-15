@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """test_comm.py — collectives micro test on both ranks (TP=2; through tools/tp2.sh, which appends --rank/--head-ip):
-  E55_GPU_LOCK=1 E55_TREE=comm tools/tp2.sh comm python3 /work/dev/comm/src/engine/tests/test_comm.py [--parts …]
+  XX_TREE=comm tools/tp2.sh comm python3 engine/tests/test_comm.py [--parts …]      (XX_ = the engine's prefix)
+Common (core/comm, kernels/comm through the engine's Comm; no weights): tools/common_check.sh runs --parts bits when
+kernels/comm, core/comm.* or core/transport.h change (TP2, beside test_frame); exit 1 when a bits check fails.
 Parts:
   bits     all-reduce bf16 / fp32 (LL, fused, large paths; P077 on/off) and row-piece all-gathers (P076, LL / fused /
            large, plain and async P075) against NCCL and the expected values — bitwise
@@ -9,7 +11,7 @@ Parts:
   lat      decode sizes: µs per call back-to-back, and the cost added behind a weight-stream stand-in kernel (the way
            a collective sits between two GEMMs), P077 off / on; all-gathers of the candidate split points; logits
   bw       large all-reduces (8 / 50 / 134 MB): GB/s with the large-call tuning variants (--variants chunkKB/copy/add/
-           ahead/xfer), the transport alone (xfer = 1) and NCCL; the staging size per call is E55_RDMA_STAGING_MB (--env)
+           ahead/xfer), the transport alone (xfer = 1) and NCCL; the staging size per call is XX_RDMA_STAGING_MB (--env)
   overlap  a prefill-size all-reduce on the comm stream (P075) under a compute-bound GEMM loop on the compute stream
 Rank 0 prints one line per measurement."""
 import argparse
@@ -30,7 +32,7 @@ ap.add_argument("--port", type=int, default=29651)
 ap.add_argument("--parts", default="bits,lat,bw,overlap")
 ap.add_argument("--iters", type=int, default=200)
 ap.add_argument("--reps", type=int, default=21)
-ap.add_argument("--env", default="", help="K=V,… set before init (E55_RDMA_LL_MAX, E55_RDMA_STAGING_MB, …)")
+ap.add_argument("--env", default="", help="K=V,… set before init (XX_RDMA_LL_MAX, XX_RDMA_STAGING_MB, …)")
 ap.add_argument("--variants", default="", help="bw: chunkKB/copy/add/ahead/xfer list instead of the built-in one")
 ap.add_argument("--dec-variants", default="", help="dec: variants after the base (dec_variants())")
 ap.add_argument("--rounds", type=int, default=3, help="dec: rounds over the variants (best kept)")
@@ -38,7 +40,7 @@ ap.add_argument("--patches", default="", help="patches switched on at the start 
 a = ap.parse_args()
 for kv in filter(None, a.env.split(",")):
     os.environ[kv.split("=")[0]] = kv.split("=", 1)[1]
-os.environ.setdefault("E55_RDMA_TIMEOUT_S", "30")  # a lost peer traps instead of hanging
+os.environ.setdefault(ext.nm.env("RDMA_TIMEOUT_S"), "30")  # a lost peer traps instead of hanging
 R0 = a.rank == 0
 PARTS = set(a.parts.split(","))
 
@@ -363,3 +365,4 @@ if "overlap" in PARTS:
 m.barrier()
 m.close()
 say(f"[comm] done · {'OK' if not fails else f'{fails} failures'}")
+sys.exit(1 if fails else 0)

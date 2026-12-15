@@ -111,11 +111,12 @@ __device__ __forceinline__ void mma(float (&d)[4], const uint32_t (&a)[4], uint3
 }
 
 // NVFP4: the W4A16 dequant of the expert GEMM library (kernels/expert/fmt_nvfp4.cuh): e4m3 scales of rows r / r+8
-// → bf16x2 broadcasts of s·2^118 (sc_fp4); 8 e2m1 codes in nibble order [k6,k4,k2,k0,k7,k5,k3,k1] → bf16x2 (k0,k1)
-// (k2,k3) (k4,k5) (k6,k7) = fp4·s·2^-8 exactly (dq_fp4, one scale for the 8).
+// → bf16x2 broadcasts of s·2^118 (sc_fp4_cvt: exact for subnormal scale bytes too — a draft lm_head copy's group of
+// tiny weights, a drafter checkpoint's scales; sc_fp4's bits for normal ones); 8 e2m1 codes in nibble order
+// [k6,k4,k2,k0,k7,k5,k3,k1] → bf16x2 (k0,k1) (k2,k3) (k4,k5) (k6,k7) = fp4·s·2^-8 exactly (dq_fp4, one scale for the 8).
 using expert::nvfp4::dq_fp4;
 using expert::nvfp4::hmul2;
-using expert::nvfp4::sc_fp4;
+using expert::nvfp4::sc_fp4_cvt;
 
 // 4 e4m3 bytes (byte 0 = lowest k) · 2^(s−127) → bf16x2 (k0,k1) and (k2,k3); exact.
 __device__ __forceinline__ void dq4(uint32_t u, float sc, uint32_t& lo, uint32_t& hi) {
@@ -253,7 +254,7 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
         const uint2 w = *reinterpret_cast<const uint2*>(st + (warp * CK + kbl) * TB + lane * 8);  // row g ‖ row g+8
         const uint32_t sv = *reinterpret_cast<const uint16_t*>(st + C::WST + (warp * CK + kbl) * 32 + (t >> 1) * 16 + 2 * g);
         uint32_t lo, hi, ag[4], ah[4];
-        sc_fp4(sv, lo, hi);
+        sc_fp4_cvt(sv, lo, hi);
         dq_fp4(w.x, lo, lo, ag);
         dq_fp4(w.y, hi, hi, ah);
         A0[0] = ag[0], A0[1] = ah[0], A0[2] = ag[1], A0[3] = ah[1];

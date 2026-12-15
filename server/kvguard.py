@@ -16,7 +16,11 @@ rather than keep a checkpoint the pool cannot hold beside the request (the sched
 map (a prefix taken over with ckpt_share) count once: a slot gives back only the ones no other slot maps. A request no
 pool could ever hold is refused (vLLM's 400: the HTTP front's max_model_len is what one request can have; here too, for
 a prompt that reached the scheduler some other way). A reply that grows past its reservation takes another
-output_reserve tokens' worth as it goes and ends with finish "length" only when the pool has none left. The engine
+output_reserve tokens' worth as it goes and ends with finish "length" only when the pool has none left —
+server.pool_full "preempt" (vLLM's and SGLang's way): it pauses instead (its rounds skipped, nothing new placed) until
+room frees; when no running request can go on, the newest one is preempted — back to the front of the queue, read again
+from the text it holds when room frees, its stream going on (Scheduler._unblock / _preempt) — and only a request
+running alone ends with "length". The engine
 throws "KV pool full" only if this accounting was wrong (before anything changed, on every rank): that slot's request
 ends, the server goes on.
 
@@ -50,11 +54,16 @@ def _ranks(f):
     return " · ".join(f"rank{i} {g:.1f}" for i, g in enumerate(f))
 
 class KvGuard:
-    def __init__(self, eng, ctx, output_reserve, floor_gib, world=2, mem="MemAvailable", wait_s=30.0):
+    def __init__(self, eng, ctx, output_reserve, floor_gib, world=2, mem="MemAvailable", wait_s=30.0, pool_full="end"):
         """eng: rank 0's engine module itself (pool queries: not mirrored); the scheduler's mirror makes the calls that
         change state or run collectives (reset, mem_free, mem_reclaim). world: the ranks (mem_free's values). mem: the
         meminfo field mem_free reads (MODEL: server/model.py MEM_FIELD) — its name in the lines, /health and /metrics.
-        wait_s: server.memory_wait_seconds (a request waiting while memory stays below the floor, at most)."""
+        wait_s: server.memory_wait_seconds (a request waiting while memory stays below the floor, at most). pool_full:
+        server.pool_full — "end" (a reply that finds no room to grow ends with "length") or "preempt" (it pauses; when
+        every running reply is paused the newest request is preempted: grow, Scheduler._unblock)."""
+        if pool_full not in ("end", "preempt"):
+            raise ValueError(f'server.pool_full = {pool_full!r}: "end" or "preempt"')
+        self.preempt = pool_full == "preempt"
         self.eng, self.ctx, self.reserve, self.floor = eng, ctx, output_reserve, floor_gib
         self.wait_s = float(wait_s)
         self.mem = mem
@@ -69,6 +78,8 @@ class KvGuard:
         self.cap = lo if self.pool else ctx
         self.low, self.free_gib, self.t_poll, self.t_snap = False, [float("nan")] * world, 0.0, 0.0
         self.full_ends = 0  # replies ended with "length" because the pool was full (/metrics)
+        self.preempts = 0   # server.pool_full preempt: requests preempted (/metrics)
+        self.pauses = 0     # server.pool_full preempt: replies paused for room (/metrics)
         self.throws = 0     # the engine's "KV pool full" (the accounting was wrong; should stay 0)
         self.reclaims = 0   # mem_reclaim calls (/metrics)
         self.refused = 0    # requests ended after waiting memory_wait_seconds below the floor (/metrics)
@@ -89,17 +100,17 @@ class KvGuard:
         return sum(max(0, self.need(x.kv_tok) - self.eng.kv_held(x.slot.i)) for x in sched.running
                    if x.slot is not None and getattr(x, "kv_tok", 0))
 
-    def room(self, sched, need, keep, extra=0, avoid=(), own=()):
+    def room(self, sched, need, keep, extra=0, avoid=(), own=(), spare=None):
         """`need` chunks free beyond the running requests' promises (+ `extra` about to come back): (P146) the
         checkpoints but `avoid` (the placed slot's that go — counted in extra —, the one it restores, a takeover's
         source) and `own`, and the idle slots but `keep` give theirs back, least recently used first; then `own` (the
         placed slot's checkpoints that would stay, in the order given: a long session's own checkpoints can fill the
-        pool) → whether it fits"""
+        pool) → whether it fits. spare: an idle slot whose caches stay (a takeover's idle source)."""
         own = [k for k in own if k not in avoid]
         while self.eng.kv_free() + extra - self.promised(sched) < need:
             c = [(t, 0, k) for k, t in sched.ck_t.items() if k not in avoid and k not in own]
             c += [(s.used + (0 if self.eng.kv_sole(s.i) or s.ck else 1e12), 1, s.i) for s in sched.slots
-                  if s.req is None and s is not keep and (self.eng.kv_held(s.i) > 0 or s.ck)]
+                  if s.req is None and s is not keep and s is not spare and (self.eng.kv_held(s.i) > 0 or s.ck)]
             if not c:
                 while own and own[0] not in sched.ck_of:
                     own.pop(0)
@@ -157,7 +168,7 @@ class KvGuard:
             r.state = "done"
             sched._push(r, [], "error")
             return None
-        T = min(self.cap, L + min(r.max_tokens, self.reserve)) + SLACK
+        T = min(self.cap, L + min(r.max_tokens - r.n_out, self.reserve)) + SLACK  # (n_out: a preempted request's)
         mapped, sole = self.eng.kv_held(s.i), self.eng.kv_sole(s.i)
         go = [k for k, (p, _) in s.ck.items() if src is not None or not keep or p > keep]  # its checkpoints that go
         cks = sum(s.ck[k][1] for k in go)
@@ -178,7 +189,7 @@ class KvGuard:
         top = max((p for p, _ in s.ck.values()), default=None)
         own = sorted((k for k in s.ck if k not in go and k != ck),
                      key=lambda k: (s.ck[k][0] == top, sched.ck_t.get(k, 0.0)))
-        if not self.room(sched, max(0, self.need(T) - held), s, extra, set(go) | {ck}, own):
+        if not self.room(sched, max(0, self.need(T) - held), s, extra, set(go) | {ck}, own, src):
             return False
         r.kv_tok = T
         return True
@@ -186,7 +197,9 @@ class KvGuard:
     def grow(self, sched, items):
         """items: [(request, rows it is about to run)] before a step. A reply about to pass its reservation takes
         another output_reserve tokens' worth (or just what this step needs), or ends with "length" when the pool has
-        nothing left → the requests that go on."""
+        nothing left — server.pool_full preempt: is paused instead (Req.paused; this step runs without it, the next
+        pass asks again; when no running request can go on, Scheduler._unblock preempts the newest) → the requests
+        that go on."""
         if not self.pool:
             return [r for r, _ in items]
         keep = []
@@ -201,14 +214,25 @@ class KvGuard:
                         break
                 if not r.kv_tok:
                     r.kv_tok = old
-                    self.full_ends += 1
-                    qlog.warn("req", f"#{r.id}: the cache memory is full — reply ends at {r.n_out:,} tokens",
-                              key=("kv full", r.id))
-                    sched._push(r, [], "length")
-                    sched._finish(r, "length")
+                    if self.preempt:
+                        if not r.paused:
+                            self.pauses += 1
+                            qlog.warn("req", f"#{r.id}: the cache memory is full — reply paused at {r.n_out:,} tokens "
+                                             "until room frees", key=("kv pause", r.id))
+                        r.paused = True
+                        continue
+                    self.end_full(sched, r)
                     continue
+            r.paused = False
             keep.append(r)
         return keep
+
+    def end_full(self, sched, r):
+        """a running reply the pool has no room for ends with "length\""""
+        self.full_ends += 1
+        qlog.warn("req", f"#{r.id}: the cache memory is full — reply ends at {r.n_out:,} tokens", key=("kv full", r.id))
+        sched._push(r, [], "length")
+        sched._finish(r, "length")
 
     def call(self, sched, fn, *a):
         """fn(*a); the engine's "KV pool full" (thrown before the call changed anything, on every rank) ends that slot's
@@ -256,7 +280,8 @@ class KvGuard:
         self.t_snap = now
         self.snap = {"total": self.total, "free": self.eng.kv_free() if self.pool else 0,
                      "promised": self.promised(sched) if self.pool else 0, "mem": list(self.free_gib), "low": self.low,
-                     "full_ends": self.full_ends, "throws": self.throws, "reclaims": self.reclaims,
+                     "full_ends": self.full_ends, "preempts": self.preempts, "pauses": self.pauses,
+                     "throws": self.throws, "reclaims": self.reclaims,
                      "refused": self.refused}
 
     def reclaim(self, sched, f, now):
@@ -294,6 +319,13 @@ class KvGuard:
         for r in list(sched.waiting):
             if r.t_low is None:
                 r.t_low = now
+            elif now - r.t_low >= self.wait_s and r.n_out:  # (preempted, server.pool_full: its stream is open — it
+                sched.waiting.remove(r)                       # ends as a full pool ended a reply before)
+                self.full_ends += 1
+                r.state = "done"
+                qlog.warn("req", f"#{r.id}: preempted and not placed again after {now - r.t_low:.1f} s below the "
+                                 f"floor — reply ends at {r.n_out:,} tokens", key=("kv full", r.id))
+                sched._push(r, [], "length")
             elif now - r.t_low >= self.wait_s:
                 w, below = now - r.t_low, " · ".join(f"rank{i} {g:.1f}" for i, g in enumerate(self.free_gib)
                                                      if g < self.floor)
@@ -329,6 +361,9 @@ class KvGuard:
                      ("gauge", names.METRIC + "kv_pool_chunks_promised", s.get("promised", 0)),
                      ("counter", names.METRIC + "kv_pool_full_ends_total", s.get("full_ends", 0)),
                      ("counter", names.METRIC + "kv_pool_full_throws_total", s.get("throws", 0))]
+            if self.preempt:  # server.pool_full preempt
+                rows += [("counter", names.METRIC + "kv_pool_preemptions_total", s.get("preempts", 0)),
+                         ("counter", names.METRIC + "kv_pool_pauses_total", s.get("pauses", 0))]
         txt = "".join(f"# TYPE {n.removesuffix('_total')} {t}\n{n} {v}\n" for t, n, v in rows)
         for i, g in enumerate(s.get("mem", self.free_gib)):
             txt += f'{names.METRIC}mem_{self.mem_key}_gib{{rank="{i}"}} {g:.3f}\n'

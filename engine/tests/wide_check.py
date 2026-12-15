@@ -85,7 +85,7 @@ for s in (0, 1):
     E.reset(s)
     for c0 in range(0, a.ctx, CH):
         c1 = min(c0 + CH, a.ctx)
-        E.step(iface.DECODE, T[c0:c1], list(range(c0, c1)), [s], [0, c1 - c0], False)
+        E.fill(iface.PROMPT, T[c0:c1], list(range(c0, c1)), [s], [0, c1 - c0], [])  # (prefill kernels, as served)
 say(f"[wide] two slots prefilled to {a.ctx:,} · {time.time() - t0:.0f} s")
 P = a.ctx
 wide = E.step(iface.DECODE, T[P:P + a.rows], list(range(P, P + a.rows)), [0], [0, a.rows], True).cpu()
@@ -94,3 +94,4 @@ bad = [i for i in range(a.rows)
 say(f"[wide] {a.rows}-row step at {P:,} vs one-row steps: " + (f"bitwise equal {a.rows}/{a.rows}" if not bad else
     f"DIFFER at rows {bad[:12]} ({len(bad)}/{a.rows})"))
 E.close()
+sys.exit(0 if not bad else 1)

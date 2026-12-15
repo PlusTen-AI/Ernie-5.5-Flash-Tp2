@@ -139,5 +139,9 @@ collectives (q of all heads, the partials) and a merge — measured with those a
   (`[server] prefill_gather_ms`, 30): while the HTTP front is still making the prompt of a request that came in, no
   prompt's first read starts — at most 30 ms after the first waiting prompt came — so a burst's first prompt is not
   read alone with the others behind it, and a packed last step's first drafts come from one draft pass (`spec_draft`)
-  instead of one each; only the calls change.
+  instead of one each; on an idle server a prompt's first read also waits until 40 ms after it came
+  (`[server] prefill_gather_idle_ms`). Prompts that need several chunks are read fewest rows left first, one that has
+  waited while 4 chunks of others' rows were read going first (`[server] prefill_shortest`), and while others decode a
+  prompt is read in pieces of 4,096 rows with one round after each (`[server] decode_chunk`, `decode_rounds`); only the
+  calls and their order change.
 

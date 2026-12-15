@@ -33,16 +33,16 @@ ap.add_argument("--stages", default="pre,attn_fused,post", help="--prefill: the 
 ap.add_argument("--shapes", default="", help="--prefill: subset, e.g. 1024@0,4096@16384")
 ap.add_argument("--lanes", action="store_true", help="--prefill: also the model.cc lane convention (4 × 1024 rows) with the patches")
 ap.add_argument("--long", action="store_true",
-                help="P2011 / P2012: attn_fused, --rows rows of one sequence at --positions, current vs patch (--long-patch: "
+                help="P2012: attn_fused, --rows rows of one sequence at --positions, current vs patch (--long-patch: "
                      "the patch switched; current = every other patch at its default): o / zp bitwise, ms (CUDA events, "
                      "median, current / patch interleaved), TFLOPS vs the bf16 MMA floor; then a mixed-sequence call and 4 "
                      "lanes (model.cc convention) at 262144 bitwise")
 ap.add_argument("--long-patch", default="hca_attn_long2",
-                help="--long: the patch compared (hca_attn_long: P2011 vs P2007)")
+                help="--long: the patch compared (P2011 hca_attn_long retired 12-14: P2012 takes its rows)")
 ap.add_argument("--positions", default="0,16384,131072,524288,1040000")
 ap.add_argument("--rows", type=int, default=2048)
-ap.add_argument("--G", type=int, default=0, help="--long: P2011 chunks per work item (0: the default)")
-ap.add_argument("--minch", type=int, default=0, help="--long: P2011 from rows of this many chunks (0: the default)")
+ap.add_argument("--G", type=int, default=0, help="--long: P2012 chunks per work item (0: the default)")
+ap.add_argument("--minch", type=int, default=0, help="--long: P2012 from rows of this many chunks (0: the default)")
 ap.add_argument("--no-extra", action="store_true", help="--long: skip the mixed / lanes checks")
 a = ap.parse_args()
 m = ext.load("hca", ["src/kernels/attn/hca.cu", "src/model/patches.cc"])
@@ -374,12 +374,10 @@ PEAK = 94e12  # bf16 MMA, GB10
 
 
 def long_check():
-    """--long-patch (P2012 / P2011) against the current default without it on attn_fused: o and zp bit for bit, ms per
-    call, TFLOPS"""
+    """--long-patch (P2012) against the current default without it on attn_fused: o and zp bit for bit, ms per call,
+    TFLOPS"""
     m.long_tune(a.G, a.minch)
     LP = a.long_patch
-    if LP == "hca_attn_long":  # P2012 (default, ≥ 5 chunks) would take both sides
-        m.patch("hca_attn_long2", False)
     good = True
     for p0 in [int(x) for x in a.positions.split(",")]:
         c = Case(f"attn_fused {a.rows} rows at {p0}", [(0, p0, a.rows)], seed=5)
@@ -430,7 +428,7 @@ def long_check():
         m.patch(LP, True)
         good &= lanes_modelcc(262144, 4096, lane=1024)  # 9 chunks: the long-context kernel
     setp(True)
-    m.patch(LP, True), m.patch("hca_attn_long2", True)
+    m.patch(LP, True)
     return good
 
 

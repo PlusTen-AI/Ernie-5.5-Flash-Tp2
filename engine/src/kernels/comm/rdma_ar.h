@@ -21,10 +21,13 @@
 // Rails: env XX_RDMA_HCA, else NCCL_IB_HCA (comma list, same rail order on both ranks, e.g. head "roceP2p1s0f0,
 // rocep1s0f0" ↔ worker "roceP2p1s0f1,rocep1s0f1"); port 1; RoCE v2 IPv4 GID found per HCA (XX_RDMA_GID_INDEX overrides).
 // Proxy CPU: the highest-capacity CPU allowed (XX_RDMA_CPU=n to choose, -1 = unpinned). XX_RDMA_TIMEOUT_S=s makes a
-// GPU wait longer than s seconds trap instead of hanging (default 0 = wait forever, like NCCL). Tuning (defaults are
-// the measured best): XX_RDMA_LL_MAX (bytes, 16384), XX_RDMA_CHUNK_KB (1024), XX_RDMA_COPY_BLOCKS (2),
-// XX_RDMA_ADD_BLOCKS (4), XX_RDMA_AHEAD (copy groups ahead of the adds, 1), XX_RDMA_AG_LL_MAX (bytes, all-gathers,
-// P120's plan: 8192, off 16384), XX_RDMA_AG_FUSED_KB (all-gathers up to this size in one kernel, 16384).
+// GPU wait longer than s seconds trap instead of hanging (default 0 = wait forever, like NCCL); the stream waits of
+// P131 and P707's puts cannot time out on the GPU, so the proxy watches the peer's flags of the last call it posted
+// (and P707's rendezvous) and stops the process past the limit — the same paths run. The bootstrap connection (QP exchange, P707's region exchanges) sends with MSG_NOSIGNAL and has
+// XX_BOOT_TIMEOUT_S (900 s) a send / receive. Tuning (defaults are the measured best): XX_RDMA_LL_MAX (bytes,
+// P120's plan: 8192, off 16384), XX_RDMA_CHUNK_KB (1024), XX_RDMA_COPY_BLOCKS (2), XX_RDMA_ADD_BLOCKS (4),
+// XX_RDMA_AHEAD (copy groups ahead of the adds, 1), XX_RDMA_AG_LL_MAX (bytes, all-gathers, P120's plan: 8192, off
+// 16384), XX_RDMA_AG_FUSED_KB (all-gathers up to this size in one kernel, 16384).
 // Memory: pinned host 4 × max_elems × 2 B + 4 MiB (LL lines, flags, doorbells), registered on every rail; calls with
 // n > max_elems are split into several calls of ≤ max_elems. Device: 1 KiB of counters.
 //
@@ -86,7 +89,8 @@ namespace PLUS_NS {
 
 class RdmaAR final : public Transport {  // "pair": world 2 (core/transport.h)
  public:
-  // TCP bootstrap only for the QP exchange: rank 0 listens on head_ip:port, rank 1 connects (retries for 300 s).
+  // TCP bootstrap for the QP exchange (kept open for P707's region exchanges): rank 0 listens on head_ip:port, rank 1
+  // connects (retries for 300 s; it starts right after the NCCL init, so both ranks are up).
   RdmaAR(int rank, const std::string& head_ip, int port, size_t max_elems);
   ~RdmaAR();  // call after the GPU work that uses it has finished
   RdmaAR(const RdmaAR&) = delete;

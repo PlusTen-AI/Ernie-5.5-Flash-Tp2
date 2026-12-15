@@ -8,24 +8,20 @@
 // (earlier chunks through a per-CTA workspace slot, in chunk order), q prep and VHA partial as P2000 / P2201. Schedule:
 //   · persistent CTAs over rows; per row the K tiles are gathered and dequantized ONCE into shared memory (bf16) and
 //     serve both Q·Kᵀ (A operand) and P·V (B operand) — P2000 converts every K fragment in registers and again V;
-//   · two groups of 4 score warps (group b: tiles j ≡ b mod 2; warp: heads 8w … 8w+7 with q's fragments in registers ×
-//     the tile's 32 keys, two k-chains) handing the running max / sum to each other, so one group's softmax runs
-//     beside the other's Q·Kᵀ; 8 P·V warps (dims 64v …) run tile j's P·V beside tile j+1's scores and dequantize tile
+//   · 4 score warps (warp: heads 8w … 8w+7 with q's fragments in registers × the tile's 32 keys, two k-chains) over
+//     the tiles in order; 8 P·V warps (dims 64v …) run tile j's P·V beside tile j+1's scores and dequantize tile
 //     j+2 into the buffer tile j used (its loads one tile ahead); named barriers only inside a row;
 //   · o and zp leave by bulk copies from shared memory (TMA), drained while the CTA runs its next row.
 #pragma once
 
-#ifndef P070_GROUPS
-#define P070_GROUPS 1
-#endif
 namespace e55 {
 namespace p070 {
 
 constexpr int kLH = 32, kD = kHeadDim, kCh = 256, kKT = 32, TPC = kCh / kKT;
 constexpr int kKS = kD + 8;  // K tile / staging row, bf16 (1040 B: conflict-free ldmatrix)
-constexpr int kGrp = P070_GROUPS, kSW = 4 * kGrp, kVW = 8, kTh = 32 * (kSW + kVW);  // score groups, warps, threads
+constexpr int kSW = 4, kVW = 8, kTh = 32 * (kSW + kVW);  // score warps, P·V warps, threads
 constexpr int kRB = kKvRowBytes;
-enum { kBarP = 1, kBarK = 3, kBarV = 5, kBarM = 6, kBarL = 8, kBarA = 10, kBarB = 11 };
+enum { kBarP = 1, kBarK = 3, kBarV = 5, kBarA = 10, kBarB = 11 };
 
 struct Smem {
   bf16 k[2][kKT][kKS];  // K tiles; k[1] stages q at a row's start, k[0] holds the merged output at its end
@@ -184,10 +180,10 @@ __global__ void __launch_bounds__(kTh, 1)
 
     if (sw) {
       // ======== score warps ========
-      const int grp = warp >> 2, hw = 8 * (warp & 3), h0 = hw + 2 * t;
-      for (int j = grp; j < ntile; j += kGrp) {
+      const int hw = 8 * (warp & 3), h0 = hw + 2 * t;
+      for (int j = 0; j < ntile; j++) {
         const int b = j & 1, k0 = j * kKT;
-        const bool first = j % TPC == 0, lastt = j % TPC == TPC - 1 || j == ntile - 1, more = j + 1 < ntile;
+        const bool first = j % TPC == 0, lastt = j % TPC == TPC - 1 || j == ntile - 1;
         if (j > 0) bar_sync(kBarK + b, 32 * (kVW + 4));
         float sacc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
         {
@@ -214,13 +210,11 @@ __global__ void __launch_bounds__(kTh, 1)
 #pragma unroll
         for (int off = 4; off < 32; off <<= 1)
           ta = fmaxf(ta, __shfl_xor_sync(0xffffffffu, ta, off)), tb = fmaxf(tb, __shfl_xor_sync(0xffffffffu, tb, off));
-        if (kGrp == 2 && j > 0) bar_sync(kBarM + (b ^ 1), 32 * kSW);  // the running max after tile j−1 (other group)
         const float moa = first ? -INFINITY : S.m[h0], mob = first ? -INFINITY : S.m[h0 + 1];
         const float mxa = fmaxf(moa, ta), mxb = fmaxf(mob, tb);
         __syncwarp();
         if (g == 0) S.m[h0] = mxa, S.m[h0 + 1] = mxb;
         __syncwarp();
-        if (kGrp == 2 && more) bar_arrive(kBarM + b, 32 * kSW);
 #pragma unroll
         for (int m = 0; m < 2; m++)
 #pragma unroll
@@ -238,7 +232,6 @@ __global__ void __launch_bounds__(kTh, 1)
 #pragma unroll
           for (int jj = 0; jj < kKT; jj++) sum += S.e[b][h][jj];
         }
-        if (kGrp == 2 && j > 0) bar_sync(kBarL + (b ^ 1), 32 * kSW);  // the running sum after tile j−1
         const bool early = lastt && j / TPC + 1 < nch;     // the end of a chunk before the row's last: partial → ws
         float* w = wsl + (size_t)(j / TPC) * CS;
         if (lane < 8) {
@@ -249,7 +242,6 @@ __global__ void __launch_bounds__(kTh, 1)
         }
         if (early && g == 0) w[h0] = mxa, w[h0 + 1] = mxb;
         __syncwarp();
-        if (kGrp == 2 && more) bar_arrive(kBarL + b, 32 * kSW);
         bar_arrive(kBarP + b, 32 * (kVW + 4));
       }
       // ---- merge with the sink, in chunk order (k_merge / P2000): the coefficients

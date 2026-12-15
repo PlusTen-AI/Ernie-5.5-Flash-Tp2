@@ -130,7 +130,6 @@ class Comm {
   int all_gather_rows_async(const AgPiece* p, int np, int M, cudaStream_t s);  // (RDMA: rdma_ar's bg path)
   int exchange_rows_async(const AgPiece* p, int np, int M, cudaStream_t s);    // P710
   int all_to_all_async(const A2aPiece* p, int np, int M, cudaStream_t s);     // (bg: few CTAs beside compute)
-  int all_reduce_add_norm_async(const ArNorm& a, cudaStream_t s);             // a.part not null
   // P707 (above)
   void* zc_alloc(size_t bytes);
   bool zc_ok(const ZcPut* p, int np) const;

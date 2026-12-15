@@ -58,7 +58,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.4.21** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.4.22** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves the [`ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) checkpoint (`de3ffd3e`)
 at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. The weights
 run as Baidu ships them: block FP8 linears and MXFP4 routed experts (W4A8), FP8 KV caches, an FP4 indexer. Rank 0
@@ -147,11 +147,14 @@ Decode depends on how predictable the text is (accepted = drafts the model kept)
 | 512K | 209.2 s | 2,506 |
 | 990K | **522.7 s** | **1,894** |
 
-- A prompt is read in 8,192-row chunks (2.1 s each at the start of a prompt); prompts that arrive together take turns, one chunk each (the one served longest ago first),
-  and the others whose rest fits in the chunk are read in the same call (`server.prefill_pack`: their fills in one call,
-  their last rows in one step, each prompt's bits as alone; `server.prefill_gather_ms`: a burst's first prompt waits up
-  to 30 ms for the others still being tokenized instead of being read alone); requests that are decoding run a round
-  between chunks.
+- A prompt is read in 8,192-row chunks (2.1 s each at the start of a prompt); prompts that arrive together are read
+  fewest rows left first, one that has waited while 4 chunks of others' rows were read going first
+  (`server.prefill_shortest`), and the others whose rest fits in the chunk are read in the same call
+  (`server.prefill_pack`: their fills in one call, their last rows in one step, each prompt's bits as alone;
+  `server.prefill_gather_ms`: a burst's first prompt waits up to 30 ms for the others still being tokenized instead of
+  being read alone; `server.prefill_gather_idle_ms`: on an idle server a prompt's first read waits until 40 ms after it
+  came); while requests are decoding, a prompt is read in pieces of 4,096 rows with a round after each
+  (`server.decode_chunk`, `decode_rounds`).
   Four cold 128K prompts at once read at 3,281 tok/s in total.
 - A conversation that continues at 1M tokens (+8,028 new tokens, 99% reused) gets its first token in 9.0 s (0.5.0: 10.8 s).
 - Copy drafts: a 1,591-token file rewritten with one edit goes from 92.9 to 311 tok/s (5.4 to 39 tokens a round),
@@ -252,8 +255,10 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 15: computed from the start at 12 (same free memory before the pool; measured 2026-12-02, engine 0.7.0)
 
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
-  running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
-  `finish_reason: length` only when the pool is full. A prompt no pool could hold gets a 400.
+  running requests' reservations; otherwise it waits. A longer reply takes more as it goes; when the pool is full it
+  pauses, and when no running reply can go on the request placed last is preempted — its caches given back, read
+  again from its prompt and reply so far when room frees, its stream going on with the same tokens; only a reply
+  running alone ends with `finish_reason: length` (`server.pool_full`). A prompt no pool could hold gets a 400.
 - **Prefix checkpoints**: before every prompt's last row, at the start of its last message, 1,024 tokens before its
   end and every 8,192 prefill tokens, what cannot step back (HCA window rings, the open compressor group, the draft's
   context rows) is kept in the pool — 32 checkpoints all slots share, least recently used first out. A prompt that
@@ -280,12 +285,15 @@ defaults and its own settings; put only what differs in `serve.local.toml`
 | `server.served_name` | `baidu/ERNIE-5.5-Flash` | The model name in the API |
 | `server.slots` | `4` | Requests served at the same time (1 … 16) |
 | `server.context`, `server.max_tokens` | `1048576`, `131072` | Tokens a request at most; reply tokens of a request that sends no `max_tokens` |
-| `server.decode_chunk` | `0` | Prompt rows a prefill step reads while others decode (0 = the whole chunk; ≥ 512: smoother streams, slower prompt) |
+| `server.decode_chunk`, `decode_rounds` | `4096`, `1` | Prompt rows a prefill step reads while others decode (0 = the whole chunk; ≥ 512: smoother streams, slower prompt), and decode rounds between two such steps |
 | `server.memory_free_gib`, `server.kv_pool_gib` | `12`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
 | `server.checkpoints`, `server.checkpoint_every` | `32`, `8192` | Prefix checkpoints all slots share (least recently used go first), and how often a prefill takes one at a chunk end |
 | `server.checkpoint_inside` | `true` | A planned checkpoint inside a prefill step is saved by the engine inside that step (at a multiple of 128) instead of ending the step there: the same checkpoint, one step fewer a prompt |
 | `server.prefill_pack` | `true` | Prompts being read together share prefill calls: their fills in one call, their last rows in one step; each prompt's bits as alone |
 | `server.prefill_gather_ms` | `30` | Prompts arriving together are read together: while a request that came in is still being tokenized, the first waiting prompt's read waits for it, at most this many ms (0 = off); their first drafts in one pass. A lone request does not wait; the same output |
+| `server.prefill_gather_idle_ms` | `40` | On an idle server (nothing decoding) a new prompt's first read waits until this many ms after it came, so a burst whose requests arrive tens of ms apart is read together; a lone request on an idle server waits this long (0 = off); the same output |
+| `server.prefill_shortest` | `4` | Prompts that need several chunks are read fewest rows left first; one that has waited while this many chunks of others' rows were read goes first (0 = they take turns, a chunk each); the same output |
+| `server.pool_full` | `preempt` | A reply that grows past its reservation while the pool is full pauses, and the request placed last is preempted and read again (the same tokens); `end` = it ends with `finish_reason: length` |
 | `decode.draft`, `decode.drafts` | `true`, `7` | DSpark, and draft tokens a round, 1 … 15 (`false`: plain decoding, the draft not loaded); were `decode.dspark`, `decode.block` |
 | `decode.verify` | `cost` | How many drafts a round verifies: by the measured round cost, or `gate` (confidence ≥ `decode.gate`) |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `64`, `8` | Copy drafts for a request decoding alone |
@@ -321,7 +329,7 @@ looks like a special token is encoded as text, so only the template's own marker
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 114 numbered patches, one line each, 108 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 107 numbered patches, one line each, 101 on by
 default. Numbers are one list across the plus engines (common 1–999, formats 1000s, blocks 2000s, drafters 3000s,
 model-only 4000s); each renumbered line of patches.def ends with its earlier number (was P…). The base implementation
 always stays; a patch adds a variant and has an off switch. A patch that changes arithmetic must be bitwise equal to
@@ -346,8 +354,8 @@ decode, verify and draft steps keep their bits, and a step's kind, not its size,
 | 2000–2014 | HCA and DSA attention: tensor-core and warp-specialized kernels for decode and prefill, W_UK / W_UV, long-context HCA; P2014 runs prefill HCA attention as one online softmax over a row's keys (the prefill rule) |
 | 2100–2107 | The DSA indexer select: decode, prefill, wide and long-context rows, verify steps of 17 … 64 rows, selection records |
 | 2200–2204 | The HCA compressor and VHA, the HCA chain in three launches |
-| 2400–2406 | mHC kernels for decode, verify (up to 64 rows) and prefill |
-| 2600, 2700–2705 | MoE W4A8: fast routing, decode and prefill kernels, combine in the down epilogue, the decode MoE as one persistent launch (up to 64 rows) |
+| 2401–2406 | mHC kernels for decode, verify (up to 64 rows) and prefill |
+| 2600, 2703–2705 | MoE W4A8: fast routing, the prefill kernels with the combine in the down epilogue, the decode / verify MoE as one persistent launch (up to 64 rows) |
 | 3100–3106 | DSpark draft: Markov weights as a low-precision copy, draft attention and chain, the sampled draft pass, draft q rows in place |
 | 4101–4102 | Prefill DSA under the position split: the next lane's selection ahead; the last layer of a prompt chunk in full only for the rows read after it (the logit rows and DSpark's context rows; the others write their KV only) |
 

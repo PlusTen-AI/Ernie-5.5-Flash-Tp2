@@ -560,6 +560,12 @@ __global__ void k_put(const int* __restrict__ tok, const float* __restrict__ pro
   float4* d = reinterpret_cast<float4*>(qs + (size_t(seq[b].slot) * nd + i) * V);
   for (int v = blockIdx.x * blockDim.x + threadIdx.x; v < V / 4; v += gridDim.x * blockDim.x) d[v] = s[v];
 }
+template <bool PDL>
+__global__ void k_put_qp(const float* __restrict__ prob, int B, int i, int nd, float* qp) {
+  if constexpr (PDL) p380::enter();
+  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b < B) qp[b * nd + i] = prob[b];
+}
 // one warp a (sequence, draft): fp32 dot of [H row ; mem row] with w, lane-strided chains, xor tree
 template <bool PDL>
 __global__ void k_conf(const bf16* __restrict__ H, int block, int row0, const bf16* __restrict__ mem, int B, int nd,
@@ -675,6 +681,9 @@ void qrows(const bf16* full, int B, int V, int vreal, float* out, cudaStream_t s
 void put(const int* tok, const float* prob, int B, int i, int nd, int* prev, int* drafts, float* qp, const float* rows,
          int V, const Seq* seq, const float* temp, float* qs, cudaStream_t s, bool pdl) {
   DSK_GO(k_put, dim3(64, B), dim3(256), 0, s, pdl, tok, prob, i, nd, prev, drafts, qp, rows, V, seq, temp, qs);
+}
+void put_qp(const float* prob, int B, int i, int nd, float* qp, cudaStream_t s, bool pdl) {
+  DSK_GO(k_put_qp, dim3(cdiv(B, 64)), dim3(64), 0, s, pdl, prob, B, i, nd, qp);
 }
 void confidence(const bf16* H, int block, int row0, const bf16* mem, int B, int nd, int hidden, int r, const float* w,
                 const float* bias, float* conf, cudaStream_t s, bool pdl) {

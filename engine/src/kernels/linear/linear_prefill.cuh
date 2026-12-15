@@ -175,7 +175,7 @@ __global__ void __launch_bounds__(WN * WM * 32, 1) kernel(Args a) {
 // partials meet in shared memory and are summed v = P0, v += P1, … (the decode cluster's order). One k32 block of every
 // split per stage; S is a runtime value (warps = 2·S, BN = 64 weight rows, BM = 64 activation rows).
 namespace sp {
-constexpr int WN = 2, BN = 64, BM = 64, TILES = 4, PF = BN + 4, kSmemMax = 101376;
+constexpr int WN = 2, BN = 64, BM = 64, TILES = 4, PF = BN + 4, kSmemMax = kSmemBlock;
 template <int FMT> constexpr int stage_bytes(int S) { return S * (TILES * (Fmt<FMT>::TB + Fmt<FMT>::SB) + BM * 64); }
 template <int FMT> int stages(int S) {
   const int st = stage_bytes<FMT>(S), ep = S * BM * PF * 4;

@@ -245,6 +245,40 @@ __global__ void __launch_bounds__(128) k_idx_prep(const bf16* __restrict__ kw, c
   }
 }
 
+// the indexer logits of one tile of 64 keys — k_idx_logits' and k_dsa_cand's one code (bit for bit the same chains):
+// warp w = heads 16w … 16w+15 over the expanded e2m1 tiles in shared memory (query sq / sqs, keys sk / sks), the
+// k32 MMA chain over 4 steps, relu · weight (w0 / w1: heads h0 + g / + 8), the butterfly over g → part[w][key]
+__device__ __forceinline__ void idx_heads(const uint8_t (*sq)[128 + 16], const uint8_t (*sk)[128 + 16],
+                                          const uint8_t (*sqs)[4], const uint8_t (*sks)[4], float w0, float w1,
+                                          float (*part)[64]) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, h0 = 16 * warp;
+  float acc[8][4];
+#pragma unroll
+  for (int nt = 0; nt < 8; nt++) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
+#pragma unroll
+  for (int kk = 0; kk < 4; kk++) {
+    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sq[h0 + g][32 * kk + 4 * t]);
+    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sq[h0 + g + 8][32 * kk + 4 * t]);
+    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sq[h0 + g][32 * kk + 16 + 4 * t]);
+    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sq[h0 + g + 8][32 * kk + 16 + 4 * t]);
+    const uint32_t sfa = sqs[h0 + g + 8 * (lane & 1)][kk];
+#pragma unroll
+    for (int nt = 0; nt < 8; nt++) {
+      const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sk[8 * nt + g][32 * kk + 4 * t]);
+      const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sk[8 * nt + g][32 * kk + 16 + 4 * t]);
+      gk::mma_e2m1_e2m1(acc[nt], a0, a1, a2, a3, b0, b1, sfa, sks[8 * nt + g][kk]);
+    }
+  }
+#pragma unroll
+  for (int nt = 0; nt < 8; nt++) {
+    float s0 = fmaxf(acc[nt][0], 0.f) * w0 + fmaxf(acc[nt][2], 0.f) * w1;  // key 2t
+    float s1 = fmaxf(acc[nt][1], 0.f) * w0 + fmaxf(acc[nt][3], 0.f) * w1;  // key 2t+1
+#pragma unroll
+    for (int off = 4; off < 32; off <<= 1) s0 += __shfl_xor_sync(0xffffffffu, s0, off), s1 += __shfl_xor_sync(0xffffffffu, s1, off);
+    if (g == 0) part[warp][8 * nt + 2 * t] = s0, part[warp][8 * nt + 2 * t + 1] = s1;
+  }
+}
+
 // logits of rows [row0, row0 + n) over candidate key chunks of 64: grid (n, chunks), 4 warps = 4 × 16 heads
 __global__ void __launch_bounds__(128) k_idx_logits(const uint8_t* __restrict__ qf4, const uint8_t* __restrict__ qs,
                                                     const float* __restrict__ wts, const RowMeta* __restrict__ meta,
@@ -258,7 +292,7 @@ __global__ void __launch_bounds__(128) k_idx_logits(const uint8_t* __restrict__ 
   __shared__ __align__(16) uint8_t sk[64][128 + 16];
   __shared__ uint8_t sqs[64][4], sks[64][4];
   __shared__ float part[4][64];
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int tid = threadIdx.x, warp = tid >> 5, g = (tid & 31) >> 2;
   for (int i = tid; i < 64 * 32; i += 128) {  // 64 rows × 32 words of 4 codes
     const int h = i >> 5, wd = i & 31;
     const uint16_t qv = *reinterpret_cast<const uint16_t*>(qf4 + ((size_t)r * 64 + h) * 64 + 2 * wd);
@@ -274,33 +308,8 @@ __global__ void __launch_bounds__(128) k_idx_logits(const uint8_t* __restrict__ 
     sks[h][j] = tk < ncand ? c.idx[((size_t)mt.slot * c.ctx + tk) * kIR + 64 + j] : 127;
   }
   __syncthreads();
-  float acc[8][4];
-#pragma unroll
-  for (int nt = 0; nt < 8; nt++) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
   const int h0 = 16 * warp;
-#pragma unroll
-  for (int kk = 0; kk < 4; kk++) {
-    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sq[h0 + g][32 * kk + 4 * t]);
-    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sq[h0 + g + 8][32 * kk + 4 * t]);
-    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sq[h0 + g][32 * kk + 16 + 4 * t]);
-    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sq[h0 + g + 8][32 * kk + 16 + 4 * t]);
-    const uint32_t sfa = sqs[h0 + g + 8 * (lane & 1)][kk];
-#pragma unroll
-    for (int nt = 0; nt < 8; nt++) {
-      const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sk[8 * nt + g][32 * kk + 4 * t]);
-      const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sk[8 * nt + g][32 * kk + 16 + 4 * t]);
-      gk::mma_e2m1_e2m1(acc[nt], a0, a1, a2, a3, b0, b1, sfa, sks[8 * nt + g][kk]);
-    }
-  }
-  const float w0 = wts[(size_t)r * 64 + h0 + g], w1 = wts[(size_t)r * 64 + h0 + g + 8];
-#pragma unroll
-  for (int nt = 0; nt < 8; nt++) {
-    float s0 = fmaxf(acc[nt][0], 0.f) * w0 + fmaxf(acc[nt][2], 0.f) * w1;  // key 2t
-    float s1 = fmaxf(acc[nt][1], 0.f) * w0 + fmaxf(acc[nt][3], 0.f) * w1;  // key 2t+1
-#pragma unroll
-    for (int off = 4; off < 32; off <<= 1) s0 += __shfl_xor_sync(0xffffffffu, s0, off), s1 += __shfl_xor_sync(0xffffffffu, s1, off);
-    if (g == 0) part[warp][8 * nt + 2 * t] = s0, part[warp][8 * nt + 2 * t + 1] = s1;
-  }
+  idx_heads(sq, sk, sqs, sks, wts[(size_t)r * 64 + h0 + g], wts[(size_t)r * 64 + h0 + g + 8], part);
   __syncthreads();
   if (tid < 64 && t0 + tid < ncand)
     lg[(size_t)blockIdx.x * ldl + t0 + tid] = ((part[0][tid] + part[1][tid]) + part[2][tid]) + part[3][tid];
@@ -407,7 +416,7 @@ __global__ void __launch_bounds__(128) k_dsa_cand(const uint8_t* __restrict__ qf
   __shared__ uint8_t sqs[64][4], sks[64][4];
   __shared__ float part[4][64];
   __shared__ int key[64];
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int tid = threadIdx.x, warp = tid >> 5, g = (tid & 31) >> 2;
   for (int i = tid; i < 64 * 32; i += 128) {  // the query: 64 heads × 32 words of 4 codes
     const int h = i >> 5, wd = i & 31;
     *reinterpret_cast<uint32_t*>(&sq[h][4 * wd]) =
@@ -433,31 +442,7 @@ __global__ void __launch_bounds__(128) k_dsa_cand(const uint8_t* __restrict__ qf
       sks[h][j] = key[h] >= 0 ? kb[(size_t)key[h] * kIR + 64 + j] : 127;
     }
     __syncthreads();
-    float acc[8][4];
-#pragma unroll
-    for (int nt = 0; nt < 8; nt++) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
-#pragma unroll
-    for (int kk = 0; kk < 4; kk++) {
-      const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sq[h0 + g][32 * kk + 4 * t]);
-      const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sq[h0 + g + 8][32 * kk + 4 * t]);
-      const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sq[h0 + g][32 * kk + 16 + 4 * t]);
-      const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sq[h0 + g + 8][32 * kk + 16 + 4 * t]);
-      const uint32_t sfa = sqs[h0 + g + 8 * (lane & 1)][kk];
-#pragma unroll
-      for (int nt = 0; nt < 8; nt++) {
-        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sk[8 * nt + g][32 * kk + 4 * t]);
-        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sk[8 * nt + g][32 * kk + 16 + 4 * t]);
-        gk::mma_e2m1_e2m1(acc[nt], a0, a1, a2, a3, b0, b1, sfa, sks[8 * nt + g][kk]);
-      }
-    }
-#pragma unroll
-    for (int nt = 0; nt < 8; nt++) {
-      float s0 = fmaxf(acc[nt][0], 0.f) * w0 + fmaxf(acc[nt][2], 0.f) * w1;  // key 2t
-      float s1 = fmaxf(acc[nt][1], 0.f) * w0 + fmaxf(acc[nt][3], 0.f) * w1;  // key 2t+1
-#pragma unroll
-      for (int off = 4; off < 32; off <<= 1) s0 += __shfl_xor_sync(0xffffffffu, s0, off), s1 += __shfl_xor_sync(0xffffffffu, s1, off);
-      if (g == 0) part[warp][8 * nt + 2 * t] = s0, part[warp][8 * nt + 2 * t + 1] = s1;
-    }
+    idx_heads(sq, sk, sqs, sks, w0, w1, part);
     __syncthreads();
     if (tid < 64 && key[tid] >= 0)
       cand[((size_t)r * 2 + c.rank) * kIdxTop + t0 + tid] =
@@ -720,7 +705,6 @@ __global__ void k_vha_gate(const bf16* __restrict__ o, const float* __restrict__
 #include "kernels/attn/p046_select.cuh"  // P2100 dsa_select_fast
 #include "kernels/attn/p047_vha.cuh"     // P2203 dsa_vha_fast
 #include "kernels/attn/p048_bmm.cuh"     // P2003 dsa_bmm_dec
-#include "kernels/attn/p071_dsa_ws.cuh"   // P2005 dsa_attn_ws
 #include "kernels/attn/p073_bmm_f8.cuh"   // P2006 dsa_bmm_f8
 #include "kernels/attn/p091_select_pf.cuh"  // P2101 dsa_select_pf
 #include "kernels/attn/p092_attn_pf.cuh"    // P2008 dsa_attn_pf
@@ -819,12 +803,6 @@ void dsa_attn(const bf16* q576, const int* list, const int* cnt, const RowMeta* 
     if (!nsm) CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0));
     if (p092::wanted(M, max_keys, nsm))
       return p092::run(q576, list, cnt, meta, c, sink, M, max_keys, olat, ws, ws_bytes, s, P);
-  }
-  if (patch::on(patch::dsa_attn_ws)) {
-    static int nsm = 0;
-    if (!nsm) CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0));
-    if (p071::wanted(M, max_keys, nsm))
-      return p071::run(q576, list, cnt, meta, c, sink, M, max_keys, olat, ws, ws_bytes, s, P);
   }
   if (patch::on(patch::dsa_attn_fast))
     return p045::run(q576, list, cnt, meta, c, sink, M, max_keys, olat, ws, ws_bytes, s, P);

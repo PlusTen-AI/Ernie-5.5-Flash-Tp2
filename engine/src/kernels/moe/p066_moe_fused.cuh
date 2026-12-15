@@ -1,17 +1,17 @@
 // p066_moe_fused.cuh — P2703 moe_fused: a decode / verify MoE call (M ≤ 32 rows) as ONE persistent launch — the
 // routing (P2600's k_route36 per row), the latent's MXFP8 quantization (act_quant's group-32 arithmetic) and the
-// experts with their combine — instead of moe_route + act_quant + the expert launches. Included by moe.cu after P2700
-// (its Sel, loads and PDL helpers).
+// experts with their combine — instead of moe_route + act_quant + the expert launches. Included by moe.cu (holds the
+// expert union, loads and PDL helpers of P2700 moe_decode, retired 12-14; P2705 uses them too).
 //   prologue (every CTA, after griddepcontrol.wait): route the M rows (a warp per row; CTA 0 writes ids / w out), the
 //            union of the selected experts (ascending id) and each expert's pairs (row order); M ≤ 8: the latent as
 //            MXFP8 into shared memory (quantized, or copied when the caller passes fc1's MXFP8 copy).
 //   items   : taken from one atomic ticket by warp groups of 4 warps, in this order: (M > 8, bf16 latent) the M latent
-//            rows' MXFP8 quantization (→ global, then a counter); every (expert, 32 inter dims) up item (k_up35's
-//            tile: gate rows on warps 0, 1, up rows on 2, 3; h → hq / hs at pair row·10 + slot, then the expert's up
-//            counter); every (expert, 64 latent rows) down item (k_dn35's tile per warp; y → global, L2-resident), whose last finisher
+//            rows' MXFP8 quantization (→ global, then a counter); every (expert, 32 inter dims) up item (the base
+//            k_up's tile: gate rows on warps 0, 1, up rows on 2, 3; h → hq / hs at pair row·10 + slot, then the expert's up
+//            counter); every (expert, 64 latent rows) down item (the base k_down's 16-row tile per warp; y → global, L2-resident), whose last finisher
 //            per latent block combines it: part = Σ_slot w·y in slot order (k_combine's FFMA chain). An item waits
 //            only for items taken before it (quantization, its expert's up items), so it always progresses.
-//   weights : each warp streams its 16-row tile with the next stage's words and scales in flight (P2700's loads) and
+//   weights : each warp streams its 16-row tile with the next stage's words and scales in flight (ld_na64 / ld_na8) and
 //            the next item's first stage loaded during the current item's last; a stage's weight scales (128 B) as one
 //            32-bit load a lane, spread by shuffles. B operand: M ≤ 8 from shared memory (up) / global into registers a
 //            stage ahead (down), one n8 tile; M > 8 the expert's latent or h rows (≤ 32 pairs = 4 n8 tiles) through a
@@ -20,20 +20,99 @@
 //   The last CTA out resets the counters for the next call. Launched as a programmatic dependent.
 // Bitwise the base: the same routing expressions, quantization, MMA chains (MMA columns are independent), SiTU /
 // MXFP8 and combine expressions.
+// P2705 moe_fused64 (with P2703; was p190_moe_fused_mid.cuh, now this kernel at MAXM = 64): 33 ≤ M ≤ 64 rows (DSpark
+// verify / draft steps of 5–8 sequences) instead of the base's seven launches — P2703's M > 8 path with room for 64
+// rows: the ring stages hold 64 pairs' B rows (2 × 18 KB a warp group, 2 groups: 72 KB dynamic + ~19 KB static, 1 CTA
+// an SM), the up / down items take ≤ 8 n8 tiles of pairs, an expert's rows are a 64-bit mask (two words), each thread
+// builds the union from ⌈640 / 256⌉ = 3 pair indices, and the union slots are bounded by the 512 experts. At MAXM = 32
+// those are P2703's 32 rows, 1 word, 2 indices and 320 slots — the same integers as before the merge (12-14).
 namespace p066 {
 
-constexpr int kMaxM = 32, kMaxP = kMaxM * kTopK, kS = 8;
+constexpr int kMaxM = 32, kMaxM64 = 64, kS = 8;  // rows a call: P2703, P2705
 constexpr int kBlk = kLatent / 64;          // down latent blocks of 64 rows (4 tiles)
 constexpr int kRS = kS * 32 + 16;           // ring row stride (bytes): one stage of a pair's B row, conflict-free
-constexpr int kRing = kMaxM * kRS + kMaxM * 16;  // one ring stage: B rows + their scales (16 B a pair)
-constexpr int kGroupSmem = 2 * kRing;       // per warp group (the up epilogue's g / u exchange reuses stage 0)
 constexpr int kSmM = 8, kSmRB = kLatent + 16;  // kSm: rows, shared latent row stride (conflict-free B fragments)
+constexpr int kNT = 256;                    // threads a CTA (2 warp groups; run's kGroups)
 
-struct Cnt {           // scratch counters (zero between calls; dcnt holds 4 KB)
-  int tick, exit, qdone;
-  int up[kMaxP];       // per union slot: finished up items (32 = done)
-  int blk[kBlk];       // per latent block: finished down items
+// the sizes of a launch for MAXM rows
+template <int MAXM>
+struct Shape {
+  static constexpr int kMaxP = MAXM * kTopK;                        // pairs
+  static constexpr int kMaxU = kMaxP < kExperts ? kMaxP : kExperts;  // union slots (distinct experts of a call)
+  static constexpr int kMW = MAXM / 32;                             // 32-bit words of an expert's row mask
+  static constexpr int kNJ = (kMaxP + kNT - 1) / kNT;               // pair indices a thread builds the union from
+  static constexpr int kRing = MAXM * kRS + MAXM * 16;              // one ring stage: B rows + their scales (16 B a pair)
+  static constexpr int kGroupSmem = 2 * kRing;  // per warp group (the up epilogue's g / u exchange reuses stage 0)
+  static_assert(2 * 32 * MAXM * 4 <= kRing, "the up epilogue's g / u exchange fits ring stage 0");
 };
+static_assert(Shape<kMaxM>::kNJ == 2 && Shape<kMaxM>::kMW == 1 && Shape<kMaxM>::kMaxU == kMaxM * kTopK, "P2703's");
+static_assert(Shape<kMaxM64>::kNJ == 3 && Shape<kMaxM64>::kMW == 2 && Shape<kMaxM64>::kMaxU == kExperts, "P2705's");
+static_assert(2 * Shape<kMaxM64>::kGroupSmem + 20 * 1024 <= 101376, "P2705: dynamic + static shared memory");
+
+template <int MAXM>
+struct CntT {          // scratch counters (zero between calls; dcnt holds 4 KB)
+  int tick, exit, qdone;
+  int up[Shape<MAXM>::kMaxU];  // per union slot: finished up items (32 = done)
+  int blk[kBlk];               // per latent block: finished down items
+};
+static_assert(sizeof(CntT<kMaxM64>) <= 4096, "dcnt holds 4 KB");
+
+// ---- from P2700 moe_decode (retired 12-14): weight-stream loads, PDL, the union of the call's experts
+__device__ __forceinline__ uint2 ld_na64(const void* p) {
+  uint2 r;
+  asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ uint32_t ld_na8(const void* p) {
+  uint32_t r;
+  asm volatile("ld.global.nc.L1::no_allocate.u8 %0, [%1];" : "=r"(r) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ uint32_t ld_nc8(const void* p) {
+  uint32_t r;
+  asm volatile("ld.global.nc.u8 %0, [%1];" : "=r"(r) : "l"(p));
+  return r;
+}
+using moe_common::pdl_trigger;  // PDL: kernels/moe_common/sync.cuh
+using moe_common::pdl_wait;
+
+// The union of the experts picked by the call's P = M·10 (row, slot) pairs: bitmap + prefix → slot of an expert.
+struct Sel {
+  uint32_t mask[16];
+  int pre[16];
+  int n;
+};
+// all threads; ids of pairs tid + j · blockDim (P ≤ NJ · blockDim) are returned in id[j] (−1 past P)
+template <int NJ>
+__device__ __forceinline__ void sel_build(Sel& S, const int* __restrict__ ids, int P, int (&id)[NJ]) {
+  const int tid = threadIdx.x;
+  if (tid < 16) S.mask[tid] = 0;
+#pragma unroll
+  for (int j = 0; j < NJ; j++) {
+    const int i = tid + j * blockDim.x;
+    id[j] = i < P ? ids[i] : -1;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < NJ; j++)
+    if (id[j] >= 0) atomicOr(&S.mask[id[j] >> 5], 1u << (id[j] & 31));
+  __syncthreads();
+  if (tid < 32) {
+    const int c = tid < 16 ? __popc(S.mask[tid]) : 0;
+    int incl = c;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int v = __shfl_up_sync(0xffffffffu, incl, o);
+      if (tid >= o) incl += v;
+    }
+    if (tid < 16) S.pre[tid] = incl - c;
+    if (tid == 31) S.n = incl;
+  }
+  __syncthreads();
+}
+__device__ __forceinline__ int sel_slot(const Sel& S, int e) {
+  return S.pre[e >> 5] + __popc(S.mask[e >> 5] & ((1u << (e & 31)) - 1u));
+}
 
 using moe_common::ld_acquire;
 __device__ __forceinline__ uint32_t ld_na32(const void* p) {
@@ -114,44 +193,49 @@ __device__ __forceinline__ void route_row(const float* __restrict__ lg, const fl
 // kSm (M ≤ 8): the latent quantized by every CTA into shared memory and the B operands straight from it (up) or from
 // global into registers a stage ahead (down), one n8 tile — no per-stage group barrier. Otherwise (M ≤ 32): the latent
 // quantized once (the first M items) into global, the B operands through the group's cp.async ring, ≤ 4 n8 tiles.
-template <bool kSm>
+template <bool kSm, int MAXM>
 constexpr int dyn_smem(int groups) {
-  return kSm ? kSmM * kSmRB + kSmM * 64 + groups * 2 * 32 * kSmM * 4 : groups * kGroupSmem;
+  return kSm ? kSmM * kSmRB + kSmM * 64 + groups * 2 * 32 * kSmM * 4 : groups * Shape<MAXM>::kGroupSmem;
 }
 // CS: P1200's scale form (WSu / WSd = E->upc / E->dnc): a stage's weight scales = 32 B of offset words (one byte a lane,
-// spread by the same shuffles), plus the item's tile base of the lane's row (one byte, loaded with the item's stage 0)
-template <class OutT, int kGroups, bool kSm, bool CS>
+// spread by the same shuffles), plus the item's tile base of the lane's row (one byte, loaded with the item's stage 0).
+// MAXM: rows a call (kMaxM: P2703; kMaxM64: P2705, !kSm)
+template <class OutT, int kGroups, bool kSm, bool CS, int MAXM>
 __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
     const uint2* __restrict__ Wu, const uint8_t* __restrict__ WSu, const uint2* __restrict__ Wd,
     const uint8_t* __restrict__ WSd, const float* __restrict__ lg, const float* __restrict__ bias,
     const float* __restrict__ scale, const bf16* __restrict__ lat, int ldl, const uint8_t* __restrict__ lq,
     const uint8_t* __restrict__ ls, int M, int* ids_out, float* w_out, uint8_t* xq, uint8_t* xs, uint8_t* hq,
-    uint8_t* hs, float* y, Cnt* cn, OutT* part, int ld) {
+    uint8_t* hs, float* y, CntT<MAXM>* cn, OutT* part, int ld) {
+  using Sh = Shape<MAXM>;
+  static_assert(!kSm || MAXM == kMaxM, "the shared-latent form: P2703's ≤ 8 rows");
+  static_assert(Sh::kNJ * 128 * kGroups >= Sh::kMaxP, "sel_build: NJ pair indices a thread");
+  constexpr int kMaxM = MAXM, kMaxP = Sh::kMaxP, kMaxU = Sh::kMaxU, kMW = Sh::kMW, kNJ = Sh::kNJ, kRing = Sh::kRing;
   constexpr int kWarps = 4 * kGroups, NT = kSm ? 1 : kMaxM / 8;
   __shared__ float sa[kWarps][16];
   __shared__ int s_id[kMaxP];
   __shared__ float s_w[kMaxP];
-  __shared__ p035::Sel S;
-  __shared__ int s_e[kMaxP], s_np[kMaxP], s_poff[kMaxP], s_plist[kMaxP];
-  __shared__ uint32_t s_rows[kMaxP];
+  __shared__ Sel S;
+  __shared__ int s_e[kMaxU], s_np[kMaxU], s_poff[kMaxU], s_plist[kMaxP];
+  __shared__ uint32_t s_rows[kMaxU][kMW];
   __shared__ int s_t[kGroups], s_last[kGroups];
   __shared__ int s_r[kGroups][kMaxM];  // an up item's latent rows (pair / 10)
   extern __shared__ __align__(16) uint8_t dsm[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wg = warp >> 2, w4 = warp & 3, gt = tid & 127;
   const int P = M * kTopK;
-  uint8_t* ring = dsm + wg * kGroupSmem;  // !kSm
+  uint8_t* ring = dsm + wg * Sh::kGroupSmem;  // !kSm
   uint8_t(*sx)[kSmRB] = reinterpret_cast<uint8_t(*)[kSmRB]>(dsm);  // kSm: the latent, MXFP8
   uint8_t(*ssx)[64] = reinterpret_cast<uint8_t(*)[64]>(dsm + kSmM * kSmRB);
   float* gsm = reinterpret_cast<float*>(dsm + kSmM * kSmRB + kSmM * 64) + wg * 2 * 32 * kSmM;  // kSm: g / u exchange
 
-  p035::pdl_wait();  // logits (router GEMM) and latent (fc1) complete
+  pdl_wait();  // logits (router GEMM) and latent (fc1) complete
   // ---- routing: warp w routes rows w, w + kWarps, …
   for (int m = warp; m < M; m += kWarps) {
     route_row(lg, bias, scale, m, lane, sa[warp], s_id + m * kTopK, s_w + m * kTopK);
     __syncwarp();
   }
-  for (int i = tid; i < kMaxP; i += blockDim.x) s_rows[i] = 0;
+  for (int i = tid; i < kMaxU * kMW; i += blockDim.x) (&s_rows[0][0])[i] = 0;
   if (kSm && lq) {  // the latent already as MXFP8 (fc1's epilogue): copy it in
     for (int i = tid; i < M * (kLatent / 16); i += blockDim.x) {
       const int m = i / (kLatent / 16), c = i % (kLatent / 16);
@@ -189,15 +273,15 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
   if (blockIdx.x == 0)
     for (int i = tid; i < P; i += blockDim.x) ids_out[i] = s_id[i], w_out[i] = s_w[i];
   // ---- the union of the experts (ascending id) and each one's pairs in row order (compact lists)
-  int id2[2];
-  p035::sel_build(S, s_id, P, id2);
-  int slot2[2];
+  int id2[kNJ];
+  sel_build(S, s_id, P, id2);
+  int slot2[kNJ];
 #pragma unroll
-  for (int j = 0; j < 2; j++)
+  for (int j = 0; j < kNJ; j++)
     if (id2[j] >= 0) {
-      const int i = tid + j * blockDim.x;
-      slot2[j] = p035::sel_slot(S, id2[j]);
-      atomicOr(&s_rows[slot2[j]], 1u << (i / kTopK));
+      const int i = tid + j * blockDim.x, m = i / kTopK;
+      slot2[j] = sel_slot(S, id2[j]);
+      atomicOr(&s_rows[slot2[j]][m >> 5], 1u << (m & 31));
       s_e[slot2[j]] = id2[j];
     }
   __syncthreads();
@@ -205,7 +289,11 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
   if (warp == 0) {  // pair offsets: exclusive scan of the experts' row counts
     int base = 0;
     for (int u0 = 0; u0 < ne; u0 += 32) {
-      const int u = u0 + lane, c = u < ne ? __popc(s_rows[u]) : 0;
+      const int u = u0 + lane;
+      int c = 0;
+      if (u < ne)
+#pragma unroll
+        for (int k = 0; k < kMW; k++) c += __popc(s_rows[u][k]);
       int incl = c;
 #pragma unroll
       for (int o = 1; o < 32; o <<= 1) {
@@ -218,13 +306,17 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
   }
   __syncthreads();
 #pragma unroll
-  for (int j = 0; j < 2; j++)
+  for (int j = 0; j < kNJ; j++)
     if (id2[j] >= 0) {
-      const int i = tid + j * blockDim.x, m = i / kTopK, u = slot2[j];
-      s_plist[s_poff[u] + __popc(s_rows[u] & ((1u << m) - 1u))] = i;
+      const int i = tid + j * blockDim.x, m = i / kTopK, u = slot2[j], mw = m >> 5;
+      int below = __popc(s_rows[u][mw] & ((1u << (m & 31)) - 1u));  // the expert's rows before m
+#pragma unroll
+      for (int k = 0; k < kMW; k++)
+        if (k < mw) below += __popc(s_rows[u][k]);
+      s_plist[s_poff[u] + below] = i;
     }
   __syncthreads();
-  p035::pdl_trigger();
+  pdl_trigger();
   const int q_end = kSm || lq ? 0 : M, n_up = ne * 32, u_end = q_end + n_up, n_all = q_end + 2 * n_up;
   const uint8_t* xqr = lq ? lq : xq;  // !kSm: where the up items read the quantized latent
   const uint8_t* xsr_ = lq ? ls : xs;
@@ -259,12 +351,12 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
   };
   auto ldw = [&](const uint2* wt, const uint8_t* wst, int st, uint2 (&bw)[kS], uint32_t& s) {
 #pragma unroll
-    for (int i = 0; i < kS; i++) bw[i] = p035::ld_na64(wt + (size_t)(st * kS + i) * 32);
-    if constexpr (CS) s = p035::ld_na8(wst + 16 + st * kS * 4 + lane);
+    for (int i = 0; i < kS; i++) bw[i] = ld_na64(wt + (size_t)(st * kS + i) * 32);
+    if constexpr (CS) s = ld_na8(wst + 16 + st * kS * 4 + lane);
     else s = ld_na32(wst + (size_t)st * kS * 16 + 4 * lane);
   };
   auto ldb = [&](const uint8_t* wst) -> uint32_t {
-    if constexpr (CS) return p035::ld_nc8(wst + rho);
+    if constexpr (CS) return ld_nc8(wst + rho);
     else return 0u;
   };
 
@@ -523,17 +615,17 @@ __global__ void __launch_bounds__(128 * kGroups, 1) k_fused66(
   }
 }
 
-template <class OutT, int kGroups, bool kSm, bool CS>
+template <class OutT, int kGroups, bool kSm, bool CS, int MAXM>
 void run2(const MoeExperts* E, MoeScratch* S, const float* lg, const float* bias, const float* scale, const bf16* lat,
           int ldl, const uint8_t* lq, const uint8_t* ls, int M, int* ids, float* w, OutT* part, int ld, cudaStream_t s) {
-  constexpr int smem = dyn_smem<kSm>(kGroups);
+  constexpr int smem = dyn_smem<kSm, MAXM>(kGroups);
   static const int grid = [] {
     int dev = 0, sms = 0, occ = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    CUDA_CHECK(cudaFuncSetAttribute(k_fused66<OutT, kGroups, kSm, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    CUDA_CHECK(cudaFuncSetAttribute(k_fused66<OutT, kGroups, kSm, CS, MAXM>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     smem));
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_fused66<OutT, kGroups, kSm, CS>, 128 * kGroups,
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_fused66<OutT, kGroups, kSm, CS, MAXM>, 128 * kGroups,
                                                              smem));
     return sms * std::max(1, occ);
   }();
@@ -547,17 +639,25 @@ void run2(const MoeExperts* E, MoeScratch* S, const float* lg, const float* bias
   at[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = at;
   cfg.numAttrs = 1;
-  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_fused66<OutT, kGroups, kSm, CS>, E->up, (const uint8_t*)(CS ? E->upc : E->ups),
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_fused66<OutT, kGroups, kSm, CS, MAXM>, E->up, (const uint8_t*)(CS ? E->upc : E->ups),
                                 E->dn, (const uint8_t*)(CS ? E->dnc : E->dns), lg, bias, scale, lat, ldl, lq, ls, M, ids,
-                                w, S->dlat, S->dlat + kMaxM * kLatent, S->hq, S->hs, S->y,
-                                reinterpret_cast<Cnt*>(S->dcnt), part, ld));
+                                w, S->dlat, S->dlat + MAXM * kLatent, S->hq, S->hs, S->y,
+                                reinterpret_cast<CntT<MAXM>*>(S->dcnt), part, ld));
 }
 
+// P2703: M ≤ kMaxM
 template <class OutT, bool CS>
 void run(const MoeExperts* E, MoeScratch* S, const float* lg, const float* bias, const float* scale, const bf16* lat,
          int ldl, const uint8_t* lq, const uint8_t* ls, int M, int* ids, float* w, OutT* part, int ld, cudaStream_t s) {
-  if (M <= kSmM) return run2<OutT, 2, true, CS>(E, S, lg, bias, scale, lat, ldl, lq, ls, M, ids, w, part, ld, s);
-  run2<OutT, 2, false, CS>(E, S, lg, bias, scale, lat, ldl, lq, ls, M, ids, w, part, ld, s);
+  if (M <= kSmM) return run2<OutT, 2, true, CS, kMaxM>(E, S, lg, bias, scale, lat, ldl, lq, ls, M, ids, w, part, ld, s);
+  run2<OutT, 2, false, CS, kMaxM>(E, S, lg, bias, scale, lat, ldl, lq, ls, M, ids, w, part, ld, s);
+}
+// P2705 moe_fused64: kMaxM < M ≤ kMaxM64
+template <class OutT, bool CS>
+void run64(const MoeExperts* E, MoeScratch* S, const float* lg, const float* bias, const float* scale, const bf16* lat,
+           int ldl, const uint8_t* lq, const uint8_t* ls, int M, int* ids, float* w, OutT* part, int ld, cudaStream_t s) {
+  if (M < 1 || M > kMaxM64) qlog::fail("moe", "moe_fused64: M %d", M);
+  run2<OutT, 2, false, CS, kMaxM64>(E, S, lg, bias, scale, lat, ldl, lq, ls, M, ids, w, part, ld, s);
 }
 
 }  // namespace p066

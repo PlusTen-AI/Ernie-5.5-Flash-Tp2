@@ -65,7 +65,7 @@ void hca_pre(const bf16* kv, int ldkv, const float* ckv, const float* ape, const
 void hca_attn_fused(const bf16* q, const uint8_t* rows, const RowMeta* meta, HcaCache c, const float* sink,
                     const float* inv_freq, const float* U, int M, int max_keys, bf16* o, float* zp, float* ws,
                     size_t ws_bytes, cudaStream_t s);
-// P2011 hca_attn_long (tests / tuning): ≤ G chunks per work item, rows of ≥ min_ch chunks (≤ 0: unchanged)
+// P2012 hca_attn_long2 (tests / tuning): ≤ G chunks per work item, rows of ≥ min_ch chunks (≤ 0: unchanged)
 void hca_attn_long_tune(int G, int min_ch);
 // hca_post: hca_vha_out + hca_ring_store + the state update of hca_compress (rows, ckv, ape as given to hca_pre)
 void hca_post(const bf16* o, const float* z, const float* V, const RowMeta* meta, const float* inv_freq,

@@ -608,12 +608,11 @@ void run_experts(const MoeExperts* E, MoeScratch* S, const uint8_t* xq, const ui
 }
 }  // namespace
 
-#include "kernels/moe/p035_moe_decode.cuh"  // P2700 moe_decode: decode experts in two launches (same bits)
 #include "kernels/moe/p036_route_fast.cuh"  // P2600 route_fast: routing with a short critical path (same bits)
-#include "kernels/moe/p037_moe_prefill.cuh"  // P2701 moe_prefill: pipelined 256-row expert tiles (same bits)
-#include "kernels/moe/p065_moe_combine.cuh"  // P2702 moe_combine: prefill combine in the down epilogue (same bits)
-#include "kernels/moe/p066_moe_fused.cuh"    // P2703 moe_fused: decode route + latent quant + experts, one launch
-#include "kernels/moe/p190_moe_fused_mid.cuh"  // P2705 moe_fused64: P2703's launch for 33 … 64 rows (same bits)
+#include "kernels/moe/p037_moe_prefill.cuh"  // P2701 moe_prefill's up kernel and tile layout (P2704's; P2701 retired)
+#include "kernels/moe/p065_moe_combine.cuh"  // P2702 moe_combine's routing plan (P2704's; P2702 retired)
+#include "kernels/moe/p066_moe_fused.cuh"    // P2703 moe_fused: decode route + latent quant + experts, one launch;
+                                             // P2705 moe_fused64: the same kernel for 33 … 64 rows (same bits)
 #include "kernels/moe/p086_moe_dn.cuh"       // P2704 moe_pf_dn: prefill down + combine, coalesced chains
 
 void moe_route(const float* logits, const float* bias, const float* scale, int M, int* ids, float* w, cudaStream_t s) {
@@ -631,10 +630,7 @@ namespace {
 template <class OutT, bool CS>
 void experts_t(const MoeExperts* E, MoeScratch* S, const uint8_t* lat_q, const uint8_t* lat_s, const int* ids,
                const float* w, int M, OutT* part, int ld, cudaStream_t s) {
-  if (M <= p035::kMaxM && patch::on(patch::moe_decode))
-    return p035::run<CS>(E, S, lat_q, lat_s, ids, w, M, part, ld, s);
   if (M > 64 && patch::on(patch::moe_pf_dn)) return p086::run<CS>(E, S, lat_q, lat_s, ids, w, M, part, ld, s);
-  if (M > 64 && patch::on(patch::moe_combine)) return p065::run<CS>(E, S, lat_q, lat_s, ids, w, M, part, ld, s);
   const int P = M * kTopK;
   k_plan<<<kExperts, 256, 0, s>>>(ids, P, 0, S->cnt, S->off, S->prow, S->pidx);
   k_scan<<<1, 32, 0, s>>>(S->cnt, S->off, S->act, S->nact);
@@ -643,7 +639,6 @@ void experts_t(const MoeExperts* E, MoeScratch* S, const uint8_t* lat_q, const u
   const int slots = std::min(kExperts, P);
   if (M <= 4) run_experts<8, CS>(E, S, lat_q, lat_s, slots, s);
   else if (M <= 64) run_experts<16, CS>(E, S, lat_q, lat_s, slots, s);
-  else if (patch::on(patch::moe_prefill)) p037::run_mm<CS>(E, S, lat_q, lat_s, P, s);
   else run_experts<64, CS>(E, S, lat_q, lat_s, slots, s);
   k_combine<<<M, 256, 0, s>>>(S->y, S->pidx, w, part, ld);
   CUDA_CHECK(cudaGetLastError());
@@ -662,8 +657,8 @@ void moe_experts(const MoeExperts* E, MoeScratch* S, const uint8_t* lat_q, const
                  const float* w, int M, float* part, int ld, cudaStream_t s) {
   experts(E, S, lat_q, lat_s, ids, w, M, part, ld, s);
 }
-// test only (tests/bind/moe.cpp): the routing plan alone — P2702's two launches, or the base's four (k_plan ×2, k_scan,
-// P2701's k_tiles37)
+// test only (tests/bind/moe.cpp): the routing plan alone — P2702's two launches (P2704's plan), or the base's four
+// (k_plan ×2, k_scan, k_tiles37)
 void moe_test_plan(MoeScratch* S, const int* ids, int M, bool fast, cudaStream_t s) {
   const int P = M * kTopK;
   if (fast) {
@@ -681,7 +676,7 @@ void moe_test_plan(MoeScratch* S, const int* ids, int M, bool fast, cudaStream_t
 bool moe_fused_ok(int M) {
   if (M < 1 || !patch::on(patch::moe_fused)) return false;
   if (M <= p066::kMaxM) return true;
-  return M <= p190::kMaxM && patch::on(patch::moe_fused64);
+  return M <= p066::kMaxM64 && patch::on(patch::moe_fused64);
 }
 namespace {
 template <class OutT>
@@ -694,8 +689,8 @@ void fused(const MoeExperts* E, MoeScratch* S, const float* logits, const float*
     if (cs) return p066::run<OutT, true>(E, S, logits, bias, scale, lat, ldl, lat_q, lat_s, M, ids, w, part, ld, s);
     return p066::run<OutT, false>(E, S, logits, bias, scale, lat, ldl, lat_q, lat_s, M, ids, w, part, ld, s);
   }
-  if (cs) return p190::run<OutT, true>(E, S, logits, bias, scale, lat, ldl, lat_q, lat_s, M, ids, w, part, ld, s);
-  p190::run<OutT, false>(E, S, logits, bias, scale, lat, ldl, lat_q, lat_s, M, ids, w, part, ld, s);
+  if (cs) return p066::run64<OutT, true>(E, S, logits, bias, scale, lat, ldl, lat_q, lat_s, M, ids, w, part, ld, s);
+  p066::run64<OutT, false>(E, S, logits, bias, scale, lat, ldl, lat_q, lat_s, M, ids, w, part, ld, s);
 }
 }  // namespace
 void moe_fused(const MoeExperts* E, MoeScratch* S, const float* logits, const float* bias, const float* scale,

@@ -5,6 +5,7 @@
 #include <cuda.h>  // P131: stream memory operation types (the entry points are taken at run time: no -lcuda)
 #include <infiniband/verbs.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -581,21 +582,36 @@ __global__ void __launch_bounds__(kThreads) k_place_ag(Args a, AgDesc g, int k0,
 }
 
 // ---- host helpers ------------------------------------------------------------------------------------------------
+// (as ring.cu's: MSG_NOSIGNAL — a peer that closed its end makes the send fail with a line, not a silent SIGPIPE)
 void send_all(int fd, const void* p, size_t n) {
   const char* c = static_cast<const char*>(p);
   while (n) {
-    ssize_t k = ::send(fd, c, n, 0);
-    if (k <= 0) qlog::fail("rdma", "bootstrap send failed");
-    c += k, n -= k;
+    const ssize_t k = ::send(fd, c, n, MSG_NOSIGNAL);
+    if (k <= 0) qlog::fail("rdma", "bootstrap send failed: %s (the peer stopped?)", strerror(errno));
+    c += k, n -= size_t(k);
   }
 }
 void recv_all(int fd, void* p, size_t n) {
   char* c = static_cast<char*>(p);
   while (n) {
-    ssize_t k = ::recv(fd, c, n, 0);
-    if (k <= 0) qlog::fail("rdma", "bootstrap receive failed");
-    c += k, n -= k;
+    const ssize_t k = ::recv(fd, c, n, 0);
+    if (k <= 0)
+      qlog::fail("rdma", "bootstrap receive failed: %s (the peer stopped, or no answer within the time limit)",
+                 k == 0 ? "connection closed" : strerror(errno));
+    c += k, n -= size_t(k);
   }
+}
+// the pair connection's limit for one send / receive (the QP exchange, P707's zc_alloc exchanges during the load): a
+// peer that stops without closing its end (a node hang) ends the wait instead of blocking forever. XX_BOOT_TIMEOUT_S
+// (900 s, core/comm's start limit: the peer may still be loading); a healthy peer answers long before it
+void sock_opts(int fd) {
+  const char* bt = std::getenv(PLUS_ENV("BOOT_TIMEOUT_S"));
+  const int limit_s = bt ? std::max(1, std::atoi(bt)) : 900;
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  timeval tv{limit_s, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
 int tcp_pair(int rank, const std::string& ip, int port) {
   sockaddr_in a{};
@@ -613,11 +629,13 @@ int tcp_pair(int rank, const std::string& ip, int port) {
     if (pr != 1) qlog::fail("rdma", "rank 1 did not connect to %s:%d within 300 s", ip.c_str(), port);
     int fd = accept(ls, nullptr, nullptr);
     close(ls);
+    if (fd < 0) qlog::fail("rdma", "accept on %s:%d failed: %s", ip.c_str(), port, strerror(errno));
+    sock_opts(fd);
     return fd;
   }
   for (int i = 0; i < 3000; i++) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (connect(fd, (sockaddr*)&a, sizeof a) == 0) return fd;
+    if (connect(fd, (sockaddr*)&a, sizeof a) == 0) return sock_opts(fd), fd;
     close(fd);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
@@ -797,6 +815,31 @@ struct RdmaAR::Impl {
     R.outstanding += nw;
   }
 
+  // XX_RDMA_TIMEOUT_S (timeout_ns > 0): a stream wait (P131's ce_wait for the peer's flags, P707's put) cannot time
+  // out on the GPU, so the proxy watches the last call it posted: the peer's flag of each of its chunks must reach the
+  // call's seq within the limit (as wait_flag's), else the process stops with the call named — checked only while the
+  // proxy is idle (no next doorbell: the stream may be stuck there). Unset (0, the default): never checked. Every
+  // call's flagged chunks are watched alike (the SM wait kernels trap at the same limit on their own).
+  struct Watch {
+    unsigned long long seq = 0;
+    int n = 0;  // flagged chunks of the call (0: nothing pending)
+    long long flag[kMaxChunks];
+    std::chrono::steady_clock::time_point t;
+  } watch;
+  void watch_check() {
+    if (!watch.n) return;
+    const Flag* f = &hdr()->flag[0][0];
+    for (int j = 0; j < watch.n; j++)
+      if ((long long)(__atomic_load_n(&f[watch.flag[j]].seq, __ATOMIC_ACQUIRE) - watch.seq) < 0) {
+        if (std::chrono::steady_clock::now() - watch.t > std::chrono::nanoseconds(timeout_ns))
+          qlog::fail("rdma", "rank%d · the peer's flag of call %llu chunk %lld did not arrive within %.0f s ("
+                     PLUS_ENV("RDMA_TIMEOUT_S") "; a stream wait cannot time out on the GPU)", rank, watch.seq,
+                     watch.flag[j] % kMaxChunks, double(timeout_ns) / 1e9);
+        return;
+      }
+    watch.n = 0;
+  }
+
   // P707: a put's rendezvous — an inline WRITE of seq to the peer's zc_ready (the doorbell means this rank's stream
   // reached the put: its destination is free), then wait for the peer's. false: stopped while waiting
   bool zc_ready(unsigned long long seq) {
@@ -810,11 +853,15 @@ struct RdmaAR::Impl {
     w.wr.rdma.remote_addr = peer_base + offsetof(Hdr, zc_ready), w.wr.rdma.rkey = R.peer_rkey;
     if (int e = ibv_post_send(R.qp, &w, &bad)) qlog::fail("rdma", "%s post_send failed: %s", R.name.c_str(), strerror(e));
     R.outstanding += 1;
+    const auto t0 = std::chrono::steady_clock::now();
     for (unsigned spin = 0; (long long)(__atomic_load_n(&hdr()->zc_ready.seq, __ATOMIC_ACQUIRE) - seq) < 0; spin++) {
       if ((spin & 255) == 255) {
         if (stop.load(std::memory_order_relaxed)) return false;
         for (int r = 0; r < nr; r++)
           if (rail[r].outstanding) reap(r);
+        if (timeout_ns > 0 && std::chrono::steady_clock::now() - t0 > std::chrono::nanoseconds(timeout_ns))
+          qlog::fail("rdma", "rank%d · P707: the peer did not reach put %llu within %.0f s (" PLUS_ENV("RDMA_TIMEOUT_S") ")",
+                     rank, seq, double(timeout_ns) / 1e9);
       }
 #if defined(__aarch64__)
       asm volatile("yield" ::: "memory");
@@ -854,6 +901,7 @@ struct RdmaAR::Impl {
             if (stop.load(std::memory_order_relaxed)) return;
             for (int r = 0; r < nr; r++)
               if (rail[r].outstanding) reap(r);
+            if (timeout_ns > 0) watch_check();
             // idle: 200 ms → 20 µs naps; 1 s → 500 µs naps (an idle server near 0% CPU; the first all-reduce after a
             // long pause waits ≤ 0.5 ms more; while steps run, calls come within µs and the loop keeps spinning)
             const auto idle = clk::now() - active;
@@ -866,6 +914,10 @@ struct RdmaAR::Impl {
         }
         const uint64_t src = d->src, dst = d->dst, len = d->bytes, last = d->last, mode = d->mode;
         const long long flag = d->flag;
+        if (timeout_ns > 0) {  // (the watch: this call's flagged chunks from its first doorbell on)
+          if (k == 0) watch.n = 0, watch.seq = seq, watch.t = clk::now();
+          if (flag >= 0 && flag < 2 * kMaxChunks) watch.flag[watch.n++] = flag;
+        }
         if ((mode & kDbZc) && k == 0 && !zc_ready(seq)) return;  // P707: both streams at the put (stop: false)
         if (probe_on.load(std::memory_order_relaxed)) {
           const auto t = clk::now();

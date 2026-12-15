@@ -20,6 +20,8 @@ sent (server defaults), seed 1 (1..n at once), answers run to their natural end 
   agent                 — the bench's One agent order (bench §5): a cold --read prompt written to its natural end
                           (read = prompt tokens / time to first token, solo decode tok/s at that context), then right
                           after the answer the next turn (same conversation + ≈7K new tokens, max_tokens 1)
+A server with an API key (server.api_key): the key is read from <XX>_SERVER_API_KEY (or --key-env's variable, else
+serve.local.toml) and sent as the Authorization header — never printed.
 The document is the model's README + chat template repeated (text the model can talk about), with a nonce up front
 so every cold prompt is new to the server."""
 import argparse
@@ -45,9 +47,49 @@ ap.add_argument("--item-ids", default="coding,prose", help="items: which tasks (
 ap.add_argument("--effort", default="", help="reasoning_effort sent with every request (empty = none sent)")
 ap.add_argument("--n", type=int, default=4, help="together: conversations writing at once")
 ap.add_argument("--window", type=float, default=90.0, help="together: seconds from the last stream's first token")
+ap.add_argument("--key-env", default="", help="the environment variable holding the server's API key (default: "
+                                              "<XX>_SERVER_API_KEY, else serve.local.toml server.api_key)")
 a = ap.parse_args()
 BASE = a.url
-MODEL = json.loads(urllib.request.urlopen(BASE + "/models", timeout=30).read())["data"][0]["id"]
+
+
+def api_key():
+    """The server's API key (server.api_key) without showing it: --key-env's variable, else <XX>_SERVER_API_KEY
+    (plus.toml env), else serve.local.toml's [server] api_key next to this folder; "" = none (a server without a key)."""
+    import os
+    here = os.path.dirname(os.path.abspath(__file__))
+    var = a.key_env
+    if not var:
+        try:
+            import sys
+            sys.path.insert(0, here)
+            import names
+            var = names.env("SERVER_API_KEY")
+        except (ImportError, SystemExit, OSError):
+            var = ""
+    if var and os.environ.get(var):
+        return os.environ[var]
+    try:
+        import tomllib
+        with open(os.path.join(os.path.dirname(here), "serve.local.toml"), "rb") as f:
+            return str(tomllib.load(f).get("server", {}).get("api_key", ""))
+    except (ImportError, OSError, ValueError):
+        return ""
+
+
+_KEY = api_key()  # (sent as a header only — never printed or logged)
+
+
+def hdr(h=None):
+    """request headers: h + the API key's Authorization (when the server has one)"""
+    h = dict(h or {})
+    if _KEY:
+        h["Authorization"] = f"Bearer {_KEY}"
+    return h
+
+
+MODEL = json.loads(urllib.request.urlopen(urllib.request.Request(BASE + "/models", headers=hdr()),
+                                          timeout=30).read())["data"][0]["id"]
 DOC = open(a.doc).read()
 CH_PER_TOK = 4.4  # measured on this document (≈4.4 characters per token), only to size the prompts
 
@@ -97,7 +139,8 @@ def stream(messages, max_tokens, seed, out, i):
             "stream_options": {"include_usage": True}}
     if a.effort:
         body["reasoning_effort"] = a.effort
-    req = urllib.request.Request(BASE + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    req = urllib.request.Request(BASE + "/chat/completions", json.dumps(body).encode(),
+                                 hdr({"Content-Type": "application/json"}))
     t0, first, usage, txt = time.time(), None, None, ""
     for line in urllib.request.urlopen(req, timeout=3600):
         line = line.decode().strip()
@@ -126,7 +169,7 @@ def fitted(prompt_tokens, nonce, q):
         if prompt_tokens < 65536:
             return m
         req = urllib.request.Request(BASE.rsplit("/v1", 1)[0] + "/tokenize", json.dumps({"messages": m}).encode(),
-                                     {"Content-Type": "application/json"})
+                                     hdr({"Content-Type": "application/json"}))
         c = json.loads(urllib.request.urlopen(req, timeout=600).read()).get("count", 0)
         if not c or c <= prompt_tokens:
             return m
@@ -227,7 +270,7 @@ if "together" in a.only:
         while True:
             body = {"model": MODEL, "messages": msgs[i], "max_tokens": a.cap, "seed": i + 1 + k * n, "stream": True}
             req = urllib.request.Request(BASE + "/chat/completions", json.dumps(body).encode(),
-                                         {"Content-Type": "application/json"})
+                                         hdr({"Content-Type": "application/json"}))
             with lock:
                 if state["closed"]:
                     return
@@ -289,7 +332,8 @@ CPP = ("// C++17. A thread-safe LRU cache: get / put in O(1), a capacity fixed a
 def complete(seed, out, i):
     body = {"model": MODEL, "prompt": CPP, "max_tokens": a.complete_tokens, "temperature": 0, "seed": seed,
             "stream": True, "stream_options": {"include_usage": True}}
-    req = urllib.request.Request(BASE + "/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    req = urllib.request.Request(BASE + "/completions", json.dumps(body).encode(),
+                                 hdr({"Content-Type": "application/json"}))
     t0, first, usage = time.time(), None, None
     for line in urllib.request.urlopen(req, timeout=3600):
         line = line.decode().strip()

@@ -2,8 +2,10 @@
 // indexer: 4-token pools, top 512; Hy4 IndexPool: 4-token groups, top 511; GLM-5.3: single tokens, top 2048 of 4 ranks,
 // 256-token pages): from the order keys of a row's scores to
 // its exact top-K pools as per-rank lists, then the rank merge into the row's token list. Format-free: the kernels read
-// only order keys (okey of the fp32 score) and pool indices — the score kernels that write them (e4m3 pools: the
-// models') stay in the model folder. Device code (kernels, launch helpers): idxsel.cuh. Unit test: tests/test_idxsel.py.
+// only order keys (okey of the fp32 score) and pool indices — the score kernels that write them read the model's key
+// cache: the GLM indexers' e4m3 one (32 heads × 128, 64-entry blocks of 8448 B) is score.cuh's (k_score, P2108, P2112 /
+// P2122, the head weights; with R), Hy4's stay in its model folder. Device code (kernels, launch helpers): idxsel.cuh.
+// Unit test: tests/test_idxsel.py.
 //
 // The rule — one total order (core/split.h topk_key): key64 = okey(score) << 32 | ~g, okey = the order-preserving bits
 // of the fp32 score with −0 as +0; higher score first, then the lower pool g. Keys are unique, so a row's top K is one

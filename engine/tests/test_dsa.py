@@ -44,7 +44,8 @@ ap.add_argument("--long", action="store_true",
                      "131072 / 1040000 (current), and P2105's correctness cases (ties, wide spreads, two slots, row "
                      "passes of a small workspace)")
 ap.add_argument("--verify", action="store_true",
-                help="P2106 dsa_sel_v32 — dsa_select of verify steps (B sequences × 8 rows at ~9.6K, B = 3 / 4 / 8): "
+                help="P2106 dsa_sel_v32 — dsa_select of verify steps (B sequences × 8 rows at ~9.6K, B = 3 / 4 / 8, "
+                     "and B = 4 / 8 at ~131K: P2105's range — P2105 runs first there, kept by B11 12-15): "
                      "today (P2101 / P2100 rpc 8 at ≥ 32 rows) vs P2106 and P2100's grid forced (rows a CTA × keys a "
                      "split): lists + counts bitwise, then cold ms")
 ap.add_argument("--sizes", default="16384,131072,524288,1040000", help="--long: candidates of the first row")
@@ -57,12 +58,12 @@ m = ext.load("dsa", ["src/kernels/attn/dsa.cu", "src/model/patches.cc", "tests/b
 # patch name → the stages it changes (timed base → patch)
 PATCHES = {} if a.base_only else {"dsa_attn_fast": ("attn",), "dsa_select_fast": ("select",),
                                        "dsa_vha_fast": ("vha_gate",), "dsa_bmm_dec": ("bmm_uk", "bmm_uv"),
-                                       "dsa_attn_ws": ("attn",), "dsa_bmm_f8": ("bmm_uk", "bmm_uv"),
+                                       "dsa_bmm_f8": ("bmm_uk", "bmm_uv"),  # (P2005 dsa_attn_ws retired 12-14)
                                        "dsa_select_pf": ("select",), "dsa_attn_pf": ("attn",),
                                        "dsa_bmm_pf": ("bmm_uk", "bmm_uv"), "dsa_attn_ep": ("attn",),
                                        "dsa_select_long": ("select",)}
 # batch-2 patches: also timed against the batch-1 state (every other patch on), base-state numbers in the first line
-NEW = {} if a.base_only else {"dsa_attn_ws": ("attn",), "dsa_bmm_f8": ("bmm_uk", "bmm_uv")}
+NEW = {} if a.base_only else {"dsa_bmm_f8": ("bmm_uk", "bmm_uv")}
 dev = "cuda"
 kWin = 128  # the DSA window: a row at p has p − 127 indexer candidates
 
@@ -335,8 +336,9 @@ if a.verify:  # P2106 dsa_sel_v32 (every other patch at its default)
     CFG = [("today", False, 0, 0), ("P2106", True, 0, 0), ("rpc1 kr512", True, 1, 512), ("rpc1 kr1024", True, 1, 1024),
            ("rpc8 kr512", True, 8, 512), ("rpc8 kr1024", True, 8, 1024)]
     ok = True
-    for B in (3, 4, 8):
-        c = Case(f"verify {B}×8", [(s, 9400 + 97 * s, 8) for s in range(B)], seed=20 + B)
+    # (B11: 32 / 64 rows at ≥ 131072 candidates — "today" is P2105 dsa_select_long there and stays first (12-15: faster than P2106))
+    for B, p0 in ((3, 9400), (4, 9400), (8, 9400), (4, 131072), (8, 131072)):
+        c = Case(f"verify {B}×8 @{p0}", [(s, p0 + 97 * s, 8) for s in range(B)], seed=20 + B + (p0 > 65536) * 10)
         t = c.fresh()
         st = dict(stages(c, t))
         st["mla_rows"](), st["idx_prep"]()
@@ -355,7 +357,7 @@ if a.verify:  # P2106 dsa_sel_v32 (every other patch at its default)
         same = {n: torch.equal(lists[n][0], lists["today"][0]) and torch.equal(lists[n][1], lists["today"][1])
                 for n in lists}
         ok &= all(same.values())
-        print(f"[verify {B}×8 = {c.M} rows, ≤ {c.max_pos + 1} positions] lists + counts == today: "
+        print(f"[verify {B}×8 @{p0} = {c.M} rows, ≤ {c.max_pos + 1} positions] lists + counts == today: "
               + " · ".join(f"{n} {'OK' if v else 'DIFFER'}" for n, v in same.items()), flush=True)
         if ms:
             print("    dsa_select cold ms: " + " · ".join(f"{n} {v:.3f}" for n, v in ms.items()), flush=True)

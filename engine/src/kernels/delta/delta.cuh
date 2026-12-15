@@ -615,7 +615,7 @@ void launch_dec(const Consts<P>& w, const In& in, bf16* core, bf16* o_tap, State
                 Rec* const* pend, const int* npend, const int* seq_start, int B, bool pdl, cudaStream_t s) {
   using K = Shape<P>;
   constexpr int smem = int(sizeof(DecSmem<P, SPEC, PEND>));
-  if constexpr (smem > 48 * 1024) {  // > 48 KiB dynamic smem: opt in once per instance
+  if constexpr (smem > kSmemDefault) {  // > 48 KiB dynamic smem: opt in once per instance
     static const bool attr = [] {
       CUDA_CHECK(cudaFuncSetAttribute(dec_kernel<P, SPEC, PEND>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
       return true;

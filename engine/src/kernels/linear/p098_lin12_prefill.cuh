@@ -37,8 +37,9 @@ struct Cfg {
   static constexpr int TB = p013::TB, MI = 2, NJ = BM / 8, NTH = WN * 32, TILES = BN / 16;
   static constexpr int WST = TILES * TB, XST = BM * 64, STAGE = WST + XST, SMEM = ST * STAGE;
 };
-// Small: 128 × 64 activation rows, 3 stages (30 KB), 3 CTAs / SM (168 registers) — the one forward() takes; Row:
-// 128 × 128, 3 stages (42 KB), 2 CTAs / SM (255 registers + 8 B stack), slower on GB10 (tests only)
+// Small: 128 × 64 activation rows, 3 stages (30 KB), 3 CTAs / SM (168 registers) — the rule's tile (pick() without a
+// P900 row); Row: 128 × 128, 3 stages (42 KB), 2 CTAs / SM (255 registers + 8 B stack), slower on GB10 by the rule's
+// measurement but served where a model's P900 table picks it (GLM-5.3-Flash tune_table.h) — both stay
 using Row = Cfg<128, 3, 2>;
 using Small = Cfg<64, 3, 3>;
 

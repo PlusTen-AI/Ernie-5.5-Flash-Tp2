@@ -25,7 +25,7 @@ _mods = {}
 
 
 def engine_sources():
-    """All engine sources, like CMakeLists: src/core/*.cc, src/model/*.cc, src/kernels/<family>/*.cu (patches included),
+    """All engine sources: src/core/*.cc, src/model/*.cc, src/kernels/<family>/*.cu (patches included),
     less plus.toml's build_skip (common frame sources the model does not use; each must be one of them)."""
     import glob
     pats = ("src/core/*.cc", "src/model/*.cc", "src/kernels/*/*.cu")
@@ -37,7 +37,7 @@ def engine_sources():
     return [s for s in srcs if s not in skip]
 
 
-ENGINE_LDFLAGS = ["-lnccl", "-libverbs", "-lcuda"]  # what the whole engine links against (as CMakeLists)
+ENGINE_LDFLAGS = ["-lnccl", "-libverbs", "-lcuda"]  # what the whole engine links against
 
 
 def init_cfg(M, model, table, rank, head_ip, port, slots, ctx, max_rows, logit_rows, draft=True, pool=False, world=2,

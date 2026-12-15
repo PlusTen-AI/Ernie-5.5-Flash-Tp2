@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "core/log.h"
+#include "core/mem.h"
 #include "kernels/glue/glue.h"
 #include "kernels/sample/sample.h"
 #include "model/layer.h"
@@ -407,7 +408,6 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   }
   aout_ = dmalloc<bf16>(MR * kHidden);
   fout_ = dmalloc<bf16>(MR * kHidden);
-  mix_ = dmalloc<float>(MR * 72);
   post_ = dmalloc<float>(MR * 4);
   comb_ = dmalloc<float>(MR * 16);
   ckv_ = dmalloc<float>(MR * 1024);
@@ -518,7 +518,7 @@ Engine::~Engine() {
   pool_.reset();
   dfree(mem_d_);
   dfree(R_, inp_, t1_, t2_, t3_, t4_, q_, o_, aout_, fout_);
-  dfree(mix_, post_, comb_, ckv_, zp_, lgr_, part_, wts_, mw_);
+  dfree(post_, comb_, ckv_, zp_, lgr_, part_, wts_, mw_);
   dfree(xq_, xs_, rows_, oq_, os_, qf4_, qs_);
   dfree(d_ids_, d_list_, d_cnt_, d_moe_ids_, d_rows_, d_meta_, d_trow_, d_cmeta_);
   dfree(d_smeta_, d_cnt2_, dcand_, slab_, q576p_, lse_, lse_rx_);
@@ -531,19 +531,6 @@ Engine::~Engine() {
 }
 
 // ---- the caches (P125 kv_pool, P146 prefix_ckpt) ----------------------------------------------------------------
-namespace {
-double mem_free_local() {  // MemAvailable (GiB): GB10's driver takes page cache back for CUDA memory
-  FILE* f = std::fopen("/proc/meminfo", "r");
-  if (!f) qlog::fail("kv pool", "cannot read /proc/meminfo");
-  char k[64], u[16];
-  long v = -1, x;
-  while (std::fscanf(f, "%63s %ld %15s", k, &x, u) == 3)
-    if (!std::strcmp(k, "MemAvailable:")) v = x;
-  std::fclose(f);
-  if (v < 0) qlog::fail("kv pool", "no MemAvailable in /proc/meminfo");
-  return v / 1048576.0;
-}
-}  // namespace
 
 void Engine::reset(int slot) {
   hist_.at(slot) = 0;
@@ -568,7 +555,7 @@ long Engine::ckpt_share(int dst, int id) {
 
 std::vector<double> Engine::mem_free_gib() {
   if (!mem_d_) mem_d_ = mem_alloc(s_);  // (P125 off: on the first call)
-  const float v[2] = {float(mem_free_local()), 0.f};
+  const float v[2] = {float(mem_available_gib()), 0.f};
   CUDA_CHECK(cudaMemcpyAsync(mem_d_, v, 8, cudaMemcpyHostToDevice, s_));
   comm_->all_gather_f32(mem_d_, mem_d_ + 4, 2, s_);  // [rank0 ‖ rank1], 2 floats each
   float h[4];
@@ -1560,14 +1547,13 @@ void Engine::trim_finish() {
 
 // mHC: the post of a sublayer's output + the next sublayer's pre (next null: the last post) on rows [o, o + n)
 void Engine::mhc_rows(const MhcW* next, const bf16* out, int o, int n) {
-  if (next) mhc_post_pre(*next, at(out, o, kHidden), at(R_, o, kHcDim), n, at(mix_, o, 72), at(post_, o, 4),
-                         at(comb_, o, 16), at(inp_, o, kHidden), s_);
+  if (next) mhc_post_pre(*next, at(out, o, kHidden), at(R_, o, kHcDim), n, at(post_, o, 4), at(comb_, o, 16),
+                         at(inp_, o, kHidden), s_);
   else mhc_post(at(out, o, kHidden), at(R_, o, kHcDim), at(post_, o, 4), at(comb_, o, 16), n, at(R_, o, kHcDim), s_);
 }
 // the first pre: R = [e, e, e, e], broadcast mixer (every later pre is fused with a post)
 void Engine::mhc_embed(int o, int n) {
-  mhc_pre_embed(L_[0]->ha, at(R_, o, kHcDim), n, at(mix_, o, 72), at(post_, o, 4), at(comb_, o, 16), at(inp_, o, kHidden),
-                s_);
+  mhc_pre_embed(L_[0]->ha, at(R_, o, kHcDim), n, at(post_, o, 4), at(comb_, o, 16), at(inp_, o, kHidden), s_);
 }
 
 void Engine::embed_rows(int r0, int n, cudaStream_t s) {

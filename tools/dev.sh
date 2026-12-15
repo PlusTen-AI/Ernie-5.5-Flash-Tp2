@@ -17,6 +17,10 @@ to_head() {
   else ssh -o BatchMode=yes "$HEAD" "$1"; fi; }
 hsync() {
   if [ -n "$JUMP" ]; then rsync -e "ssh -o BatchMode=yes $JUMP ssh -o BatchMode=yes" "$@"; else rsync "$@"; fi; }
+# what a copy of the repo to the nodes leaves out (sync.sh, agent.sh, tp2.sh, tpn.sh: hsync "${SYNC_X[@]}" …; the
+# server's start copy has its own list, server/control.py SYNC_EXCLUDE)
+SYNC_X=(--exclude .git --exclude .claude --exclude .venv --exclude '__pycache__' --exclude .DS_Store --exclude /ref
+        --exclude /results --exclude /.work --exclude build --exclude CLAUDE.md --exclude tools/site.local.sh)
 on() { case $1 in
     A|"$HN") to_head "$2" ;;
     B|"$WN") to_head "ssh -n -o BatchMode=yes $WORKER $(printf %q "$2")" ;;

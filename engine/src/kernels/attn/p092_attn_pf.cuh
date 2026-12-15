@@ -1,6 +1,7 @@
-// p092_attn_pf.cuh — P2008 dsa_attn_pf: prefill dsa_attn = P2005 (dsa_attn_ws, copied: its tile pipeline unchanged)
-// with the chunk partials kept in L2 and the row's merge reworked. Included by dsa.cu inside its anonymous namespace
-// after p071_dsa_ws.cuh, selected by patch::on(dsa_attn_pf) (P2005's launches: M · chunks > SMs / 2).
+// p092_attn_pf.cuh — P2008 dsa_attn_pf: prefill dsa_attn = P2005 (dsa_attn_ws: its tile pipeline unchanged; P2005's own
+// copy retired 12-14 — this took every call it had, the same wanted() rule) with the chunk partials kept in L2 and the
+// row's merge reworked. Included by dsa.cu inside its anonymous namespace, selected by patch::on(dsa_attn_pf) (P2005's
+// launches: M · chunks > SMs / 2).
 //
 // Bitwise contract — P2005's (= the base's): the same tiles, scores, online softmax, chunk partials, and the same merge
 // arithmetic (M = max(sink, m_c) in chunk order, den = Σ_c expf(m_c − M)·l_c in chunk order + expf(sink − M),

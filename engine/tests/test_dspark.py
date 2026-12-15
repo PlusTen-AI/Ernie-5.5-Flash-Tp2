@@ -7,16 +7,14 @@ vs speculative decoding token for token and logits bit for bit, and the speed (m
         from engine/tests/dspark_accept.py gen) for N = 7 and 4: drafts + the top-2 margin of each Markov step
         → <out>/ref_drafts.pt (copy it to the other node's <out> for the TP=2 run)
   tp2   (both ranks): E55_GPU_LOCK=1 E55_TREE=dspark tools/tp2.sh dsp python3 /work/dev/dspark/src/engine/tests/
-        test_dspark.py tp2 --do agree,lossless,curve,batch2,c4,gate,sampled
+        test_dspark.py tp2 --do agree,lossless,batch2,gate,sampled
         agree     the engine's draft on the stored states (their aux features fed straight into the context rows) vs
                   the reference drafts; the confidence head against the drafts' real acceptance
         lossless  per prompt plain greedy decoding (thinking ≤ --think-cap, then </think> forced, answer ≤ --answer)
                   vs greedy DSpark at N = --ns: identical tokens, and every kept verify row's logits bitwise equal
                   to plain decoding's at that position (row 0 after a rejection: the rollback); tok/s per content
                   type (thinking / the four answers) and the ms split
-        curve     the target step's ms by rows (1 … 8) on one sequence (verify cost per N) + distinct experts
         batch2    two sequences per verify step (tokens checked against plain decoding)
-        c4        four sequences per verify step, N = 1 … 4: four content types, and four code prompts
         gate      confidence-gated verify length (draft block 7, verify while Π σ(conf) ≥ gate) vs fixed N
         sampled   temperature 1.0, top_p 0.95 (generation_config): acceptance and tok/s
         check     short losslessness check at the default config (--depth, --gate-def): per prompt (--names, default
@@ -48,7 +46,7 @@ ap.add_argument("--out", default="/work/dev/dspark/out")
 ap.add_argument("--rank", type=int, default=0)
 ap.add_argument("--head-ip", default="")
 ap.add_argument("--port", type=int, default=29611)
-ap.add_argument("--do", default="agree,lossless,curve,batch2,c4,gate,sampled")
+ap.add_argument("--do", default="agree,lossless,batch2,gate,sampled")  # (curve / variants / c4 removed 12-14: measurements done)
 ap.add_argument("--ns", default="3,4,7")
 ap.add_argument("--think-cap", type=int, default=192)
 ap.add_argument("--answer", type=int, default=256)
@@ -208,6 +206,7 @@ def ref_phase():
 # ---------------------------------------------------------------------------------------------------- engine
 E = chat = None
 RES = {}
+FAILED = []  # the parts whose verdict failed (check): the run exits 1
 MAXR = 1024
 
 
@@ -465,61 +464,6 @@ def lossless():
     RES["speed1"] = {f"{k[0]}/{k[1]}": v for k, v in agg.items()}
 
 
-def curve():
-    """Target step ms by rows on one sequence (the verify cost per N) + distinct experts per layer."""
-    name = "py_code"
-    seq, T, te, forced, _, _ = PLAIN.get(name) or plain(0, encode(PROMPTS[name]), 64, 64)
-    P0 = te + 20 if te > 0 else T + 20
-    prefill(0, seq[:P0])
-    res = {}
-    for n in range(1, 9):
-        ms = []
-        E.expert_count(True)
-        for rep in range(6):
-            E.set_history(0, P0)
-            torch.cuda.synchronize()
-            t = time.time()
-            E.step(iface.DECODE, seq[P0:P0 + n], list(range(P0, P0 + n)), [0], [0, n], True)
-            torch.cuda.synchronize()
-            ms.append((time.time() - t) * 1e3)
-        ex, steps = E.expert_take()
-        ms = sorted(ms)[1:-1]
-        res[n] = (sum(ms) / len(ms), sum(ex[1:]) / 42)
-    say("[curve] target step on one sequence (all-logits verify step, incl. the draft's context rows): rows → ms "
-        "(distinct experts / layer): " + " · ".join(f"{n}: {v[0]:.1f} ({v[1]:.1f})" for n, v in res.items()))
-    RES["curve"] = res
-
-
-def variants():
-    """The draft patches (P801 / P3100) one by one: single stream, greedy, N=4, every prompt (tokens equal plain's by
-    construction — greedy verification). The fastest set stays on for the later phases."""
-    cfgs = [("base", ()), ("lm4", ("draft_lm4",)), ("markov8", ("markov8",)), ("lm4+markov8", ("draft_lm4", "markov8"))]
-    best = None
-    for tag, on in cfgs:
-        for p in DRAFT_PATCHES:
-            E.patch(p, p in on)
-        tok, sec, rounds, dms, acc, ver = 0, 0.0, 0, 0.0, 0, 0
-        for name in NAMES:
-            ref = PLAIN.get(name)
-            st, _, S, _, _ = spec_single(name, encode(PROMPTS[name]), ref, 4, check=False)
-            for seg in st.values():
-                tok += seg[0]
-                sec += seg[1]
-                rounds += seg[2]
-            dms += S["ms_draft"]
-            acc += S["accepted"]
-            ver += S["verified"]
-        ts = tok / sec
-        say(f"[variants] {tag:12s}: {ts:.1f} tok/s · {tok / rounds:.2f} tok/round · accepted {acc / max(1, ver):.3f} of "
-            f"verified · draft {dms / rounds:.2f} ms/round")
-        RES.setdefault("variants", {})[tag] = dict(tok_s=ts, tok_round=tok / rounds, draft_ms=dms / rounds)
-        best = max(best or (0, "", ()), (ts, tag, on))
-    for p in DRAFT_PATCHES:
-        E.patch(p, p in best[2])
-    RES["draft_ms"] = RES["variants"][best[1]]["draft_ms"]
-    say(f"[variants] kept for the next phases: {best[1]}")
-
-
 def multi(names, kws, N, think_cap, answer, gate=0.0, temp=0.0, top_p=1.0, plains=None, label=""):
     """B sequences in slots 0 … B−1 decoding together with DSpark: thinking (≤ think_cap, then </think> forced) and
     answers (≤ answer). Phases timed apart: 'think' rounds while every sequence still thinks, 'answer' rounds while
@@ -599,31 +543,6 @@ def batch2():
     # the plain runs forced </think> at think_cap like multi(): their tokens must match where both exist
     say(f"[batch2] tokens vs plain decoding: {'IDENTICAL' if ok else 'DIFFER'}")
     RES["batch2"] = dict(res=res, ok=ok)
-
-
-def c4():
-    groups = [("mixed", NAMES, [PROMPTS[n] for n in NAMES]), ("code4", list(CODE4), list(CODE4.values()))]
-    # plain c=4 decode, for reference
-    for gname, names, kws in groups:
-        ids = [encode(k) for k in kws]
-        pos = [len(x) for x in ids]
-        n = 24
-        # plain batched decode: the 4 sequences stepped together from their first token on
-        lgs = [prefill(b, ids[b]) for b in range(4)]
-        toks = [int(l.argmax()) for l in lgs]
-        torch.cuda.synchronize()
-        t = time.time()
-        for i in range(n):
-            lg = E.step(iface.DECODE, toks, [p + i for p in pos], [0, 1, 2, 3], [0, 1, 2, 3, 4], False)
-            toks = [int(lg[b].argmax()) for b in range(4)]
-        torch.cuda.synchronize()
-        dt = (time.time() - t) / n
-        say(f"[c4] {gname} plain decode (thinking): {dt * 1e3:.1f} ms/step · {4 / dt:.1f} tok/s aggregate")
-        for b in range(4):
-            E.reset(b)
-        for N in (1, 2, 3, 4):
-            res, _, _ = multi(names, kws, N, 96, 192, label=f"[c4] {gname}")
-            RES.setdefault("c4", {})[f"{gname}/{N}"] = res
 
 
 def c4gate():
@@ -714,6 +633,8 @@ def check():
     say(f"[check] all: tokens {'IDENTICAL' if allok else 'DIFFER'} · logits rows bitwise equal "
         f"{tot['rows'] - tot['bad']}/{tot['rows']} · row 0 after a rejection {tot['after_rej'] - tot['after_rej_bad']}/"
         f"{tot['after_rej']} · rejections across a compressor group end {tot['cross_rej']}")
+    if not allok or tot["bad"]:
+        FAILED.append("check")
 
 
 def draftms():
@@ -817,6 +738,9 @@ def tp2():
         os.makedirs(a.out, exist_ok=True)
         json.dump(RES, open(os.path.join(a.out, "results.json"), "w"), indent=1, default=str)
     E.close()
+    if FAILED:
+        say(f"[dspark] FAILED: {', '.join(FAILED)}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

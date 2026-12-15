@@ -10,6 +10,9 @@ Scenes:
   pack     server.prefill_pack: five prompts at once share fills and LAST steps (several sequences a call, ≤ chunk
            rows); each request's tokens, drafts (MTP-style drafter), checkpoints and reuse = reading alone (plain,
            draft, draft + copy rounds)
+  packrows server.prefill_pack_rows: a burst of three long and two short prompts — no fill takes a long one along, the
+           short ones still share calls (without the limit the long ones share fills); tokens, drafts, checkpoints the
+           same with and without it
   gather   server.prefill_gather_ms: five requests that came in together (arrive, then submitted 4 ms apart), idle and
            while a reply decodes — one fill + one LAST step of all five, their first drafts by one spec_draft (not the
            first prompt alone); tokens, drafts and checkpoints = without the window; a lone request does not wait, an
@@ -21,8 +24,8 @@ Scenes:
   b2       ckpt_restore and ckpt_share answering −1: the request is placed again and read from 0, the same tokens
   e2       a pool smaller than the context: a reply that outgrows it ends with "length", a prompt it can never hold is
            refused, two growing replies share it — no deadlock, no "KV pool full" from the engine
-  place    a request waiting for the one slot is placed ≤ 0.2 s after the slot frees (PLACE_RETRY_S); with MemFree
-           below the floor requests wait and are placed when it comes back
+  place    a request waiting for the one slot is placed ≤ 0.2 s after the slot frees (PLACE_RETRY_S); with free memory
+           (MEM_FIELD, MemAvailable) below the floor requests wait and are placed when it comes back
   forced   thinking budget, loop guard and tool_choice forcing: </think> at the budget (plain and draft rounds; the
            engine's spec_last), the call's tokens after it; a thinking loop (a 5-token pattern, one token) is closed
            at its 256th token in plain, draft and draft + copy rounds, the same reply
@@ -63,6 +66,23 @@ Scenes:
            position up to rings' size, 8 slots): a prompt-end checkpoint makes room as a request does — a long prompt
            sent twice and every warm request of a cold / warm series 8K … 256K reuse len − 1, the same tokens; chunk-end
            checkpoints thinned
+  stagger4 server.prefill_shortest: four 4-chunk prompts arriving a chunk apart — the first one's first token as if
+           alone (≤ 1.1 ×, a virtual clock), none passed over more than the cap; taking turns (off) it is not; the
+           same tokens
+  sharedprefix  P146: a new session sharing an idle session's system prompt takes its checkpoint over into another free
+           slot (ckpt_share from an idle slot) — the idle session's next turn continues its whole history; one slot:
+           restored in place as before; the same tokens
+  pool8    server.pool_full preempt: 8 replies outgrowing a small pool pause, the newest is preempted and read again —
+           none cut, every reply = alone (greedy, seeded, penalised; plain and draft rounds), no deadlock; "end" cuts
+  drounds  server.decode_chunk + decode_rounds: a long prompt arriving while a reply decodes is read in pieces of
+           decode_chunk rows with exactly K decode rounds between two of its calls (K 1 and 3, plain and draft rounds);
+           the same tokens either way
+  idlefloor server.prefill_gather_idle_ms: idle, three requests submitted 40 ms apart with no arrival pending — one
+           fill + one LAST step of all three, on its own (no window) and beside a window; without it the first prompt
+           alone; the same tokens; a lone request waits the floor, none while a reply decodes
+  engines  the boss's 12-14 settings in the engines' serve.model.toml (the plus tree: GLM-5.3-Flash, ERNIE-5.5-Flash,
+           Qwen3.8-Flash-Next, Ergo; an exported engine: its own if it is one of them): decode_chunk 4096 / decode_rounds
+           1, prefill_shortest on, the idle floor 40 ms where prompts pack
 Every scene also checks the fake engine's contract (positions, kinds, caps, pool books) and kvguard's throws == 0."""
 import contextlib
 import os
@@ -105,7 +125,7 @@ import settings  # noqa: E402
 settings.patch_names = lambda root=None: dict(fake_engine.PATCHES)  # (the fake's patches.def)
 from fake_engine import FakeEngine  # noqa: E402
 from kvguard import KvGuard  # noqa: E402
-from scheduler import Req, Scheduler  # noqa: E402
+from scheduler import MIN_PIECE, Req, Scheduler  # noqa: E402
 
 EOS, THINK_END, MSG = 2, 3, 7  # ids < fake_engine.SPECIAL: never drawn by the model's hash
 CALL = [5, 6]                  # a tool call's opening tokens (tool_choice forcing)
@@ -155,7 +175,8 @@ class Run:
 
     def __init__(self, slots=2, ctx=8192, chunk=256, block=0, copy=False, pool_gib=1.0, checkpoints=16, every=1024,
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
-                 align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0):
+                 align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0, gather_idle=0,
+                 drounds=1):
         self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -171,7 +192,7 @@ class Run:
                            checkpoints=checkpoints, checkpoint_every=every, copy=copy, copy_rows=64, copy_match=8,
                            decode_chunk=decode_chunk, msg_start=(MSG,), ckpt_align=align, chunk_big=big,
                            copy_shared=self.eng.cfg["logit_rows"] if copy_shared else 0, pack=pack,
-                           ck_inside=inside, gather_ms=gather)
+                           ck_inside=inside, gather_ms=gather, gather_idle_ms=gather_idle, decode_rounds=drounds)
         self.t = threading.Thread(target=self.s.run, daemon=True, name="sched")
         self.t.start()
 
@@ -313,7 +334,7 @@ def scene_e2():
 
 
 def scene_place():
-    """the waiting request takes the freed slot at once; MemFree below the floor holds requests back"""
+    """the waiting request takes the freed slot at once; free memory below the floor holds requests back"""
     R = Run(slots=1, poll_s=0.1)
     a, b = R.ask(chat(400, 11), 60), R.ask(chat(400, 12), 20)
     a.wait(), b.wait()
@@ -1223,6 +1244,48 @@ def scene_pack():
                   f"{next((s for s in a[2] if a[2][s] != b[2].get(s)), '?')})")
 
 
+def scene_packrows():
+    """server.prefill_pack_rows (with prefill_pack and prefill_gather_ms): a burst of three long prompts and two short
+    ones — with the limit no fill takes a long prompt along (two long ones, or a short one with a long one), the two
+    short ones still share their calls; without it the long ones share fills. Every request's tokens, drafts (MTP-style
+    drafter) and checkpoints are the same with and without the limit."""
+    Ps = [chat(700, 101 + i, msgs=2) for i in range(3)] + [chat(100, 111), chat(110, 112)]
+    longs = {0, 1, 2}
+    got = {}
+    for lim in (0, 256):
+        R = Run(slots=5, chunk=2048, checkpoints=32, pack=True, gather=300, block=4, mtp=True)
+        R.s.pack_rows = lim
+        dr = _drafts_by_slot(R.eng)
+        R.eng.delay = 0.01
+        keys = [R.s.arrive() for _ in Ps]
+        cs = []
+        for p, k in zip(Ps, keys):
+            cs.append(R.ask(p, 40, arr=k))
+            time.sleep(0.004)
+        for c in cs:
+            c.wait()
+        R.stop()
+        for i, c in enumerate(cs):
+            check(c.fin == "length", f"rows {lim}: request {i} ended {c.fin}")
+        who = {c.r.slot.i: i for i, c in enumerate(cs)}
+        fills = [{who[s] for s in a[3]} for a in R.calls("fill") if a[0] == iface.PROMPT]
+        lasts = [{who[s] for s in a[3]} for n, a in R.eng.log if n in ("step", "run") and a[0] == iface.LAST]
+        if lim:
+            check(not any(len(f & longs) > 1 or (f & longs and f - longs) for f in fills),
+                  f"rows {lim}: a long prompt taken along in a fill: {[sorted(f) for f in fills if len(f) > 1]}")
+            check(any({3, 4} <= f for f in fills + lasts),
+                  f"rows {lim}: the short prompts not read together: fills {[sorted(f) for f in fills]}")
+        else:
+            check(any(len(f & longs) > 1 for f in fills), f"rows 0: no fill of two long prompts: {[sorted(f) for f in fills]}")
+        got[lim] = ([c.out for c in cs], {who[s]: d for s, d in dr.items()},
+                    [sorted(p for p, _ in c.r.slot.ck.values()) for c in cs])
+    a, b = got[0], got[256]
+    for i in range(len(Ps)):
+        check(a[0][i] == b[0][i], f"request {i} tokens differ with prefill_pack_rows at {diff(a[0][i], b[0][i])}")
+    check(a[1] == b[1], "the drafter's drafts differ with prefill_pack_rows")
+    check(a[2] == b[2], f"checkpoints {b[2]} with prefill_pack_rows (without: {a[2]})")
+
+
 def scene_gather():
     """server.prefill_gather_ms (with prefill_pack): a burst of five requests that came in together (Scheduler.arrive
     for each, then submitted 4 ms apart as the HTTP front hands them over) — with the window the first prompt is not read
@@ -1330,6 +1393,134 @@ def scene_inside():
           f"refused save: {c.fin}, checkpoints {held}, free buffers {len(R.s.ck_free)} of 4")
 
 
+def _clock(log, slot, F=64):
+    """a virtual clock over an engine log (a call costs F + its prompt rows; a decode round F) → the time slot's prompt
+    gave its first token (its LAST step's end)"""
+    t = 0
+    for n, a in log:
+        if n == "fill" and a[0] == iface.PROMPT or n in ("step", "run") and a[0] == iface.LAST:
+            t += F + len(a[1])
+            if a[0] == iface.LAST and slot in a[3]:
+                return t
+        elif n in ("spec_round", "spec_copy", "spec_round_copy") or n == "run" and a[0] == iface.DECODE:
+            t += F
+    return None
+
+
+def scene_stagger4():
+    """server.prefill_shortest: four prompts of four chunks each, each arriving while the one before is read (one chunk
+    apart) — the first one's first token comes as if it were read alone (≤ 1.1 × on a virtual clock: a call F + its
+    rows), none passed over more than N calls at a time; with the setting off (prompts take turns) the first one's comes
+    near the end (the bug); the same tokens either way"""
+    Ps = [chat(900, 120 + i, msgs=2) for i in range(4)]
+    N = 3
+
+    def run(order, n):
+        R = Run(slots=4, chunk=256, checkpoints=16, block=4)
+        R.s.shortest = order
+        cs, todo, f = [], [], R.eng.fill
+        for p in Ps[:n]:
+            c = Client(p, 8)
+            c.th = R.t
+            cs.append(c)
+        todo += cs[1:]
+
+        def fill(*a):  # (the next request arrives with each prompt chunk of the one before)
+            out = f(*a)
+            if a[0] == iface.PROMPT and todo:
+                R.s.submit(todo.pop(0).r)
+            return out
+        R.eng.fill = fill
+        R.s.submit(cs[0].r)
+        for c in cs:
+            c.wait()
+        R.stop()
+        return [c.out for c in cs], _clock(R.eng.log, cs[0].r.slot.i), max(c.r.skips_max for c in cs), \
+            [_clock(R.eng.log, c.r.slot.i) for c in cs]
+    alone = run(0, 1)
+    off, on = run(0, 4), run(N, 4)
+    _out("stagger4", f"first request's first token (virtual): alone {alone[1]} · turns {off[1]} · shortest {on[1]}; "
+                     f"all four: turns {off[3]} · shortest {on[3]}; a prompt waited at most {on[2]} rows of others "
+                     f"(cap {N} × 256)")
+    check(off[1] > 1.1 * alone[1], f"turns: the first request's first token {off[1]} (alone {alone[1]}) — the scene "
+                                   "does not show the bug")
+    check(on[1] <= 1.1 * alone[1], f"shortest: the first request's first token {on[1]} (alone {alone[1]})")
+    # (the cap is checked before a call: the call that crosses it, ≤ a chunk, is the most past it)
+    check(on[2] <= (N + 1) * 256, f"shortest: a prompt waited {on[2]} rows of others (cap {N} × 256 + one call)")
+    check(on[0] == off[0] and on[0][0] == alone[0][0],
+          f"tokens differ: request {next(i for i in range(4) if on[0][i] != off[0][i]) if on[0] != off[0] else 0}")
+
+
+def scene_sharedprefix():
+    """P146: an idle session A (a long history) and a new session B whose prompt shares only A's first messages (its
+    system prompt): B takes A's checkpoint over into another free slot (ckpt_share from the idle slot) instead of
+    restoring it in A's slot — A's next turn continues its whole history; the same tokens as each read cold. With no
+    other free slot B restores in place, as before."""
+    S = chat(800, 130, msgs=2)
+    A1, B = S + chat(3000, 131, msgs=4), S + chat(600, 132, msgs=2)
+    cold = {}
+    for name, p in (("B", B),):
+        R = Run(slots=1, chunk=256, every=256, checkpoints=32)
+        cold[name] = R.ask(p, 30).wait().out
+        R.stop()
+    R = Run(slots=4, chunk=256, every=256, checkpoints=32)
+    a1 = R.ask(A1, 40).wait()
+    b = R.ask(B, 30).wait()
+    A2 = A1 + a1.out + chat(200, 133, 1)
+    hist = len(A1) + len(a1.out) - 1
+    a2 = R.ask(A2, 30).wait()
+    R.stop()
+    R0 = Run(slots=1, chunk=256, every=256, checkpoints=32)
+    a2c = R0.ask(A2, 30).wait().out
+    R0.stop()
+    _out("sharedprefix", f"B: {b.r.reuse} {b.r.cached} · A's next turn: {a2.r.reuse} {a2.r.cached} of history {hist}")
+    check(b.r.reuse.startswith("shared from slot") and 0 < b.r.cached <= len(S) + 1,
+          f"B: {b.r.reuse} {b.r.cached} (want A's checkpoint taken over: shared from A's slot)")
+    check(a2.r.reuse == "continued" and a2.r.cached >= hist - 1,
+          f"A's next turn reused {a2.r.cached} ({a2.r.reuse}) of its history {hist}")
+    check(b.out == cold["B"] and a2.out == a2c, "tokens differ from the cold reads")
+    R = Run(slots=1, chunk=256, every=256, checkpoints=32)  # no other free slot: in place, as before
+    R.ask(A1, 40).wait()
+    b1 = R.ask(B, 30).wait()
+    R.stop()
+    check(b1.r.reuse == "via checkpoint" and b1.out == cold["B"], f"one slot: B {b1.r.reuse} {b1.r.cached}")
+
+
+def scene_pool8():
+    """server.pool_full preempt: 8 slots, a pool of 2,048 tokens (each reply 400 tokens past its 64-token reservation,
+    8 × 614 > 2,048): replies that cannot grow pause; when none can go on the newest is preempted and read again from
+    its prompt + reply so far — every request ends at max_tokens with exactly the tokens it gets alone (greedy, seeded,
+    penalised; plain decoding and draft rounds), its stream contiguous; no "length" cut, no deadlock (every wait
+    bounded), the pool's books exact. With pool_full "end" (the default) replies are cut (the bug)."""
+    Ps = [chat(150, 140 + i, msgs=2) for i in range(8)]
+    kws = [{}, {"temp": 0.8, "seed": 3}, {}, {"pen": (1.1, 0.0, 0.0)}, {"temp": 0.6, "seed": 9}, {}, {}, {}]
+    M = 400
+    for block in (4, 0):
+        R = Run(slots=8, block=block, chunk=256, pool_gib=1.0, reserve=64, checkpoints=16)
+        alone = [R.ask(p, M, **k).wait().out for p, k in zip(Ps, kws)]
+        R.stop()
+        for mode in ("end", "preempt"):
+            R = Run(slots=8, block=block, chunk=256, pool_gib=0.25, reserve=64, checkpoints=16)
+            R.kv.preempt = mode == "preempt"
+            cs = [R.ask(p, M, **k) for p, k in zip(Ps, kws)]
+            for c in cs:
+                c.wait(60)
+            R.stop()
+            cut = [i for i, c in enumerate(cs) if len(c.out) < M]
+            _out("pool8", f"block {block} {mode}: cut {cut} · full ends {R.kv.full_ends} · pauses {R.kv.pauses} · "
+                          f"preempted {R.kv.preempts} ({[c.r.preempts for c in cs]})")
+            if mode == "end":
+                check(cut and R.kv.full_ends, f"block {block} end: no reply cut — the scene does not fill the pool")
+                continue
+            check(not cut and R.kv.full_ends == 0 and all(c.fin == "length" for c in cs),
+                  f"block {block}: replies cut {cut} · full ends {R.kv.full_ends} · {[c.fin for c in cs]}")
+            check(R.kv.preempts and R.kv.pauses, f"block {block}: preempted {R.kv.preempts}, paused {R.kv.pauses} "
+                                                 "(the pool never filled)")
+            for i, c in enumerate(cs):
+                check(c.out == alone[i], f"block {block}: request {i} (preempted {c.r.preempts}×) differs from alone at "
+                                         f"{diff(c.out, alone[i])}")
+
+
 class _RingCk(FakeEngine):
     """a checkpoint that grows with its position up to rings' size (Ergo: 48 sliding rings × 1 KiB × min(q, 576) +
     5 drafter rings × 768 B × min(q, 32,896), 2 MiB chunks) — up to 2.3 × the positional KV of checkpoint_every tokens"""
@@ -1387,10 +1578,163 @@ def scene_ckroom():
         fake_engine.CHUNK = old
 
 
-SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "gather": scene_gather, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
+def scene_drounds():
+    """server.decode_chunk + server.decode_rounds K: reply A decodes; prompt B (several chunks) arrives — B's calls carry
+    ≤ decode_chunk rows each and exactly K decode rounds run between two of them while A decodes (K 1: the loop's own,
+    as before; K 3); B's first call does not wait; A's and B's tokens the same for every K (plain and draft rounds)"""
+    A, B = chat(120, 140), chat(3000, 141, msgs=2)
+    for mode, kw in (("draft", {"block": 4}), ("plain", {})):
+        got = {}
+        for K in (1, 3):
+            R = Run(slots=2, chunk=2048, decode_chunk=512, checkpoints=16, drounds=K, **kw)
+            R.eng.delay = 0.002  # (a step takes a while: A still decodes through B's read)
+            a = R.ask(A, 900)
+            while len(a.out) < 40:  # (A's own prompt call K passes back: a new prompt is not held)
+                time.sleep(0.002)
+            n0 = len(R.eng.log)
+            b = R.ask(B, 8).wait()
+            still = not a.ev.is_set()
+            a.wait()
+            R.stop()
+            tag, sb = f"{mode} K {K}", b.r.slot.i
+            check(still, f"{tag}: reply A ended before B's read did (the scene does not show the rounds)")
+            seq = []  # B's prompt calls ("p", rows) and the decode rounds between them, from B's placement on
+            for n, x in R.eng.log[n0:]:
+                if n == "fill" and x[0] == iface.PROMPT and sb in x[3] or n in ("step", "run") and x[0] == iface.LAST \
+                        and sb in x[3]:
+                    seq.append(("p", len(x[1])))
+                    if x[0] == iface.LAST:
+                        break
+                elif n in ("spec_round", "spec_copy", "spec_round_copy") or n == "run" and x[0] == iface.DECODE:
+                    seq.append(("d", 0))
+            pis = [i for i, x in enumerate(seq) if x[0] == "p"]
+            gaps = [pis[j + 1] - pis[j] - 1 for j in range(len(pis) - 1)]
+            big = [x[1] for x in seq if x[0] == "p" and x[1] >= 512 + MIN_PIECE]  # (a chunk's rest < MIN_PIECE joins)
+            _out("drounds", f"{tag}: B's {len(pis)} prompt calls, decode rounds between them {gaps}")
+            check(len(pis) >= 5 and not big, f"{tag}: B's prompt calls {[x[1] for x in seq if x[0] == 'p']} rows "
+                                             "(≥ 5 pieces of 512, a chunk's rest < MIN_PIECE with its last)")
+            check(all(g == K for g in gaps), f"{tag}: decode rounds between B's prompt calls {gaps} (K {K})")
+            check(pis[0] <= 1, f"{tag}: B's first call after {pis[0]} rounds (not held: none or the pass's own)")
+            got[K] = (a.out, b.out)
+        check(got[1] == got[3], f"{mode}: tokens differ with decode_rounds 3")
+
+
+def scene_idlefloor():
+    """server.prefill_gather_idle_ms (with prefill_pack): a burst whose requests reach the server 40 ms apart with no
+    arrival pending (a client on a jittery link) — idle, with the floor one fill and one LAST step of all three, on its
+    own (no window: GLM-5.3-Flash's form) and beside a window (ERNIE's, Qwen's); without it the first prompt alone; the
+    same tokens. A lone request on an idle server waits the floor; while a reply decodes, not."""
+    Ps = [chat(140 + 7 * i, 180 + i) for i in range(3)]
+    A = chat(200, 190)
+    got = {}
+    for g, gi in ((0, 0), (0, 200), (100, 200)):
+        R = Run(slots=6, chunk=2048, checkpoints=32, pack=True, gather=g, gather_idle=gi)
+        R.eng.delay = 0.01
+        n0 = len(R.eng.log)
+        cs = []
+        for p in Ps:
+            cs.append(R.ask(p, 30))
+            time.sleep(0.04)
+        for c in cs:
+            c.wait()
+        R.stop()
+        tag, sl = f"window {g} floor {gi}", sorted(c.r.slot.i for c in cs)
+        log = R.eng.log[n0:]
+        fills = [x for n, x in log if n == "fill" and x[0] == iface.PROMPT and set(x[3]) <= set(sl)]
+        lasts = [x for n, x in log if n in ("step", "run") and x[0] == iface.LAST]
+        if gi:
+            check(len(fills) == 1 and sorted(fills[0][3]) == sl and len(lasts) == 1 and sorted(lasts[0][3]) == sl,
+                  f"{tag}: fills {[x[3] for x in fills]}, LAST steps {[x[3] for x in lasts]} (one each of {sl})")
+        else:
+            check(len(fills) > 1 and len(fills[0][3]) == 1, f"{tag}: fills {[x[3] for x in fills]} (the first prompt "
+                  "alone)")
+        got[(g, gi)] = [c.out for c in cs]
+    for k in ((0, 200), (100, 200)):
+        for i in range(3):
+            check(got[(0, 0)][i] == got[k][i], f"window {k[0]} floor {k[1]}: request {i} tokens differ at "
+                                               f"{diff(got[(0, 0)][i], got[k][i])}")
+    R = Run(slots=2, chunk=2048, pack=True, gather_idle=200, block=4)
+    R.eng.delay = 0.01  # (a step takes a while: the reply below still decodes when the next request comes)
+    c = R.ask(Ps[0], 4).wait()
+    lone = c.r.t_first - c.r.t0
+    a = R.ask(A, 400)
+    while not a.out:
+        time.sleep(0.005)
+    d = R.ask(Ps[1], 4).wait()
+    busy = d.r.t_first - d.r.t0
+    still = not a.ev.is_set()
+    a.wait()
+    R.stop()
+    _out("idlefloor", f"floor 0.2 s: a lone request's first token after {lone:.3f} s, beside a decoding reply {busy:.3f} s")
+    check(0.19 <= lone < 0.4, f"idle floor 0.2 s: a lone request's first token after {lone:.3f} s")
+    check(still and busy < 0.15, f"idle floor 0.2 s, a reply decoding ({'still' if still else 'NOT any more'}): a new "
+                                 f"request's first token after {busy:.3f} s (no floor)")
+
+
+# the boss's 12-14 serving order (results/runs/2026-12-14-concurrency/conc4.md): folder → server settings
+ENGINES = {"glm-5.3-flash": {"decode_chunk": 4096, "decode_rounds": 1, "prefill_shortest": 4,
+                             "prefill_gather_idle_ms": 40},
+           "ernie-5.5-flash": {"decode_chunk": 4096, "decode_rounds": 1, "prefill_shortest": 4,
+                               "prefill_gather_idle_ms": 40},
+           "qwen3.8-flash-next": {"decode_chunk": 4096, "decode_rounds": 1, "prefill_shortest": 2,
+                                  "prefill_gather_idle_ms": 40},
+           "ergo": {"decode_chunk": 4096, "decode_rounds": 1, "prefill_shortest": 8, "prefill_gather_idle_ms": 0}}
+
+
+def scene_engines():
+    """the engines' serve.model.toml carry the 12-14 settings (ENGINES) — and each one works there: decode_chunk below
+    the chunk (else it does nothing) or equal to it (Ergo: already so), the idle floor only with prefill_pack, the aging
+    cap prefill_shortest × chunk = 32,768 rows"""
+    import shutil
+    import tempfile
+
+    class Every:
+        def __contains__(self, k):
+            return True
+    trees = {}
+    mods = os.path.join(os.path.dirname(ROOT), "models")
+    if not os.path.exists(os.path.join(ROOT, "plus.toml")):  # the plus tree's common/: every engine's folder
+        for m in ENGINES:
+            trees[m] = os.path.join(mods, m)
+    else:  # an exported engine: itself, when it is one of them (plus.toml short)
+        with open(os.path.join(ROOT, "plus.toml")) as f:
+            short = next((ln.split('"')[1] for ln in f if ln.startswith("short")), "")
+        m = {"glm53f": "glm-5.3-flash", "e55": "ernie-5.5-flash", "q38": "qwen3.8-flash-next",
+             "ergo": "ergo"}.get(short)
+        if m:
+            trees[m] = ROOT
+    if not trees:
+        _out("engines", "not one of the four engines: nothing to check")
+        return
+    keep = settings.patch_names
+    settings.patch_names = lambda root=None: Every()  # (an alias to a patch: the model's patches.def, not the fake's)
+    try:
+        for m, tree in trees.items():
+            tmp = tempfile.mkdtemp(prefix="sched-engines-")
+            try:
+                shutil.copy(os.path.join(ROOT, "serve.toml"), tmp)
+                shutil.copy(os.path.join(tree, "serve.model.toml"), tmp)
+                sv = settings.defaults(tmp)[0]["server"]
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            want = ENGINES[m]
+            have = {k: sv[k] for k in want}
+            _out("engines", f"{m}: {have} · chunk {sv['chunk']} · prefill_pack {sv['prefill_pack']}")
+            check(have == want, f"{m}: {have} (the 12-14 settings: {want})")
+            check(sv["decode_chunk"] <= sv["chunk"], f"{m}: decode_chunk {sv['decode_chunk']} > chunk {sv['chunk']}")
+            check(not sv["prefill_gather_idle_ms"] or sv["prefill_pack"], f"{m}: the idle floor without prefill_pack")
+            check(sv["prefill_shortest"] * sv["chunk"] == 32768, f"{m}: aging cap {sv['prefill_shortest']} × "
+                                                                f"{sv['chunk']} rows (32,768)")
+    finally:
+        settings.patch_names = keep
+
+
+SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
-          "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom}
+          "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
+          "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,
+          "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

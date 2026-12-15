@@ -1,7 +1,7 @@
 // mhc.cu — mHC pre / post / head (contract and the exact arithmetic: mhc.h). Pre, post + pre and the layer-0 pre are
 // the common library's schedules (kernels/mhc/mhc_lib.cuh) under ERNIE's policy, chosen here by M and the patch
-// switches (P2400 mhc_dec, P2401 mhc_big, P2402 mhc_fuse, P2403 mhc_prefill, P2404 mhc_rows_pdl, P2405 mhc_verify, P2406
-// mhc_verify64 — every one the base's bits); the last post alone (k_post) and hc_head (k_head) are this engine's.
+// switches (P2401 mhc_big, P2402 mhc_fuse, P2403 mhc_prefill, P2405 mhc_verify, P2406 mhc_verify64 — every one the
+// base's bits); the last post alone (k_post) and hc_head (k_head) are this engine's.
 #include "kernels/mhc/mhc.h"
 
 #include <cmath>
@@ -19,7 +19,7 @@ namespace {
 namespace lib = mhclib;
 using P = MhcPolicy;
 constexpr int kMaxRows = 8192;  // rows a call (the engine's row limit, kernels/linear kMaxRows): the workspace
-constexpr int kVerifyM = 32, kVerify64M = 64, kDecM = 16, kFuseM = 256;  // P2405 / P2406 / P2400 limits, P2402 / P2403 from
+constexpr int kVerifyM = 32, kVerify64M = 64, kBigM = 16, kFuseM = 256;  // P2405 / P2406 limits, P2401 above, P2402 / P2403 from
 
 std::vector<float> f32(const Weights& W, const std::string& n) {
   auto b = W.slice(n);
@@ -157,32 +157,26 @@ void run(const MhcW& m, bf16* R, const bf16* out, int M, float* post, float* com
   if (M <= kVerifyM && patch::on(patch::mhc_verify)) return lib::chunk_rows<P, MODE>(a, lib::kDecRB, true, s);  // P2405
   if (M <= kVerify64M && patch::on(patch::mhc_verify) && patch::on(patch::mhc_verify64))
     return lib::chunk_rows<P, MODE>(a, lib::kDecRB, true, s);  // P2406
-  if (M <= kDecM && patch::on(patch::mhc_dec))
-    return lib::chunk_rows<P, MODE>(a, lib::kPfRB, patch::on(patch::mhc_rows_pdl), s);  // P2400 (P2404)
   if constexpr (MODE == 1)
     if (M >= kFuseM && patch::on(patch::mhc_prefill)) return lib::pf<P, MODE>(a, 2, s);  // P2403
   if (M >= kFuseM && patch::on(patch::mhc_fuse)) {  // P2402 (the layer-0 pre: pf2, 4 row blocks a CTA)
     if constexpr (MODE == 2) return lib::pf2<P, MODE>(a, 4, false, s);
     else return lib::pf<P, MODE>(a, 1, s);
   }
-  if (M > kDecM && patch::on(patch::mhc_big)) return lib::chunk_rows<P, MODE>(a, lib::kPfRB, false, s);  // P2401
+  if (M > kBigM && patch::on(patch::mhc_big)) return lib::chunk_rows<P, MODE>(a, lib::kPfRB, false, s);  // P2401
   lib::base<P, MODE>(a, s);
 }
 }  // namespace
 
-void mhc_pre(const MhcW& m, const bf16* R, int M, float* mix, float* post, float* comb, bf16* inp, cudaStream_t s) {
-  (void)mix;
+void mhc_pre(const MhcW& m, const bf16* R, int M, float* post, float* comb, bf16* inp, cudaStream_t s) {
   run<0>(m, const_cast<bf16*>(R), nullptr, M, post, comb, inp, s);
 }
 
-void mhc_post_pre(const MhcW& m, const bf16* out, bf16* R, int M, float* mix, float* post, float* comb, bf16* inp,
-                  cudaStream_t s) {
-  (void)mix;
+void mhc_post_pre(const MhcW& m, const bf16* out, bf16* R, int M, float* post, float* comb, bf16* inp, cudaStream_t s) {
   run<1>(m, R, out, M, post, comb, inp, s);
 }
 
-void mhc_pre_embed(const MhcW& m, const bf16* R, int M, float* mix, float* post, float* comb, bf16* inp, cudaStream_t s) {
-  (void)mix;
+void mhc_pre_embed(const MhcW& m, const bf16* R, int M, float* post, float* comb, bf16* inp, cudaStream_t s) {
   run<2>(m, const_cast<bf16*>(R), nullptr, M, post, comb, inp, s);
 }
 
@@ -191,8 +185,6 @@ void mhc_post(const bf16* out, const bf16* R, const float* post, const float* co
   k_post<<<M, 256, 0, s>>>(out, R, post, comb, Rout);
   CUDA_CHECK(cudaGetLastError());
 }
-
-void mhc_p164_rows(int r) { mhclib::g_rows_force = r; }
 
 void hc_head(const HcHead& h, const bf16* R, const int* rows, int n, bf16* out, cudaStream_t s) {
   if (n <= 0) return;

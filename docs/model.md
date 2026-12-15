@@ -43,7 +43,8 @@ pre    = sigmoid(mixes[0:4]·scale0 + base[0:4]) + 1e-6
 post   = 2 · sigmoid(mixes[4:8]·scale1 + base[4:8])
 comb   = softmax_row(mixes[8:24].view(4,4)·scale2 + base[8:24]) + 1e-6
 comb  /= colsum(comb) + 1e-6;  19× { comb /= rowsum + 1e-6; comb /= colsum + 1e-6 }
-input  = RMSNorm_w(bf16(Σ_j pre_j · R_j))                  # the stored bf16 R; w = input_layernorm / post_attention_layernorm
+input  = bf16(bf16(s) · rsqrt(Σ s²/4096 + 1e-6) · w),  s = Σ_j pre_j · R_j (fp32)   # the stored bf16 R; the RMS from the
+         # fp32 s, the scaled value bf16(s); w = input_layernorm / post_attention_layernorm
 ```
 
 Post: `r_j = fma(c3j, R_3, fma(c2j, R_2, fma(c1j, R_1, fma(c0j, R_0, post_j · out))))` (fp32, c = comb[i][j]),

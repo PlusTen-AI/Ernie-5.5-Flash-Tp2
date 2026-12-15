@@ -383,6 +383,114 @@ __device__ __noinline__ void select_row(const float* lg, int ncand, int p, const
   else select_rest_wide<U>(lg, ncand, p, b1, need, h, out, rec, rrank);
 }
 
+// P2100's k32 chain for the ring stage's keys 8q … 8q+7 in the base orientation (heads on M, keys on N) and its
+// butterfly — P2101's and P2105's one code: returns ((r3 + x1) + x2) + x3, on lanes < 8 key 8q + 2t + (g & 1)'s logit
+// (other lanes: partial sums, unused). qrow / qs / wts: row r's query codes, scales and head weights.
+__device__ __forceinline__ float k32_group(const uint8_t* ring, int q, const uint8_t* qrow, const uint8_t* __restrict__ qs,
+                                           const float* __restrict__ wts, int r) {
+  const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  float acc[4][4];
+#pragma unroll
+  for (int m = 0; m < 4; m++) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
+  const uint8_t* kk8 = ring + (8 * q + g) * KS;
+  const uint32_t sbk = *reinterpret_cast<const uint32_t*>(kk8 + 64);
+#pragma unroll 1
+  for (int kk = 0; kk < 4; kk++) {
+    const uint32_t b0 = gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(kk8 + 16 * kk + 2 * t));
+    const uint32_t b1 = gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(kk8 + 16 * kk + 8 + 2 * t));
+    const uint32_t sfb = (sbk >> (8 * kk)) & 0xFF;
+#pragma unroll
+    for (int m = 0; m < 4; m++) {
+      const int h0 = 16 * m + g;
+      gk::mma_e2m1_e2m1(acc[m], gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + h0 * 64 + 16 * kk + 2 * t)),
+                    gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + (h0 + 8) * 64 + 16 * kk + 2 * t)),
+                    gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + h0 * 64 + 16 * kk + 8 + 2 * t)),
+                    gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + (h0 + 8) * 64 + 16 * kk + 8 + 2 * t)),
+                    b0, b1, qs[((size_t)r * 64 + h0 + 8 * (lane & 1)) * 4 + kk], sfb);
+    }
+  }
+  float v[4][2];
+#pragma unroll
+  for (int m = 0; m < 4; m++) {
+    const float w0 = wts[(size_t)r * 64 + 16 * m + g], w1 = wts[(size_t)r * 64 + 16 * m + g + 8];
+    v[m][0] = fmaxf(acc[m][0], 0.f) * w0 + fmaxf(acc[m][2], 0.f) * w1;  // key 2t
+    v[m][1] = fmaxf(acc[m][1], 0.f) * w0 + fmaxf(acc[m][3], 0.f) * w1;  // key 2t+1
+  }
+  const int jk = g & 1, k1 = (g >> 1) & 1, k2 = (g >> 2) & 1;
+  float r1[4];
+#pragma unroll
+  for (int m = 0; m < 4; m++) {
+    const float snd = jk ? v[m][0] : v[m][1];
+    r1[m] = (jk ? v[m][1] : v[m][0]) + __shfl_xor_sync(0xffffffffu, snd, 4);
+  }
+  float r2[2];
+#pragma unroll
+  for (int i = 0; i < 2; i++) {
+    const float snd = k1 ? r1[2 * i] : r1[2 * i + 1];
+    r2[i] = (k1 ? r1[2 * i + 1] : r1[2 * i]) + __shfl_xor_sync(0xffffffffu, snd, 8);
+  }
+  const float snd = k2 ? r2[0] : r2[1];
+  const float r3 = (k2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, snd, 16);
+  const float x1 = __shfl_down_sync(0xffffffffu, r3, 8), x2 = __shfl_down_sync(0xffffffffu, r3, 16),
+              x3 = __shfl_down_sync(0xffffffffu, r3, 24);
+  return ((r3 + x1) + x2) + x3;
+}
+
+// P2101's k64 sequence over one ring stage, keys × heads — P2101's and P2105's one code: the stage's 4 blocks × 4 head
+// tiles as one straight sequence of steps; step i's MMAs are issued before step i−1's epilogue (leaves, butterfly,
+// running sum over the tiles); at each block's end at_block(blk, s) with the block's sum s (lanes t < 2: key
+// 16·blk + g + 8t of the stage). QB / SB / WA / WB: the row's query fragments, scales and head weights; SAv: the
+// blocks' key scales.
+template <class F>
+__device__ __forceinline__ void k64_stage(const uint8_t* ring, const uint32_t (&QB)[8][2][2], const uint32_t (&SB)[8],
+                                          const float (&WA)[8], const float (&WB)[8], const uint32_t (&SAv)[SK / 16],
+                                          F&& at_block) {
+  const int lane = threadIdx.x & 31, t = lane & 3;
+  // ldmatrix row address of this lane inside a 16-key block (matrices: keys 0–7 / 8–15 × bytes 0–15 / 16–31)
+  const int lrow16 = (lane & 7) + 8 * ((lane >> 3) & 1), lcol = 16 * (lane >> 4);
+  const bool odd = t & 1;
+  float acc[2][2][4];  // [step parity][half hf][fragment]
+  uint32_t A[2][4];
+  float sblk = 0.f;
+#pragma unroll
+  for (int i = 0; i <= 4 * (SK / 16); i++) {
+    if (i < 4 * (SK / 16)) {
+      const int blk = i >> 2, m = i & 3;
+      if (m == 0) {
+#pragma unroll
+        for (int kq = 0; kq < 2; kq++)
+          ldsm_x4(A[kq][0], A[kq][1], A[kq][2], A[kq][3], ring + (16 * blk + lrow16) * KS + 32 * kq + lcol);
+      }
+      float(&a)[2][4] = acc[i & 1];
+#pragma unroll
+      for (int hf = 0; hf < 2; hf++) a[hf][0] = a[hf][1] = a[hf][2] = a[hf][3] = 0.f;
+#pragma unroll
+      for (int hf = 0; hf < 2; hf++) mma_k64<0>(a[hf], A[0], QB[2 * m + hf][0][0], QB[2 * m + hf][0][1], SAv[blk], SB[2 * m + hf]);
+#pragma unroll
+      for (int hf = 0; hf < 2; hf++) mma_k64<2>(a[hf], A[1], QB[2 * m + hf][1][0], QB[2 * m + hf][1][1], SAv[blk], SB[2 * m + hf]);
+    }
+    if (i > 0) {
+      const int blk = (i - 1) >> 2, mm = (i - 1) & 3;
+      const float(&a)[2][4] = acc[(i - 1) & 1];
+      float v[2][2];  // [hf][key g / g+8]
+#pragma unroll
+      for (int hf = 0; hf < 2; hf++) {
+        const float w0 = WA[2 * mm + hf], w1 = WB[2 * mm + hf];
+        v[hf][0] = fmaxf(a[hf][0], 0.f) * w0 + fmaxf(a[hf][1], 0.f) * w1;
+        v[hf][1] = fmaxf(a[hf][2], 0.f) * w0 + fmaxf(a[hf][3], 0.f) * w1;
+      }
+      // level 1 (g' = 2t, 2t+1): in the lane; level 2 (lanes xor 1): even t keeps key g, odd t key g + 8;
+      // level 3 (lanes xor 2): the tile's sum for this lane's key
+      const float u0 = v[0][0] + v[1][0], u1 = v[0][1] + v[1][1];
+      const float snd = odd ? u0 : u1;
+      const float r2 = (odd ? u1 : u0) + __shfl_xor_sync(0xffffffffu, snd, 1);
+      const float tm = r2 + __shfl_xor_sync(0xffffffffu, r2, 2);
+      sblk = mm == 0 ? tm : sblk + tm;
+      if (mm == 3) at_block(blk, sblk);
+    }
+  }
+}
+
 // grid: ⌈n / 8⌉ row groups × ks_n key splits of kr keys (split fastest). Warp w: row r0 + 8·grp + w over the CTA's
 // keys. lg [n][ldl] fp32; hist [n][2048] (zero on entry, zeroed again by the selecting CTA); ctr per group (zero, reset).
 // P2107 dsa_sel_rec (rec non-null; the position split, meta = the select's view, gmeta = the rows' own): the rows'
@@ -443,9 +551,6 @@ __global__ void __launch_bounds__(256, 2)
   __syncthreads();
   uint32_t* hrow = S.hist[warp];
   float* lrow = lg + (size_t)ri * ldl;
-  // ldmatrix row address of this lane inside a 16-key block (matrices: keys 0–7 / 8–15 × bytes 0–15 / 16–31)
-  const int lrow16 = (lane & 7) + 8 * ((lane >> 3) & 1), lcol = 16 * (lane >> 4);
-  const bool odd = t & 1;
   // ---- rounds over the distinct slots of the group's working rows (prefill lanes: usually one)
   uint32_t done = 0;
   for (;;) {
@@ -502,54 +607,11 @@ __global__ void __launch_bounds__(256, 2)
         for (int q = 0; q < 2 * SK / 16; q++) {
           const int n0 = kst + 8 * q;
           if (n0 >= ncand) break;
-          float acc[4][4];
-#pragma unroll
-          for (int m = 0; m < 4; m++) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
-          const uint8_t* kk8 = ring + (8 * q + g) * KS;
-          const uint32_t sbk = *reinterpret_cast<const uint32_t*>(kk8 + 64);
-#pragma unroll 1
-          for (int kk = 0; kk < 4; kk++) {
-            const uint32_t b0 = gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(kk8 + 16 * kk + 2 * t));
-            const uint32_t b1 = gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(kk8 + 16 * kk + 8 + 2 * t));
-            const uint32_t sfb = (sbk >> (8 * kk)) & 0xFF;
-#pragma unroll
-            for (int m = 0; m < 4; m++) {
-              const int h0 = 16 * m + g;
-              gk::mma_e2m1_e2m1(acc[m], gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + h0 * 64 + 16 * kk + 2 * t)),
-                            gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + (h0 + 8) * 64 + 16 * kk + 2 * t)),
-                            gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + h0 * 64 + 16 * kk + 8 + 2 * t)),
-                            gk::e2m1x4_expand(*reinterpret_cast<const uint16_t*>(qrow + (h0 + 8) * 64 + 16 * kk + 8 + 2 * t)),
-                            b0, b1, qs[((size_t)r * 64 + h0 + 8 * (lane & 1)) * 4 + kk], sfb);
-            }
-          }
-          float v[4][2];
-#pragma unroll
-          for (int m = 0; m < 4; m++) {
-            const float w0 = wts[(size_t)r * 64 + 16 * m + g], w1 = wts[(size_t)r * 64 + 16 * m + g + 8];
-            v[m][0] = fmaxf(acc[m][0], 0.f) * w0 + fmaxf(acc[m][2], 0.f) * w1;  // key 2t
-            v[m][1] = fmaxf(acc[m][1], 0.f) * w0 + fmaxf(acc[m][3], 0.f) * w1;  // key 2t+1
-          }
-          const int jk = g & 1, k1 = (g >> 1) & 1, k2 = (g >> 2) & 1;
-          float r1[4];
-#pragma unroll
-          for (int m = 0; m < 4; m++) {
-            const float snd = jk ? v[m][0] : v[m][1];
-            r1[m] = (jk ? v[m][1] : v[m][0]) + __shfl_xor_sync(0xffffffffu, snd, 4);
-          }
-          float r2[2];
-#pragma unroll
-          for (int i = 0; i < 2; i++) {
-            const float snd = k1 ? r1[2 * i] : r1[2 * i + 1];
-            r2[i] = (k1 ? r1[2 * i + 1] : r1[2 * i]) + __shfl_xor_sync(0xffffffffu, snd, 8);
-          }
-          const float snd = k2 ? r2[0] : r2[1];
-          const float r3 = (k2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, snd, 16);
-          const float x1 = __shfl_down_sync(0xffffffffu, r3, 8), x2 = __shfl_down_sync(0xffffffffu, r3, 16),
-                      x3 = __shfl_down_sync(0xffffffffu, r3, 24);
+          const float lgv = k32_group(ring, q, qrow, qs, wts, r);
+          const int jk = g & 1;
           if (lane < 8) {
             const int key = n0 + 2 * t + jk;
             if (key < ncand) {
-              const float lgv = ((r3 + x1) + x2) + x3;
               lrow[key] = lgv;
               add16(hrow, okey(lgv) >> 21);
             }
@@ -559,54 +621,15 @@ __global__ void __launch_bounds__(256, 2)
       }
       // ---- k64, keys × heads: the stage's 4 blocks × 4 head tiles as one straight sequence of steps; step i's MMAs
       // are issued before step i−1's epilogue (leaves, butterfly, running sum over the tiles)
-      float acc[2][2][4];  // [step parity][half hf][fragment]
-      uint32_t A[2][4];
-      float sblk = 0.f;
-#pragma unroll
-      for (int i = 0; i <= 4 * (SK / 16); i++) {
-        if (i < 4 * (SK / 16)) {
-          const int blk = i >> 2, m = i & 3;
-          if (m == 0) {
-#pragma unroll
-            for (int kq = 0; kq < 2; kq++)
-              ldsm_x4(A[kq][0], A[kq][1], A[kq][2], A[kq][3], ring + (16 * blk + lrow16) * KS + 32 * kq + lcol);
-          }
-          float(&a)[2][4] = acc[i & 1];
-#pragma unroll
-          for (int hf = 0; hf < 2; hf++) a[hf][0] = a[hf][1] = a[hf][2] = a[hf][3] = 0.f;
-#pragma unroll
-          for (int hf = 0; hf < 2; hf++) mma_k64<0>(a[hf], A[0], QB[2 * m + hf][0][0], QB[2 * m + hf][0][1], SAv[blk], SB[2 * m + hf]);
-#pragma unroll
-          for (int hf = 0; hf < 2; hf++) mma_k64<2>(a[hf], A[1], QB[2 * m + hf][1][0], QB[2 * m + hf][1][1], SAv[blk], SB[2 * m + hf]);
-        }
-        if (i > 0) {
-          const int blk = (i - 1) >> 2, mm = (i - 1) & 3;
-          const float(&a)[2][4] = acc[(i - 1) & 1];
-          float v[2][2];  // [hf][key g / g+8]
-#pragma unroll
-          for (int hf = 0; hf < 2; hf++) {
-            const float w0 = WA[2 * mm + hf], w1 = WB[2 * mm + hf];
-            v[hf][0] = fmaxf(a[hf][0], 0.f) * w0 + fmaxf(a[hf][1], 0.f) * w1;
-            v[hf][1] = fmaxf(a[hf][2], 0.f) * w0 + fmaxf(a[hf][3], 0.f) * w1;
-          }
-          // level 1 (g' = 2t, 2t+1): in the lane; level 2 (lanes xor 1): even t keeps key g, odd t key g + 8;
-          // level 3 (lanes xor 2): the tile's sum for this lane's key
-          const float u0 = v[0][0] + v[1][0], u1 = v[0][1] + v[1][1];
-          const float snd = odd ? u0 : u1;
-          const float r2 = (odd ? u1 : u0) + __shfl_xor_sync(0xffffffffu, snd, 1);
-          const float tm = r2 + __shfl_xor_sync(0xffffffffu, r2, 2);
-          sblk = mm == 0 ? tm : sblk + tm;
-          if (mm == 3) {
-            if (t < 2) {
-              const int key = kst + 16 * blk + g + 8 * t;
-              if (key < ncand) {
-                lrow[key] = sblk;
-                add16(hrow, okey(sblk) >> 21);
-              }
-            }
+      k64_stage(ring, QB, SB, WA, WB, SAv, [&](int blk, float sblk) {
+        if (t < 2) {
+          const int key = kst + 16 * blk + g + 8 * t;
+          if (key < ncand) {
+            lrow[key] = sblk;
+            add16(hrow, okey(sblk) >> 21);
           }
         }
-      }
+      });
     }
     gk::cp_wait<0>();
     __syncthreads();

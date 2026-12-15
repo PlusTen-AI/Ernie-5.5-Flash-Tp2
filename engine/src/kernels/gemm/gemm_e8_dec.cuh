@@ -35,7 +35,7 @@ using namespace gk;
 namespace dec {
 namespace cg = cooperative_groups;
 
-constexpr int kMaxSmem = 99 * 1024 - 1024;  // dynamic opt-in; the rest of the 99 KB for static shared (P1005 rs_s)
+constexpr int kMaxSmem = kSmemBlock - 1024;  // dynamic opt-in; the rest of the 99 KB for static shared (P1005 rs_s)
 
 constexpr int kParts = kGemmMaxParts;  // P1004: up to 3 weights on one activation per launch
 
@@ -86,6 +86,46 @@ __device__ __forceinline__ void put_out(const Part& P, int m, int r, float v) {
   if (P.epi == kEpiSigmoid) h = ops::sigmoid_bf16(h);
   else if (P.epi == kEpiAdd) h = __float2bfloat16_rn(__bfloat162float(h) + __bfloat162float(P.e[(size_t)m * P.lde + r]));
   reinterpret_cast<bf16*>(P.y)[(size_t)m * P.ldy + r] = h;
+}
+
+// split > 1 (a cluster of S CTAs, one a K split): the partial tile Pt[token][row of the 64] in shared memory (aliasing
+// the staged operands: the __syncthreads first) summed over the block's ranks r0k … r0k + S − 1 in split order, then
+// put_out and kEpiQ32's UE8M0 copy (G 32: amax over the warp's 32 rows) of tokens t0 … t0 + mv − 1, rows r0 … r0 + 63.
+// The one copy k_dec (P1000) and k_mid run — the same sums and stores in both.
+template <bool F32, int NT>
+__device__ __forceinline__ void split_out(const Part& P, const float (&acc)[NT][4], uint8_t* smem, int t0, int mv,
+                                          int r0, int r0k, int S, int zl) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  __syncthreads();
+  float* Pt = reinterpret_cast<float*>(smem);
+  {
+    const int ra = warp * 16 + g;
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++) {
+      const int m = nt * 8 + 2 * t;
+      Pt[m * 68 + ra] = acc[nt][0];
+      Pt[(m + 1) * 68 + ra] = acc[nt][1];
+      Pt[m * 68 + ra + 8] = acc[nt][2];
+      Pt[(m + 1) * 68 + ra + 8] = acc[nt][3];
+    }
+  }
+  cg::cluster_group cl = cg::this_cluster();
+  cl.sync();
+  for (int e = zl * 128 + threadIdx.x; e < mv * 64; e += S * 128) {  // a warp: 32 consecutive rows of one token
+    const int m = t0 + (e >> 6), rr = e & 63, r = r0 + rr;
+    if (P.epi != kEpiQ32 && r >= P.n) continue;  // (kEpiQ32: n % 64 == 0, checked on the host)
+    const int o = (e >> 6) * 68 + rr;
+    float v = cl.map_shared_rank(Pt, r0k)[o];
+    for (int s = 1; s < S; s++) v += cl.map_shared_rank(Pt, r0k + s)[o];
+    put_out<F32>(P, m, r, v);
+    if (!F32 && P.epi == kEpiQ32) {  // the UE8M0 quantization (G 32) of the bf16 output: amax over the warp's 32 rows
+      const float h = bf16r(v);
+      const uint32_t ex = act_scale_e8(warp_max(fabsf(h)), 1e-10f);
+      P.q[(size_t)m * P.ldy + r] = uint8_t(quant_e4m3(h, ex));
+      if (lane == 0) P.qs[(size_t)m * (P.ldy / 32) + r / 32] = uint8_t(ex);
+    }
+  }
+  cl.sync();  // keep every rank's shared memory alive until all have read it
 }
 
 // shared memory: staged activation [MT][klen + 16] + scales [MT][klen/128] + weight scales [4][klen/128]; split > 1
@@ -270,38 +310,8 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
     }
     return;
   }
-  // cluster: partial tile Pt[token][row of the 64] in shared memory, summed over the block's ranks in split order
-  __syncthreads();  // Pt aliases the staged activations
-  float* Pt = reinterpret_cast<float*>(smem);
-  {
-    const int ra = warp * 16 + g;
-#pragma unroll
-    for (int nt = 0; nt < NT; nt++) {
-      const int m = nt * 8 + 2 * t;
-      Pt[m * 68 + ra] = acc[nt][0];
-      Pt[(m + 1) * 68 + ra] = acc[nt][1];
-      Pt[m * 68 + ra + 8] = acc[nt][2];
-      Pt[(m + 1) * 68 + ra + 8] = acc[nt][3];
-    }
-  }
-  cg::cluster_group cl = cg::this_cluster();
-  cl.sync();
-  const int mv = min(MT, a.M - t0), r0k = b * S;  // the block's ranks: r0k … r0k + S − 1
-  for (int e = zl * 128 + threadIdx.x; e < mv * 64; e += S * 128) {  // a warp: 32 consecutive rows of one token
-    const int m = e >> 6, rr = e & 63, r = r0 + rr;
-    if (P.epi != kEpiQ32 && r >= P.n) continue;  // (kEpiQ32: n % 64 == 0, checked on the host)
-    const int o = m * 68 + rr;
-    float v = cl.map_shared_rank(Pt, r0k)[o];
-    for (int s = 1; s < S; s++) v += cl.map_shared_rank(Pt, r0k + s)[o];
-    put_out<F32>(P, t0 + m, r, v);
-    if (!F32 && P.epi == kEpiQ32) {  // the UE8M0 quantization (G 32) of the bf16 output: amax over the warp's 32 rows
-      const float h = bf16r(v);
-      const uint32_t ex = act_scale_e8(warp_max(fabsf(h)), 1e-10f);
-      P.q[(size_t)(t0 + m) * P.ldy + r] = uint8_t(quant_e4m3(h, ex));
-      if (lane == 0) P.qs[(size_t)(t0 + m) * (P.ldy / 32) + r / 32] = uint8_t(ex);
-    }
-  }
-  cl.sync();  // keep every rank's shared memory alive until all have read it
+  // cluster: the split sum (split_out; Pt aliases the staged activations)
+  split_out<F32, NT>(P, acc, smem, t0, min(MT, a.M - t0), r0, b * S, S, zl);
 }
 
 template <int MT, bool F32, bool FUSE, int PRO>
@@ -565,38 +575,8 @@ __global__ void __launch_bounds__(128) k_mid(Args a) {
     }
     return;
   }
-  // cluster: partial tile Pt[token][row of the 64] in shared memory, summed over the block's ranks in split order
-  __syncthreads();  // Pt aliases the ring
-  float* Pt = reinterpret_cast<float*>(smem);
-  {
-    const int ra = warp * 16 + g;
-#pragma unroll
-    for (int nt = 0; nt < NT; nt++) {
-      const int m = nt * 8 + 2 * t;
-      Pt[m * 68 + ra] = acc[nt][0];
-      Pt[(m + 1) * 68 + ra] = acc[nt][1];
-      Pt[m * 68 + ra + 8] = acc[nt][2];
-      Pt[(m + 1) * 68 + ra + 8] = acc[nt][3];
-    }
-  }
-  cg::cluster_group cl = cg::this_cluster();
-  cl.sync();
-  const int mv = Mv, r0k = b * S;  // the block's ranks: r0k … r0k + S − 1
-  for (int e = zl * 128 + threadIdx.x; e < mv * 64; e += S * 128) {  // a warp: 32 consecutive rows of one token
-    const int m = t0 + (e >> 6), rr = e & 63, r = r0 + rr;
-    if (P.epi != kEpiQ32 && r >= P.n) continue;  // (kEpiQ32: n % 64 == 0, checked on the host)
-    const int o = (e >> 6) * 68 + rr;
-    float v = cl.map_shared_rank(Pt, r0k)[o];
-    for (int s = 1; s < S; s++) v += cl.map_shared_rank(Pt, r0k + s)[o];
-    dec::put_out<F32>(P, m, r, v);
-    if (!F32 && P.epi == kEpiQ32) {  // the UE8M0 quantization (G 32) of the bf16 output: amax over the warp's 32 rows
-      const float hv = bf16r(v);
-      const uint32_t ex = act_scale_e8(warp_max(fabsf(hv)), 1e-10f);
-      P.q[(size_t)m * P.ldy + r] = uint8_t(quant_e4m3(hv, ex));
-      if (lane == 0) P.qs[(size_t)m * (P.ldy / 32) + r / 32] = uint8_t(ex);
-    }
-  }
-  cl.sync();  // keep every rank's shared memory alive until all have read it
+  // cluster: dec's split sum (dec::split_out; Pt aliases the ring) — the same code as P1000's
+  dec::split_out<F32, NT>(P, acc, smem, t0, Mv, r0, b * S, S, zl);
 }
 
 template <int MT, bool F32>

@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""patch_check.py — base vs patches, bitwise: one TP2 run of the engine per patch state; rank 0 saves the logits /
-tokens of each stage to <out>/<label>.pt and, with --cmp, compares them bitwise to an earlier run's file.
+"""patch_check.py — base vs patches, bitwise: one run of the engine per patch state (TP2, or the ring); rank 0 saves the
+logits / tokens of each stage to <out>/<label>.pt and, with --cmp, compares them bitwise to an earlier run's file.
   XX_TREE=<t> tools/tp2.sh pc python3 engine/tests/patch_check.py --label base --base
   XX_TREE=<t> tools/tp2.sh pc python3 engine/tests/patch_check.py --label all --cmp /work/results/patch-check/base.pt
+  tools/pair.sh ABCD tools/tpn.sh pc python3 engine/tests/patch_check.py --label all     (world > 2)
+World: ext.run_world() — 2 under tools/tp2.sh; under tools/tpn.sh / server/control.py pair the launcher's world and this
+rank's cables (XX_PEER_IPS, XX_LINKS), --head-ip from XX_HEAD_IP, and (--table left at its default) this rank's tensor
+table of its rank folder (ext.rank_table: tools/tensor_table.py --world W).
 --base: every patch of patches.def off (XX_PATCHES set before the engine reads it) except the '+name' entries of
-XX_PATCHES (a base with a by-design change on, e.g. a drafter switch); else XX_PATCHES / the defaults.
+XX_PATCHES (a base with a by-design change on, e.g. a drafter switch) and, at world > 2, P001 rdma_ar (the ring has no
+other transport); else XX_PATCHES / the defaults.
 Same calls in every run. Stages (the common ones; their sizes are SHAPE's, the model's hook may change them):
   long   slot 0: a 6000-row step (logits of 12 rows around 2048 / 4096 and the end; long_chunk: steps of that many rows)
   c1/c2  slot 1: a 4096-row chunk, then a 1000-row chunk (8 logit rows each)
@@ -17,25 +22,25 @@ Same calls in every run. Stages (the common ones; their sizes are SHAPE's, the m
   copy   a copy round of up to 20 tokens on slot 1 (VERIFY_ROWS − 1 when server/model.py caps a verify; P168
          copy_draft on), then two rounds
   sampled  rounds on slot 0 at temp 0.9, its own seed · ckpt: P146, a checkpoint of slot 1 restored, the same rows again
-  vcost  (--vcost N; --vcost-only: this stage alone) P230 verify_cost on vs off in this one run (the patch is the
-         server's VerifyCost, driven here as scheduler.py drives it): slot 0 generates N tokens from each prompt of
-         --prompts-gen (its rows past prompts.json's prompt: the reference's generation, matched for information) by
-         draft rounds, every draft verified vs the cost lengths, greedy and at the serving default T 0.9 — greedy tokens
-         must be identical; per run mean round ms (wall, the choice included), tokens / round, verify rows / round,
-         the engine's phase ms; with the patch: round ms by verify rows (the cost table's check)
+         (bitwise, in this run: a difference fails the run, compared or not, and is saved as ckpt_restored — a key the
+         golden record does not have)
 MODEL: engine/tests/patch_check_model.py, optional (without it: the above as it is) — module-level functions, each
 optional, called in this order:
   args(ap)                  the model's options (and set_defaults of the common ones, e.g. its --prompts)
   patches(a, cur)           XX_PATCHES before the engine reads it (cur: the value so far, --base applied; None: unset);
-                            returns the new value, or None to leave it
+                            returns the new value, or None to leave it (a.world: the run's world)
   loaded(E, a, say)         after the module loads, before init: its checks (SystemExit to stop); returns {key: tensor}
                             saved first in the file (e.g. a patch state the comparison needs)
-  shape(a)                  {key: value} over SHAPE (init's slots / ctx / logit_rows / draft, the stages' sizes)
+  shape(a)                  {key: value} over SHAPE (init's slots / ctx / logit_rows / draft / pool / max_rows, the
+                            stages' sizes)
+  inited(E, a, say)         after init and the server's after-init calls (e.g. the KV pool as the server makes it)
   stages(a, S)              the stage list: names from STAGES and the model's own functions f(R) (R: E, a, S, M, res,
                             say, T0, T1, p — slot 1's next position — as the common stages leave them)
-  comparable(res, ref, path, say)  --cmp: False = not compared (the reason said; exit 1)"""
+  comparable(res, ref, path, say)  --cmp: False = not compared (the reason said; exit 1)
+A stage's own check that fails in this run (e.g. the checkpoint restore) appends its reason to R.fail; the run exits 1
+then. --cmp: a key in either file only (the other run had that path off, or a stage is missing) is reported — a key the
+compared file has and this run lacks counts as MISSING; every difference exits 1."""
 import argparse
-import json
 import os
 import re
 import sys
@@ -56,39 +61,45 @@ def hook(name):
     return getattr(H, name, None) if H else None
 
 
+import ext  # noqa: E402  (no engine yet: the build and init below read XX_PATCHES)
+
+WORLD, LINKS = ext.run_world()
+TABLE = "/work/cache/table.tsv"
 ap = argparse.ArgumentParser()
 ap.add_argument("--rank", type=int, required=True)
-ap.add_argument("--head-ip", required=True)
+ap.add_argument("--head-ip", default=os.environ.get(names.env("HEAD_IP"), ""),
+                help="the head's address (tools/tp2.sh passes it; tools/tpn.sh: XX_HEAD_IP)")
 ap.add_argument("--port", type=int, default=29691)
 ap.add_argument("--label", required=True)
 ap.add_argument("--base", action="store_true")
 ap.add_argument("--cmp", default="")
 ap.add_argument("--out", default="/work/results/patch-check")
 ap.add_argument("--model", default=f"/models/{names.CKPT}")
-ap.add_argument("--table", default="/work/cache/table.tsv")
+ap.add_argument("--table", default=TABLE, help="world > 2, left at this default: this rank's table (ext.rank_table)")
 ap.add_argument("--prompts", default="", help="prompts.json (MODEL: tools/ref writes it; default: the first of "
                 "/work/results/ref/prompts.json, /work/ref/prompts.json that exists)")
-ap.add_argument("--prompts-gen", default="", help="default: prompts_gen.json in the first of /work/results/ref, "
-                "/work/ref that has it")
-ap.add_argument("--vcost", type=int, default=0)
-ap.add_argument("--vcost-only", action="store_true")
 if hook("args"):
     H.args(ap)
 a = ap.parse_args()
+a.world = WORLD
+if not a.head_ip:
+    raise SystemExit(f"[chk] no --head-ip and no {names.env('HEAD_IP')}")
+if WORLD > 2 and a.table == TABLE:
+    a.table = ext.rank_table(a.model, a.rank, WORLD, "pc")
 PATCHES = names.env("PATCHES")
 if a.base:
     defs = open(os.path.join(HERE, "..", "src", "model", "patches.def")).read()
     keep = [x.strip() for x in os.environ.get(PATCHES, "").split(",") if x.strip().startswith("+")]
+    keep += ["+rdma_ar"] if WORLD > 2 else []  # (the ring's only transport)
     pat = rf"^{names.ENV}_PATCH\(\d+,\s*(\w+),"  # patches.def's entries (XX_PATCH(num, name, …))
     os.environ[PATCHES] = ",".join(["-" + n for n in re.findall(pat, defs, re.M)] + keep)
 if hook("patches"):
     v = H.patches(a, os.environ.get(PATCHES))
     if v is not None:
         os.environ[PATCHES] = v
-import ext  # noqa: E402
 import torch  # noqa: E402
 
-a.prompts, a.prompts_gen = ext.ref_path(a.prompts), ext.ref_path(a.prompts_gen, "prompts_gen.json")
+a.prompts = ext.ref_path(a.prompts)
 R0 = a.rank == 0
 
 
@@ -101,88 +112,22 @@ E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build-run{a.rank}.log", 
 res = dict(H.loaded(E, a, say) or {}) if hook("loaded") else {}
 import model as M  # noqa: E402
 
-# the sizes (MODEL: patch_check_model.shape over these): init (ext.init_cfg: max_rows = long; draft: cfg.draft and
-# draft_init after init, as the server), the long prefill, slot 1's chunks, the kind of r5 / r16
-SHAPE = {"slots": 2, "ctx": 8192, "logit_rows": 64, "draft": True,
+# the sizes (MODEL: patch_check_model.shape over these): init (ext.init_cfg: max_rows = long, or max_rows when set — the
+# long prefill then runs in long_chunk steps; draft: cfg.draft and draft_init after init, as the server; pool: cfg.pool,
+# the test calls kv_pool_init itself, e.g. in inited), the long prefill, slot 1's chunks, the kind of r5 / r16
+SHAPE = {"slots": 2, "ctx": 8192, "logit_rows": 64, "draft": True, "pool": False, "max_rows": 0,
          "long": 6000, "long_rows": [0, 1, 2046, 2047, 2048, 2049, 4095, 4096, 4097, 5000, 5998, 5999], "long_chunk": 0,
          "c2": 1000, "c1_rows": [0, 511, 512, 2047, 2048, 3071, 3072, 4095], "c2_rows": [0, 1, 63, 64, 500, 997, 998, 999],
          "verify": iface.LAST}
 S = dict(SHAPE, **(H.shape(a) if hook("shape") else {}))
 LONG = S["long"]
-E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S["slots"], S["ctx"], LONG, S["logit_rows"],
-                    draft=S["draft"]))
+E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S["slots"], S["ctx"],
+                    min(LONG, S["max_rows"] or LONG), S["logit_rows"], draft=S["draft"], pool=S["pool"], world=WORLD,
+                    links=LINKS))
 # the server's calls after init (MODEL: server/model.py INIT_CALLS, e.g. host tables; then the drafter's draft_init)
 ext.after_init(E, M, draft=S["draft"])
-
-
-def vcost_stage(N):
-    """P230: every draft vs the cost lengths (module docstring, stage vcost)"""
-    import statistics
-    import time
-    root = os.path.dirname(os.path.dirname(HERE))
-    sys.path[:0] = [os.path.join(root, "server"), os.path.join(root, "tools")]
-    import settings
-    from scheduler import VerifyCost
-    dec = settings.defaults(root)[0]["decode"]  # serve.toml < serve.model.toml
-    gc = json.load(open(os.path.join(a.model, "generation_config.json")))
-    eos = set(gc["eos_token_id"] if isinstance(gc["eos_token_id"], list) else [gc["eos_token_id"]])
-    G, PR = json.load(open(a.prompts_gen)), json.load(open(a.prompts))
-    names = [k[:-4] for k in G if k.endswith("_gen") and k[:-4] in PR]
-    got = {}
-    for temp in (0.0, 0.9):
-        for mode in ("all", "cost"):
-            vc = VerifyCost(M.DRAFTS, dec["verify_ms"], dec["draft_ms"]) if mode == "cost" else None  # learns across prompts
-            for nm in names:
-                g, L = G[nm + "_gen"], len(PR[nm])
-                E.reset(0)
-                E.step(iface.LAST, g[:L], list(range(L)), [0], [0, L], False, [])
-                toks = [E.spec_begin(0, temp, 11, 0, 0, 1.0, 0.0, 1.0, 0.0, 0.0, True)]
-                E.spec_stats(True)
-                wall, rows, byr = [], [], {}
-                while len(toks) < N and toks[-1] not in eos:
-                    t0 = time.perf_counter()
-                    d = list(E.spec_drafts(0))
-                    cap = N - len(toks)
-                    for i, x in enumerate(d[:cap - 1]):
-                        if x in eos:
-                            cap = i + 1
-                            break
-                    if vc:
-                        cf = list(E.spec_conf(0))
-                        n = min(len(d), cap - 1)
-                        cap = min(cap, vc.lengths([(n, vc.est(cf, n))])[0] + 1)
-                    o = E.spec_round([0], True, [cap])[0]
-                    k = min(len(d), cap - 1)
-                    if vc:
-                        vc.tick()
-                        vc.learn(cf, d, k, o)
-                    ms = (time.perf_counter() - t0) * 1e3
-                    wall.append(ms), rows.append(k + 1), byr.setdefault(k + 1, []).append(ms)
-                    toks += o
-                for i, t in enumerate(toks):
-                    if t in eos:
-                        toks = toks[:i + 1]
-                        break
-                st = E.spec_stats(True)
-                R = len(wall)
-                ref = g[L:]
-                same_ref = next((i for i, (x, y) in enumerate(zip(toks, ref)) if x != y), min(len(toks), len(ref)))
-                got[(temp, mode, nm)] = toks
-                res[f"vcost_{temp}_{mode}_{nm}"] = torch.tensor(toks)
-                say(f"[vcost] T {temp} {mode:4s} {nm:9s}: {len(toks)} tokens in {R} rounds · {sum(wall) / R:.2f} ms a "
-                    f"round (median {statistics.median(wall):.2f}) · {(len(toks) - 1) / R:.2f} tokens / round · "
-                    f"{sum(rows) / R:.2f} verify rows / round · {sum(wall) / (len(toks) - 1):.2f} ms / token · engine "
-                    f"verify {st['ms_verify'] / R:.2f} accept {st['ms_accept'] / R:.2f} commit {st['ms_commit'] / R:.2f}"
-                    f" draft {st['ms_draft'] / R:.2f} ms · = reference generation for {same_ref}/{len(ref)}")
-                if vc:
-                    say("[vcost]   round ms by verify rows: " + " · ".join(
-                        f"{r}: {statistics.median(v):.2f} ({len(v)})" for r, v in sorted(byr.items())))
-            if vc:
-                say(f"[vcost]   T {temp}: sequence-rounds by verified drafts 0 … {M.DRAFTS} {vc.k}")
-    for nm in names:
-        same = got[(0.0, "all", nm)] == got[(0.0, "cost", nm)]
-        say(f"[vcost] greedy {nm}: tokens patch on = off {'IDENTICAL' if same else 'DIFFERENT'}")
-        res[f"vcost_same_{nm}"] = torch.tensor([int(same)])
+if hook("inited"):
+    H.inited(E, a, say)
 
 
 def save():
@@ -191,18 +136,10 @@ def save():
         torch.save(res, os.path.join(a.out, f"{a.label}.pt"))
 
 
-if a.vcost:
-    vcost_stage(a.vcost)
-if a.vcost_only:
-    E.close()
-    save()
-    sys.exit(0)
-
-
 d, t = ext.prompts(a.prompts, ("doc_long", "en_tools"))
 # the run's state the stages share (the model's stages too): the texts, slot 1's next position p
 R = types.SimpleNamespace(E=E, a=a, S=S, M=M, res=res, say=say, T0=(d * (LONG // len(d) + 2))[:LONG + 6],
-                          T1=(t * (8000 // len(t) + 2))[:8000], p=0)
+                          T1=(t * (8000 // len(t) + 2))[:8000], p=0, fail=[])
 
 
 def st_long(R):
@@ -273,7 +210,10 @@ def st_draft(R):
     if hasattr(E, "spec_logits"):  # optional in iface 1 (Inkling's binding has none: the tokens only)
         res["draft_logits"] = E.spec_logits().cpu()
     if hasattr(E, "draft_at"):  # MODEL: drafts from a plain slot's last row (a drafter that drafts only in rounds: none)
-        res["draft0"] = torch.tensor(E.draft_at(0, int(res["r16"][-1].argmax()), LONG + 6))
+        d0 = E.draft_at(0, int(res["r16"][-1].argmax()), LONG + 6)
+        if isinstance(d0, tuple):  # (a binding that returns (drafts, confidences), e.g. ERNIE's: the drafts)
+            d0 = d0[0]
+        res["draft0"] = torch.tensor(d0)
     say(f"[chk] draft tokens {out}" + (f" · drafts at slot 0 {res['draft0'].tolist()}" if "draft0" in res else ""))
 
 
@@ -322,7 +262,11 @@ def st_ckpt(R):
     E.ckpt_restore(1, 0)
     a2 = E.step(iface.LAST, R.T1[q:q + 10], list(range(q, q + 10)), [1], [0, 10], True, []).cpu()
     res["ckpt"] = a1
-    say(f"[chk] checkpoint restore: the same rows again bitwise {torch.equal(a1.view(torch.int32), a2.view(torch.int32))}")
+    same = torch.equal(a1.view(torch.int32), a2.view(torch.int32))
+    if not same:  # (a key only a failing run has: the golden record fails too)
+        res["ckpt_restored"] = a2
+        R.fail.append("checkpoint restore: the rows again differ")
+    say(f"[chk] checkpoint restore: the same rows again bitwise {same}" + ("" if same else " — FAILED"))
 
 
 STAGES = {"long": st_long, "c1": st_c1, "c2": st_c2, "dec": st_dec, "r5": st_r5, "r16": st_r16, "draft": st_draft,
@@ -335,11 +279,17 @@ if R0:
     save()
     say(f"[chk] saved {a.out}/{a.label}.pt (patches: {os.environ.get(PATCHES, 'defaults')[:60]}…): " +
         " · ".join(f"{k} {tuple(v.shape)}" for k, v in res.items()))
+    for f in R.fail:
+        say(f"[chk] FAILED in this run: {f}")
+    bad = len(R.fail)
     if a.cmp:
         ref = torch.load(a.cmp)
         if hook("comparable") and not H.comparable(res, ref, a.cmp, say):
             sys.exit(1)
-        bad = 0
+        for k in ref:
+            if k not in res:
+                bad += 1
+                say(f"[chk] {k}: MISSING (in {a.cmp}, not in this run)")
         for k, v in res.items():
             if k not in ref:
                 say(f"[chk] {k}: not in {a.cmp} (that run had the path off)")
@@ -363,3 +313,7 @@ if R0:
                 bad += not same
                 say(f"[chk] {k}: {'identical' if same else 'DIFFERENT'} {v.tolist()} vs {w.tolist()}")
         say(f"[chk] {'ALL BITWISE IDENTICAL' if not bad else f'{bad} stages differ'}")
+    if bad:
+        if not a.cmp:
+            say(f"[chk] {bad} check(s) FAILED")
+        sys.exit(1)
