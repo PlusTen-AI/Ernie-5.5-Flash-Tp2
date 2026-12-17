@@ -129,11 +129,36 @@ if model.ENGINE_GIB <= 0 or model.TOKEN_BYTES <= 0:
     qlog.fail("serve", "MODEL: server/model.py ENGINE_GIB / TOKEN_BYTES (/ SLOT_BYTES) not filled in")
 ENGINE_GIB = model.engine_gib(sv["chunk"])
 MEM_FIELD = getattr(model, "MEM_FIELD", "MemAvailable")
-with open("/proc/meminfo") as f:
-    free = next(int(x.split()[1]) for x in f if x.startswith(MEM_FIELD + ":")) / 1048576
+
+
+def mem_now():
+    with open("/proc/meminfo") as f:
+        return next(int(x.split()[1]) for x in f if x.startswith(MEM_FIELD + ":")) / 1048576
+
+
+free = mem_now()
 toks = (max(sv["chunk"], 8192) if KV_POOL else sv["slots"] * sv["context"])
 need = (toks * model.TOKEN_BYTES + sv["slots"] * model.SLOT_BYTES) / 2**30
 room = free - ENGINE_GIB - sv["memory_free_gib"]
+# Short while the node gives memory back: a start right after the image went to the worker (docker save | ssh | docker
+# load, ~25 GB) finds a few GiB on both nodes in no /proc/meminfo field (not page cache, no process's, no slab — the
+# copy's own kernel memory, measured 12-17 on A–B: −8 GiB on the sender, −7 on the receiver for 24 GB), back at
+# ~0.06 GiB/s in about 2–3 min (a first start on a pair failed here, the next one passed). So a short room waits for it:
+# MEM_WAIT_S at most, and only while it keeps rising (MEM_RISE_S without a rise: nothing is coming back — fail now).
+# A start with room enough never waits.
+MEM_WAIT_S, MEM_RISE_S = 300, 30
+if need > room:
+    t0, top, t_top = time.time(), free, time.time()
+    qlog.info("serve", f"{MEM_FIELD} {free:.1f} GiB, the engine and memory_free_gib {sv['memory_free_gib']:g} need about "
+                       f"{need - room + free:.1f} — waiting while it rises (up to {MEM_WAIT_S} s)")
+    while need > room and time.time() - t0 < MEM_WAIT_S and time.time() - t_top < MEM_RISE_S:
+        time.sleep(2)
+        free = mem_now()
+        room = free - ENGINE_GIB - sv["memory_free_gib"]
+        if free > top + 0.05:
+            top, t_top = free, time.time()
+    if need <= room:
+        qlog.ok("serve", f"{MEM_FIELD} {free:.1f} GiB after {time.time() - t0:.0f} s")
 if need > room:
     qlog.fail("serve", (f"no room for the KV pool: about {room:.1f} GiB left after the engine and memory_free_gib "
                         f"{sv['memory_free_gib']:g}" if KV_POOL else
