@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.4.26 — 2026-12-18
+- common: README: one form, the 2026-12-18 agent bench numbers only
+- image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.25 — 2026-12-18
 - common: README: speeds from our agent bench (2026-12-18), the old speed tables removed
 - image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
