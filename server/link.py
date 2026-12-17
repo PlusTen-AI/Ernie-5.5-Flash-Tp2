@@ -19,6 +19,12 @@ import time
 import qlog
 
 
+
+# a RuntimeError of an engine call that ends one request, not the process (every rank throws it at the same call, before
+# the call changed anything): "KV pool full · slot N …" (P125) and "request error · slot N: …" (a model's refusal, e.g.
+# DeepSeek-V4.1's prompt_lp past its bounded replay) — kvguard.call ends slot N's request on rank 0, the workers go on
+REQUEST_ERRORS = ("KV pool full", "request error")
+
 def _frame(obj):
     b = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
     return struct.pack("<I", len(b)) + b
@@ -178,7 +184,8 @@ def replay(eng, calls):
             return n
         try:
             getattr(eng, name)(*args)
-        except RuntimeError as e:  # the shared KV pool was full: rank 0 got the same at the same call and goes on
-            if not str(e).startswith("KV pool full"):
+        except RuntimeError as e:  # a request error (REQUEST_ERRORS above: the shared KV pool full, an engine's own
+            # refusal of one request's call): rank 0 got the same at the same call, ends that request and goes on
+            if not str(e).startswith(REQUEST_ERRORS):
                 raise
         n += 1

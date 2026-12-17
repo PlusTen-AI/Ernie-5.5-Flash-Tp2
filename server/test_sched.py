@@ -47,12 +47,19 @@ Scenes:
   mfree    the frame's media memory: an item's payload let go after the chunk with its last row (never before a feed
            that reads it), its digest kept — the same picture again is reused past its rows; a request over
            server.max_media_tokens gets a 400 from the HTTP front
+  pred     decode.prediction (OpenAI's predicted outputs as a copy source): a right, a partial (then wrong), a
+           two-part, a wrong and no prediction — greedy and seeded tokens = without the field; the right one's tokens
+           come out of copy rounds from it, a wrong one gives none; a request without one makes the engine calls of
+           before (prediction on or off); the field is no prompt text (two turns: the same reuse and tokens with and
+           without it); in shared rounds too (decode.copy_shared); the HTTP front: the field's shapes (text, parts →
+           −1 apart, another shape / oversize / setting off → none), cut at prediction_max, never a 400
   sse      the HTTP side (server/app.py through stand-ins for fastapi and the chat module, draft rounds): a reply that
            opens with two tokens the parser hides — with max_tokens 1 the stream still shows its first token (the role
            chunk comes with it, not before the prefill; vLLM's), usage counts every generated token (vLLM's)
   lp       /v1/completions prompt log-probabilities through the HTTP front (the engine's optional prompt_lp): vLLM's
-           two forms (echo + logprobs, prompt_logprobs) — shape and values over a prompt of several chunks, read from 0;
-           a request that does not ask answers as before and makes no prompt_lp call; an engine without the call, a
+           two forms (echo + logprobs, prompt_logprobs) — shape and values over a prompt of several chunks, read from 0,
+           each prompt step marked by the optional prompt_lp_next before it; a request that does not ask answers as
+           before and makes neither call; an engine without the call, a
            stream, max_tokens > 1 with echo, logprobs alone and the chat endpoint keep the 400; cache_salt (another
            salt reads from 0, the same one reuses) and ignore_eos (the reply goes on past an end token); plain decoding
            and draft rounds
@@ -80,7 +87,12 @@ Scenes:
   idlefloor server.prefill_gather_idle_ms: idle, three requests submitted 40 ms apart with no arrival pending — one
            fill + one LAST step of all three, on its own (no window) and beside a window; without it the first prompt
            alone; the same tokens; a lone request waits the floor, none while a reply decodes
-  engines  the boss's 12-14 settings in the engines' serve.model.toml (the plus tree: GLM-5.3-Flash, ERNIE-5.5-Flash,
+  more     *opt* fill_more (an engine that leaves a fill's deep work to its slot's next prompt step, DeepSeek-V4.1
+           P4630): a 16-chunk cold read, its next turn and an edited prompt — fills marked only at chunk ends whose
+           checkpoints P146's thinning drops, each followed by ≥ R rows; checkpoints kept, reuse and tokens = without
+           it; decode_chunk pieces raised to R after a mark; a request cancelled after a mark leaves its slot at its
+           newest checkpoint (the resent prompt: the same tokens); prefill_pack reads an open slot's next piece alone
+  engines  the served concurrency settings in the engines' serve.model.toml (the plus tree: GLM-5.3-Flash, ERNIE-5.5-Flash,
            Qwen3.8-Flash-Next, Ergo; an exported engine: its own if it is one of them): decode_chunk 4096 / decode_rounds
            1, prefill_shortest on, the idle floor 40 ms where prompts pack
 Every scene also checks the fake engine's contract (positions, kinds, caps, pool books) and kvguard's throws == 0."""
@@ -176,7 +188,7 @@ class Run:
     def __init__(self, slots=2, ctx=8192, chunk=256, block=0, copy=False, pool_gib=1.0, checkpoints=16, every=1024,
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
                  align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0, gather_idle=0,
-                 drounds=1):
+                 drounds=1, pred=0):
         self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -192,7 +204,8 @@ class Run:
                            checkpoints=checkpoints, checkpoint_every=every, copy=copy, copy_rows=64, copy_match=8,
                            decode_chunk=decode_chunk, msg_start=(MSG,), ckpt_align=align, chunk_big=big,
                            copy_shared=self.eng.cfg["logit_rows"] if copy_shared else 0, pack=pack,
-                           ck_inside=inside, gather_ms=gather, gather_idle_ms=gather_idle, decode_rounds=drounds)
+                           ck_inside=inside, gather_ms=gather, gather_idle_ms=gather_idle, decode_rounds=drounds,
+                           prediction=pred)
         self.t = threading.Thread(target=self.s.run, daemon=True, name="sched")
         self.t.start()
 
@@ -862,6 +875,123 @@ def scene_sse():
           len(body) + 1, f"not streamed: content {msg['content']!r} · usage {whole['usage']}")
 
 
+def scene_pred():
+    """decode.prediction: a predicted reply as a copy source — the tokens of plain decoding, copies from it"""
+    import asyncio
+    from copy_draft import Pred
+    PM = 65536
+    P, Q = chat(500, 2), chat(500, 3)  # no repeats: the replies are hash tokens (no history copy)
+    B = Run(block=4, copy=True)
+    g = B.ask(P, 200).wait().out
+    sd = B.ask(P, 150, temp=0.8, seed=11).wait().out
+    gq = B.ask(Q, 160).wait().out
+    B.stop()
+    J = text(200, 78)  # a wrong prediction
+    cases = (("right", P, 200, {}, g, g), ("right seeded", P, 150, {"temp": 0.8, "seed": 11}, sd, sd),
+             ("partial", P, 200, {}, g[:100] + J[:100], g), ("parts", P, 200, {}, g[:100] + [-1] + g[100:], g),
+             ("wrong", P, 200, {}, J, g), ("none", P, 200, {}, None, g))
+    for name, prompt, mt, kw, pred, want in cases:
+        R = Run(block=4, copy=True, pred=PM)
+        c = R.ask(prompt, mt, pred=Pred(pred) if pred is not None else None, **kw).wait()
+        R.stop()
+        pn, cc = c.r.cp.pn if c.r.cp else 0, R.s.copy.c
+        _out("pred", f"{name}: {len(c.out)} tokens, {pn} from the prediction · copy {c.r.cpn} · {cc}")
+        check(c.out == want, f"{name}: tokens differ from plain decoding at {diff(c.out, want)}")
+        check(cc["pred_tokens"] == pn, f"{name}: /metrics pred_tokens {cc['pred_tokens']} ≠ the request's {pn}")
+        if name.startswith("right"):
+            check(pn >= mt - 16 and cc["pred_rounds"] * 8 <= mt, f"{name}: {pn} of {mt} tokens from the prediction "
+                  f"in {cc['pred_rounds']} rounds")
+        elif name in ("partial", "parts"):
+            check(90 <= pn <= 200 and (name == "partial" or pn >= 180), f"{name}: {pn} tokens from the prediction")
+        else:
+            check(pn == 0 and cc["pred_rounds"] == 0, f"{name}: {pn} tokens, {cc['pred_rounds']} rounds from it")
+    # without the field: the engine calls of before, prediction on or off
+    logs = []
+    for pm in (0, PM):
+        R = Run(block=4, copy=True, pred=pm)
+        for p_, mt in ((P, 120), (Q, 120), (P + g[:-1] + chat(80, 9, 1), 60)):
+            R.ask(p_, mt).wait()
+        R.stop()
+        logs.append(list(R.eng.log))
+        check(pm == 0 or R.s.copy.c["pred_rounds"] == 0, "no prediction, yet copy rounds from one")
+    check(logs[0] == logs[1], f"no prediction: the engine calls differ (prediction on / off) at {diff(*logs)}")
+    # no prompt text: two turns with and without it — the same reuse, the same tokens
+    seen = []
+    for use in (False, True):
+        R = Run(block=4, copy=True, pred=PM)
+        a = R.ask(P, 200, pred=Pred(g) if use else None).wait()
+        T2 = P + a.out + chat(80, 9, 1)
+        b = R.ask(T2, 60, pred=Pred(text(60, 5)) if use else None).wait()
+        R.stop()
+        seen.append((a.out, b.out, a.r.cached, b.r.cached, b.r.reuse))
+    check(seen[0] == seen[1], f"two turns: (tokens, reuse) differ with the field: {seen[0][2:]} vs {seen[1][2:]}")
+    # shared rounds (decode.copy_shared): two at once, each with its own right prediction
+    R = Run(block=4, copy=True, copy_shared=True, pred=PM)
+    cs = [R.ask(P, 200, pred=Pred(g)), R.ask(Q, 160, pred=Pred(gq))]
+    got = [c.wait().out for c in cs]
+    R.stop()
+    check(got == [g, gq], f"shared rounds: tokens differ at {[diff(x, y) for x, y in zip(got, [g, gq])]}")
+    check(R.s.copy.c["pred_rounds"] > 0 and any(any(x) for _, _, _, x in R.calls("spec_round_copy")),
+          f"shared rounds: no copy from a prediction ({R.s.copy.c})")
+
+    # the HTTP front: the field's shapes → Req.pred
+    class Parser:
+        def __init__(self, *a, **kw):
+            pass
+
+        def feed(self, toks, final=False):
+            return [("content", f"{t} ") for t in toks]
+
+    class Chat:
+        defaults = {"temperature": 0.0, "top_k": -1, "top_p": 1.0}
+        seg = types.SimpleNamespace(encode_text=lambda t: [int(x) for x in t.split()])
+
+        def template_kwargs(self, b):
+            return {}
+
+        def render(self, msgs, tl, thinking, level, kw):
+            return types.SimpleNamespace(reasoning=False, media=())
+
+        def encode_chat(self, rd):
+            return list(P)
+
+    words = " ".join(map(str, g))
+    shapes = (("text", {"type": "content", "content": words}, PM, g),
+              ("parts", {"type": "content", "content": [{"type": "text", "text": words[:200]},
+                                                        {"type": "text", "text": ""},
+                                                        {"type": "text", "text": words[200:]}]}, PM,
+               [int(x) for x in words[:200].split()] + [-1] + [int(x) for x in words[200:].split()]),
+              ("cut", {"type": "content", "content": words}, 50, g[:50]),
+              ("other type", {"type": "text", "content": words}, PM, None),
+              ("bad part", {"type": "content", "content": [{"type": "text", "text": words}, {"type": "image"}]}, PM,
+               None),
+              ("not a dict", words, PM, None), ("empty", {"type": "content", "content": ""}, PM, None),
+              ("too big", {"type": "content", "content": words}, PM, "big"), ("setting off", None, 0, None))
+    with _app(Parser) as A:
+        for name, field, pm, want in shapes:
+            R = Run(slots=1, block=4, copy=True, pred=pm)
+            reqs, submit = [], R.s.submit
+            R.s.submit = lambda r: (reqs.append(r), submit(r))[1]
+            keep = A.PRED_BYTES
+            if want == "big":
+                A.PRED_BYTES, want = len(words) - 1, None
+            try:
+                app = A.build(Chat(), R.s, "fake/model", 8192)
+                b = {"messages": [{"role": "user", "content": "x"}], "max_tokens": 200, "temperature": 0}
+                b["prediction"] = field if field is not None else {"type": "content", "content": words}
+                resp = asyncio.run(app.routes["/v1/chat/completions"](_HttpReq(b)))
+            finally:
+                A.PRED_BYTES = keep
+                R.stop()
+            check(isinstance(resp, dict) and reqs, f"HTTP {name}: not answered ({getattr(resp, 'status_code', resp)})")
+            r = reqs[0]
+            got = r.pred.c if r.pred is not None else None
+            check(got == want, f"HTTP {name}: Req.pred {None if got is None else got[:8]}… (want "
+                               f"{None if want is None else want[:8]}…)")
+            out = [int(x) for x in resp["choices"][0]["message"]["content"].split()]
+            check(out == g, f"HTTP {name}: the reply differs from plain decoding at {diff(out, g)}")
+
+
 # ---- prompt log-probabilities, cache_salt, ignore_eos ---------------------------------------------------------------
 class _NoLp(FakeEngine):
     """a binding without the optional prompt_lp"""
@@ -921,7 +1051,7 @@ def scene_lp():
             plain = {"prompt": P, "max_tokens": 6, "temperature": 0}
             a0 = post(app, plain)
             check(isinstance(a0, dict) and set(a0["choices"][0]) == {"index", "text", "finish_reason", "logprobs"} and
-                  a0["choices"][0]["logprobs"] is None and not R.calls("prompt_lp"),
+                  a0["choices"][0]["logprobs"] is None and not R.calls("prompt_lp") and not R.calls("prompt_lp_next"),
                   f"block {block}: a request that does not ask: {a0 if not isinstance(a0, dict) else a0['choices'][0]}")
             # echo + logprobs 2 (the site's first form, with top 2)
             e = post(app, {"prompt": P, "max_tokens": 1, "temperature": 0, "echo": True, "logprobs": 2})
@@ -944,6 +1074,8 @@ def scene_lp():
                   c["finish_reason"] == "length" and "prompt_logprobs" not in c,
                   f"block {block}: echo form: the reply's token {L['tokens'][n]!r} {L['token_logprobs'][n]} (want −0.25)")
             calls = R.calls("prompt_lp")
+            check(len(R.calls("prompt_lp_next")) == len(calls),  # (each prompt step of the request marked before it)
+                  f"block {block}: prompt_lp_next {len(R.calls('prompt_lp_next'))}× for {len(calls)} prompt_lp calls")
             check([len(x[1]) for x in calls] == [256, 256, n - 513, 1] and all(x[0] == 0 and x[2] == 2 for x in calls)
                   and calls[0][1] == P[1:257] and calls[-1][1] == [-1],
                   f"block {block}: prompt_lp calls {[(x[0], len(x[1]), x[2]) for x in calls]}")
@@ -1619,6 +1751,148 @@ def scene_drounds():
         check(got[1] == got[3], f"{mode}: tokens differ with decode_rounds 3")
 
 
+def _marked(eng):
+    """*opt* fill_more: [(the marked fill's end, rows promised)] from the engine's log in order"""
+    out, n = [], 0
+    for name, a in eng.log:
+        if name == "fill_more":
+            n = a[0]
+        elif name == "fill" and n:
+            out.append((a[2][-1] + 1, n))
+            n = 0
+    return out
+
+
+def scene_more():
+    """*opt* fill_more (an engine that leaves the deep work of a fill to its slot's next prompt step — DeepSeek-V4.1
+    P4630, R 2,541 of an 8,192-row chunk; here R 640 of 2,048): a cold read of 16 chunks + a next turn that continues it
+    + an edited prompt that restores a chunk-end checkpoint — the fills marked at the chunk ends whose checkpoints P146's
+    thinning drops (3, 5–7, 9–15 × 2,048 of the cold read), none at a checkpoint the slot keeps; the checkpoints left,
+    the reuse and the tokens = without the hook (R 0), fewer saves; while a reply decodes (decode_chunk 512 < R): the
+    piece after a marked fill raised to R rows, the same tokens; a request cancelled after a marked fill leaves its slot
+    at its newest checkpoint below (ckpt_restore) and the same prompt again gets the same tokens; prefill_pack with a
+    burst: an open slot's next piece read alone. The fake engine's contract checks each marked fill's next step"""
+    CH, Rm = 2048, 640
+    P = chat(16 * CH + 300, 151, msgs=40)
+    got = {}
+    for more in (0, Rm):
+        R = Run(slots=2, ctx=65536, chunk=CH, every=CH, checkpoints=32, pool_gib=8.0,
+                eng=FakeEngine("rank0", more=more))
+        c = R.ask(P, 30).wait()
+        kept = sorted(p for p, _ in c.r.slot.ck.values())
+        n_save = len(R.calls("ckpt_save"))
+        m0 = _marked(R.eng)
+        P2 = P + c.out + chat(5000, 152, msgs=2)  # the next turn: continues the whole history
+        c2 = R.ask(P2, 30).wait()
+        E = P[:20000] + chat(6000, 153, msgs=2)  # an edited prompt: back to a chunk-end checkpoint of the cold read
+        c3 = R.ask(E, 30).wait()
+        R.stop()
+        cs = (c, c2, c3)
+        for i, x in enumerate(cs):
+            check(x.fin == "length", f"more {more}: request {i} ended {x.fin}")
+        check(c2.r.reuse == "continued" and c3.r.reuse in ("via checkpoint", "shared from slot 0"),
+              f"more {more}: reuse {c2.r.reuse} / {c3.r.reuse}")
+        got[more] = ([x.out for x in cs], kept, [x.r.cached for x in cs])
+        _out("more", f"R {more}: cold read {n_save} checkpoint saves, kept {kept}, marked {[e for e, _ in m0]}; "
+                     f"all {len(_marked(R.eng))} marked fills")
+        if not more:
+            check(not R.calls("fill_more"), "R 0: fill_more called")
+            n0 = n_save
+            continue
+        ends = {e for e, _ in m0}
+        want = {k * CH for k in (3, 5, 6, 7, 9, 10, 11, 12, 13, 14)}
+        check(want <= ends and not ends & set(kept), f"cold read marked at {sorted(ends)} (want ⊇ {sorted(want)}, none "
+                                                     f"at a kept checkpoint {kept})")
+        check(n_save < n0, f"checkpoint saves {n_save} with the hook, {n0} without")
+        check(len(_marked(R.eng)) > len(m0), "the next turns marked no fill")
+    a, b = got[0], got[Rm]
+    for i in range(3):
+        check(b[0][i] == a[0][i], f"request {i}: tokens differ from R 0 at {diff(b[0][i], a[0][i])}")
+    check(b[1] == a[1] and b[2] == a[2], f"checkpoints kept {b[1]} / reuse {b[2]} (R 0: {a[1]} / {a[2]})")
+    cold = a[0][0]
+
+    # decode_chunk 512 < R: the piece after a marked fill raised to R rows while a reply decodes
+    A, B = chat(120, 154), chat(4 * CH + 700, 155, msgs=2)
+    got = {}
+    for more in (0, Rm):
+        R = Run(slots=2, ctx=65536, chunk=CH, every=CH, decode_chunk=512, checkpoints=16, pool_gib=8.0,
+                eng=FakeEngine("rank0", more=more))
+        R.eng.delay = 0.002  # (A decodes through B's read)
+        a = R.ask(A, 1500)
+        while len(a.out) < 40:
+            time.sleep(0.002)
+        n0 = len(R.eng.log)
+        b = R.ask(B, 8).wait()
+        still = not a.ev.is_set()
+        a.wait()
+        R.stop()
+        check(still, f"decode_chunk R {more}: reply A ended before B's read did")
+        sb = b.r.slot.i
+        rows = [len(x[1]) for n, x in R.eng.log[n0:] if n == "fill" and x[0] == iface.PROMPT and sb in x[3]]
+        _out("more", f"decode_chunk R {more}: B's fills {rows}, marked {_marked(R.eng)}")
+        if more:
+            check(_marked(R.eng) and any(512 < x < CH for x in rows),
+                  f"decode_chunk: marked {_marked(R.eng)}, B's fills {rows} (a piece raised to ≥ {Rm})")
+        got[more] = (a.out, b.out)
+    check(got[0] == got[Rm], "decode_chunk: tokens differ from R 0")
+
+    # a request cancelled after a marked fill: its slot back to its newest checkpoint; the same prompt again
+    R = Run(slots=1, ctx=65536, chunk=CH, every=CH, checkpoints=16, pool_gib=8.0, eng=FakeEngine("rank0", more=Rm))
+    box, fm0 = [], R.eng.fill_more
+
+    def fm(n):
+        fm0(n)
+        if len(R.calls("fill_more")) == 2:  # (the second mark: cut right after its fill)
+            box[0].r.cancelled = True
+    R.eng.fill_more = fm
+    box.append(R.ask(P, 30))
+    x = box[0].wait()
+    s = x.r.slot
+    open_at = _marked(R.eng)[-1][0]
+    check(x.fin == "abort" and len(s.hist) < open_at and len(s.hist) in [p for p, _ in s.ck.values()] and
+          R.calls("ckpt_restore"), f"cancelled: {x.fin}, slot at {len(s.hist)} (open at {open_at}), checkpoints "
+                                   f"{sorted(p for p, _ in s.ck.values())}, restores {len(R.calls('ckpt_restore'))}")
+    kept = len(s.hist)
+    y = R.ask(P, 30).wait()
+    R.stop()
+    check(y.r.reuse == "continued" and y.r.cached == kept and y.out == cold,
+          f"cancelled: the resent prompt {y.r.reuse} {y.r.cached} (slot at {kept}), tokens "
+          f"{'same' if y.out == cold else 'differ'}")
+
+    # prefill_pack: a long prompt's open slot never shares its next piece — a prompt of 500 comes in right when its fill
+    # at 6,144 is marked: the short one is read first and the long one's rest (~1,000 rows) fits its call — packable
+    # but for the mark
+    Ps = [chat(3 * CH + 1000, 156, msgs=3), chat(500, 157)]
+    got = {}
+    for more in (0, Rm):
+        R = Run(slots=4, ctx=65536, chunk=CH, every=CH, checkpoints=32, pool_gib=8.0, pack=True,
+                eng=FakeEngine("rank0", more=more))
+        cs, f0 = [R.ask(Ps[0], 20)], R.eng.fill
+
+        def fill(*a, R=R, cs=cs, f0=f0):
+            if a[2] and a[2][-1] + 1 == 3 * CH and len(cs) == 1:  # (the fill that ends at 6,144: marked with the hook)
+                cs.extend(R.ask(p, 20) for p in Ps[1:])
+            return f0(*a)
+        R.eng.fill = fill
+        cs[0].wait()
+        for x in cs:
+            x.wait()
+        R.stop()
+        got[more] = [x.out for x in cs]
+        sl = cs[0].r.slot.i
+        after = [a for n, a in R.eng.log if n in ("fill", "step", "run") and a[0] in (iface.PROMPT, iface.LAST)
+                 and sl in a[3] and a[2][a[4][a[3].index(sl)]] == 3 * CH]  # (its rows in the call start at 6,144)
+        _out("more", f"pack R {more}: the long prompt's piece from 6,144: {[(len(a[1]), len(a[3])) for a in after]} "
+                     f"(rows, sequences)")
+        if more:
+            check(3 * CH in {e for e, _ in _marked(R.eng)} and after and len(after[0][3]) == 1,
+                  f"pack: marked {_marked(R.eng)}, the piece after 6,144 {[(len(a[1]), a[3]) for a in after]}")
+        else:
+            check(after and len(after[0][3]) > 1, "pack R 0: the long prompt's last piece was not packed (the scene "
+                                                  "does not show the rule)")
+    check(got[0] == got[Rm], "pack: tokens differ from R 0")
+
+
 def scene_idlefloor():
     """server.prefill_gather_idle_ms (with prefill_pack): a burst whose requests reach the server 40 ms apart with no
     arrival pending (a client on a jittery link) — idle, with the floor one fill and one LAST step of all three, on its
@@ -1671,7 +1945,7 @@ def scene_idlefloor():
                                  f"request's first token after {busy:.3f} s (no floor)")
 
 
-# the boss's 12-14 serving order (results/runs/2026-12-14-concurrency/conc4.md): folder → server settings
+# the served concurrency settings: folder → server settings
 ENGINES = {"glm-5.3-flash": {"decode_chunk": 4096, "decode_rounds": 1, "prefill_shortest": 4,
                              "prefill_gather_idle_ms": 40},
            "ernie-5.5-flash": {"decode_chunk": 4096, "decode_rounds": 1, "prefill_shortest": 4,
@@ -1732,9 +2006,9 @@ def scene_engines():
 SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
-          "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
+          "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,
-          "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines}
+          "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

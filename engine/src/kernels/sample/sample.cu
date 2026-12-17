@@ -26,6 +26,7 @@
 // instructions and one MUFU op per token.
 // Truncated rows / sequences (top-k / top-p, T > 0) take their own path ("truncation" below); the others run as above.
 // P019 sparse_logits (sample_cands, sample_rows_sparse, spec_accept_sparse): p019_sparse.cuh.
+// P811 spec_gumbel (sample_rows_gumbel, gumbel_part_rows, gumbel_pick; the rule: gumbel.cuh): p811_gumbel.cuh.
 #include "kernels/sample/sample.h"
 
 #include <cooperative_groups.h>
@@ -1316,6 +1317,7 @@ void launch(K kern, int nt, int C, int rows, cudaStream_t s, A... args) {
 }
 
 #include "kernels/sample/p019_sparse.cuh"
+#include "kernels/sample/p811_gumbel.cuh"
 
 }  // namespace
 
@@ -1494,6 +1496,46 @@ unsigned sample_cands_slow(bool reset) {
     CUDA_CHECK(cudaMemcpyToSymbol(p019::g_slow, &z, sizeof(z)));
   }
   return n;
+}
+
+// ---- P811 spec_gumbel (sample.h "Gumbel draws"; p811_gumbel.cuh) ------------------------------------------------------
+size_t gumbel_ws_bytes(int R) { return size_t(std::max(R, 1)) * (16 + p811::kMaxC * sizeof(GumbelRec)); }
+
+void sample_rows_gumbel(const float* logits, int R, int V, const float* temp, const int* top_k, const float* top_p,
+                        const float* min_p, const uint64_t* seed, const uint64_t* ctr, int* token, bool trunc, void* ws,
+                        cudaStream_t s) {
+  if (R <= 0) return;
+  check(logits, R, V, "sample_rows_gumbel");
+  u64* cut = static_cast<u64*>(ws);
+  GumbelRec* rec = reinterpret_cast<GumbelRec*>(static_cast<uint8_t*>(ws) + size_t(R) * 16);
+  if (trunc) sample_cut(logits, R, V, temp, top_k, top_p, min_p, reinterpret_cast<uint64_t*>(cut), s);
+  const int C = p811::parts_of(V);
+  p811::k_gpart<<<dim3(C, R), p811::kT, 0, s>>>(logits, long(V), V, 0, temp, reinterpret_cast<const u64*>(seed),
+                                                  reinterpret_cast<const u64*>(ctr), trunc ? cut : nullptr, rec, C);
+  CUDA_CHECK(cudaGetLastError());
+  p811::k_gcomb<<<cdiv(R, 128), 128, 0, s>>>(rec, long(C), C, R, temp, nullptr, token);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void gumbel_part_rows(const float* x, long ldx, int R, int Vp, int off, const float* temp, const uint64_t* seed,
+                      const uint64_t* ctr, GumbelRec* rec, void* ws, cudaStream_t s) {
+  if (R <= 0) return;
+  if (Vp <= 0 || Vp % 4 || ldx % 4 || reinterpret_cast<uintptr_t>(x) % 16 || R > 65535)
+    qlog::fail("sample", "gumbel_part_rows: Vp %d / ldx %ld (multiples of 4), rows 16-B aligned, %d rows", Vp, ldx, R);
+  GumbelRec* w = reinterpret_cast<GumbelRec*>(static_cast<uint8_t*>(ws) + size_t(R) * 16);
+  const int C = p811::parts_of(Vp);
+  p811::k_gpart<<<dim3(C, R), p811::kT, 0, s>>>(x, ldx, Vp, off, temp, reinterpret_cast<const u64*>(seed),
+                                                  reinterpret_cast<const u64*>(ctr), nullptr, w, C);
+  CUDA_CHECK(cudaGetLastError());
+  p811::k_gcomb<<<cdiv(R, 128), 128, 0, s>>>(w, long(C), C, R, nullptr, rec, nullptr);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void gumbel_pick(const GumbelRec* rec, int W, long ld, int R, int* token, cudaStream_t s) {
+  if (R <= 0) return;
+  // rec: rank k's rec of row r at rec + k·ld + r → fold over k (a strided view: ws index r·1 + k·ld)
+  p811::k_gpick<<<cdiv(R, 128), 128, 0, s>>>(rec, W, ld, R, token);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace PLUS_NS

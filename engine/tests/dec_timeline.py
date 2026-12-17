@@ -57,7 +57,10 @@ ap.add_argument("--shapes", default="1x1,1x6,4x4", help="B×n: B sequences of n 
 ap.add_argument("--steps", type=int, default=20)
 ap.add_argument("--ctx", type=int, default=8192)
 ap.add_argument("--chunk", type=int, default=SV["chunk"], help="prefill rows a step (default serve.toml server.chunk)")
-ap.add_argument("--pool", type=float, default=5.0, help="the KV pool with this many GiB kept free")
+ap.add_argument("--pool", type=float, default=None, help="the KV pool with this many GiB kept free (default: the "
+                "model's serving server.memory_free_gib — settings.pool_args)")
+ap.add_argument("--pool-cap", type=float, default=None, help="the KV pool's GiB at most (default: the serving "
+                "server.kv_pool_gib; 0 = no cap)")
 ap.add_argument("--graph-set", default="", help="MODEL: the patch that freezes the step graphs to a serving set (off for "
                 "the node count)")
 ap.add_argument("--out", default="/work/results/dec_timeline")
@@ -93,7 +96,7 @@ E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldfl
 E.init(ext.init_cfg(M, a.model, table, a.rank, a.head_ip, a.port, S, a.ctx + CH, CH, LR, pool=True, world=W,
                     links=LINKS))
 ext.after_init(E, M)
-npool = E.kv_pool_init(a.pool, 0.0, True)
+npool = E.kv_pool_init(*settings.pool_args(ROOT, a.pool, a.pool_cap), True)  # the served pool
 doc_long = ext.doc_tokens(a.prompts)
 spec = a.content.strip()
 if spec == "prose":

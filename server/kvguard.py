@@ -41,6 +41,7 @@ import math
 import time
 
 import names
+import link  # noqa: E402
 import qlog
 
 SLACK = 64        # rows a request may write past its tokens in one call (verify + draft rows, forced tokens)
@@ -241,15 +242,16 @@ class KvGuard:
             return fn(*a)
         except RuntimeError as e:
             msg = str(e)
-            if not msg.startswith("KV pool full"):
+            if not msg.startswith(link.REQUEST_ERRORS):  # (the pool full, or the engine's refusal of that request)
                 raise
+            full = msg.startswith("KV pool full")
             self.throws += 1
-            i = int(msg.split("slot ", 1)[1].split()[0])
+            i = int(msg.split("slot ", 1)[1].split()[0].rstrip(":"))
             r = next((x for x in sched.running if x.slot is not None and x.slot.i == i), None)
             qlog.warn("req", f"#{r.id if r else '?'}: {msg} — the request ends, the server goes on")
             if r is not None:
                 fin = "length" if r.n_out else "error"
-                r.error = "the server's cache memory is full"
+                r.error = "the server's cache memory is full" if full else msg.split(": ", 1)[-1]
                 sched._push(r, [], fin)
                 sched._finish(r, fin)
             sched._reset(sched.slots[i])

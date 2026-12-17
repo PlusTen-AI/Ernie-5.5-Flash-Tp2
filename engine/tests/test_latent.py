@@ -225,8 +225,8 @@ if eng == "glm":
         if base:
             patch("mla_dec_ws", False), patch("mla_pf_ws", False)  # P2017 / P2016: their own schedules of these bits
             if kind == 1 and fp8:  # bf16 Q / P in prefill too (the default there: FP8, P2028) — the old tree by its env,
-                os.environ["G53_MLA_QP_FP8"] = "0"  # the new one by P2036 mla_pf_qp16 (a name the old tree does not have)
-                NEW.patch("mla_pf_qp16", True)
+                os.environ["G53_MLA_QP_FP8"] = "0"  # every side that has P2036 mla_pf_qp16 by the patch (common-1.6.20
+                patch_known("mla_pf_qp16", True)    # and later have it: their env is gone — the env alone left them FP8)
         kv = f8 if fp8 else bf
         name = f"mla_attn {'kDec' if kind == 0 else 'kPrefill'} {'fp8' if fp8 else 'bf16'} split{split} H{H} M{M} " + \
             ("final" if part_bf16 is None else "part " + ("bf16" if part_bf16 else "f32")) + ("" if base else " (default)")
@@ -234,7 +234,7 @@ if eng == "glm":
                                           fp8, P(o), P(o32), P(part), bool(part_bf16), P(lse), P(ws), kind))
         os.environ.pop("G53_MLA_QP_FP8", None)
         if base and kind == 1 and fp8:
-            NEW.patch("mla_pf_qp16", False)
+            patch_known("mla_pf_qp16", False)
         patch("mla_dec_ws", True), patch("mla_pf_ws", True)
     M = 64
     for bf in (True, False):

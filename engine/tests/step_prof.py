@@ -23,7 +23,8 @@ Also each node's MemFree after load and after each of the model's init calls (me
               is not repeatable (a state set_history does not restore) says so instead of a false DIFFERENT.
               G = 'a,b;c;+d,e': groups split by ';', a group's names switched together, '+name' on in both arms.
 --slots / --ctx-max / --pool  the serving shape (e.g. 4 slots, 1M positions) and its KV pool right after init (P125
-              kv_pool_init with --pool GiB kept free, warm: the server's call) — the measurements then run in it.
+              kv_pool_init with --pool GiB kept free and the served cap — server.kv_pool_gib, --pool-cap —, warm: the
+              server's call) — the measurements then run in it.
 --no-draft    (or --no-mtp) no drafter (init cfg.draft None, no draft_init: the target alone, no drafting line).
 Engine calls: iface 1 (docs/iface.md) — prompt chunks fill(PROMPT), the bitwise chunk step(LAST), the verify widths and
 the source rows step(DECODE) (the binding's kind table picks the kernels: e.g. GLM's decode kernels for ≤ 16 rows).
@@ -74,8 +75,10 @@ ap.add_argument("--rank", type=int, required=True)
 ap.add_argument("--head-ip", required=True)
 ap.add_argument("--port", type=int, default=29611)
 ap.add_argument("--chunk", type=int, default=SV["chunk"], help="prefill rows a step (default serve.toml server.chunk)")
-ap.add_argument("--reserve", type=float, default=float(SV["memory_free_gib"]),
-                help="GiB kept free for the closing pool line (default serve.toml server.memory_free_gib)")
+ap.add_argument("--reserve", type=float, default=None,
+                help="GiB kept free for the closing pool line (default: the serving server.memory_free_gib)")
+ap.add_argument("--pool-cap", type=float, default=None, help="the KV pool's GiB at most, --pool and the closing line "
+                "(default: the serving server.kv_pool_gib — settings.pool_args; 0 = no cap)")
 ap.add_argument("--ab", default="", help="patch groups 'a,b;c;+d,e': per group, verify walls off / on and the logits "
                 "bitwise (docstring)")
 ap.add_argument("--ab-env", default="", help="VAR=v1/v2/…: the 'on' runs once per value of VAR")
@@ -168,7 +171,7 @@ if DRAFTS:
     mf.append(("draft_init", E.mem_free()))
 say("[mem] MemFree GiB rank0/rank1 · " + " · ".join(f"after {k} {v[0]:.1f}/{v[1]:.1f}" for k, v in mf))
 if a.pool >= 0:  # the server's pool (P125): warm-up of the serving paths, then min MemFree of both nodes − the reserve
-    tot = E.kv_pool_init(a.pool, 0.0, True)
+    tot = E.kv_pool_init(*settings.pool_args(ROOT, a.pool, a.pool_cap), True)  # (the served cap)
     say(f"[mem] {a.slots} slots × {CTX} positions, KV pool with {a.pool:g} GiB kept free: {tot} chunks = "
         f"{tot * 2 / 1024:.2f} GiB a rank ≈ {tot * 2 ** 21 / (M.TOKEN_BYTES or 1.0) / 1e6:.2f}M tokens")
 d, = ext.prompts(a.prompts, ("doc_long",))
@@ -346,8 +349,9 @@ if DRAFTS and hasattr(E, "draft_at"):  # MODEL: a drafter that drafts only insid
     g = staged(draft, max(2, a.reps // 2))
     say(f"[prof] drafting ({DRAFTS} drafts) @ {P}: wall {w:.2f} ms · parts (synchronized, sum {sum(g.values()):.2f}): "
         + " · ".join(f"{k} {v:.2f}" for k, v in g.items()))
-if a.pool < 0:  # the KV pool the room left would give (P125; --reserve as serve.toml's memory_free_gib)
-    tot = E.kv_pool_init(a.reserve, 0.0, False)
+if a.pool < 0:  # the KV pool the server would take (P125: its memory_free_gib and kv_pool_gib, or --reserve / --pool-cap)
+    a.reserve, cap = settings.pool_args(ROOT, a.reserve, a.pool_cap)
+    tot = E.kv_pool_init(a.reserve, cap, False)
     per = M.TOKEN_BYTES or 1.0  # MODEL: growing cache bytes a token on one rank (server/model.py)
     say(f"[mem] KV pool with {a.reserve:g} GiB kept free: {tot} chunks = {tot * 2 / 1024:.1f} GiB a rank ≈ "
         f"{tot * 2 ** 21 / per / 1e6:.2f}M tokens ({per:.0f} B a token a rank)")

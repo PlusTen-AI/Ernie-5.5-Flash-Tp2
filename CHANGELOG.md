@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.4.23 — 2026-12-17
+- common: OpenAI predicted outputs as a copy-draft source, measuring tools follow the served KV pool, EXL3 prefill / decode and vision attention options, the prefill fill_more and checkpoint-at-prefix hooks; outputs unchanged by default
+- image `ernie55-plus:a96e5971` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.22 — 2026-12-15
 - fix: P2105 `dsa_select_long` puts a barrier and fence between its warps' bound and the group count (a late warp's bound could land after the selecting CTA had reset it); it stays ahead of P2106 in decode / verify steps at ≥ 131,072 candidates, measured faster there (verify of 4 / 8 sequences × 8 rows at ~131K: 0.703 / 0.952 ms against P2106's 1.126 / 1.730), and both patch texts now say so
 - patches retired, each one's calls all taken by another: P2005 `dsa_attn_ws` (by P2008), P2011 `hca_attn_long` (by P2012), P2400 `mhc_dec` and P2404 `mhc_rows_pdl` (by P2405; the unused mixer buffer, ~2.4 MB at 8,192 rows, goes too), P2700 `moe_decode`, P2701 `moe_prefill` and P2702 `moe_combine` (by P2703 / P2705 up to 64 rows, P2704 above); their kernel files removed

@@ -181,6 +181,10 @@ struct Samp {
   int *top_k = nullptr, *tok = nullptr, *start = nullptr;  // start [cap + 1]: 0, 1, …, cap
   uint64_t *seed = nullptr, *ctr = nullptr;
   PenSeq* seqs = nullptr;
+  // P811 spec_gumbel (core/spec.h Spec::gumbel — the binding sets both alike): draw() by sample_rows_gumbel (ws: its
+  // workspace, made at init when on; trunc: put()'s rows hold a truncated one)
+  bool gumbel = false, trunc = false;
+  void* gws = nullptr;
 
   void init(int n) {
     cap = n;
@@ -197,10 +201,11 @@ struct Samp {
     std::vector<int> st(n + 1);
     for (int i = 0; i <= n; i++) st[i] = i;
     CUDA_CHECK(cudaMemcpy(start, st.data(), st.size() * 4, cudaMemcpyHostToDevice));
+    if (gumbel) CUDA_CHECK(cudaMalloc(&gws, gumbel_ws_bytes(n)));
   }
   void free_all() {
     for (void* p : {(void*)temp, (void*)top_p, (void*)min_p, (void*)prob, (void*)top_k, (void*)tok, (void*)start,
-                    (void*)seed, (void*)ctr, (void*)seqs})
+                    (void*)seed, (void*)ctr, (void*)seqs, gws})
       if (p) cudaFree(p);
     *this = Samp{};
   }
@@ -215,8 +220,10 @@ struct Samp {
     std::vector<uint64_t> sd(B), ct(B);
     std::vector<PenSeq> pq(B);
     bool pen = false;
+    trunc = false;
     for (int b = 0; b < B; b++) {
       t[b] = float(t_[b]), tp[b] = float(p_[b]), mp[b] = float(m_[b]);
+      trunc |= t[b] > 0.f && ((k_[b] > 0 && k_[b] < (1 << 20)) || tp[b] < 1.f || mp[b] > 0.f);  // (conservative: the cut pass runs)
       sd[b] = uint64_t(seed_[b]), ct[b] = uint64_t(ctr_[b]);
       const bool on = penalised(rep[b], freq[b], pres[b]);
       if (on && !pens.slot.at(slot[b]).cnt) qlog::fail("run", "slot %d: penalties without pen_begin", slot[b]);
@@ -237,7 +244,8 @@ struct Samp {
   // waited for)
   std::vector<int> draw(float* lg, int B, int V, bool pen, cudaStream_t s) {
     if (pen) penalize_rows(lg, V, 0, V, V, B, start, nullptr, nullptr, B, seqs, s);
-    sample_rows(lg, B, V, temp, top_k, top_p, min_p, seed, ctr, tok, prob, s);
+    if (gumbel) sample_rows_gumbel(lg, B, V, temp, top_k, top_p, min_p, seed, ctr, tok, trunc, gws, s);  // P811
+    else sample_rows(lg, B, V, temp, top_k, top_p, min_p, seed, ctr, tok, prob, s);
     return counted(B, V, pen, s);
   }
   // after a draw into tok: the drawn tokens counted (pen) → the tokens (host; waited for)

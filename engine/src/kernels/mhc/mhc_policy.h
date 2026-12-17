@@ -5,9 +5,9 @@
 // iHC (ihc_lib.h / ihc_lib.cuh: identity HC, pre + post mixers, no comb) and gated HC (hc_lib.h / hc_lib.cuh: a rank-r
 // LoRA gate with injection logits).
 // One skeleton (mhc_lib.cuh) serves every mixer of the DeepSeek-V4 / vLLM mHC form (ERNIE 5.5, GLM-5.3): the same
-// layouts, chains and fold orders; what differs between the models' official code is a policy below. The shape is the
-// library's: 4 streams × hidden 4096, 24 mixer rows (pre 4, post 4, comb 16) — static_asserts in mhc_lib.cuh; another
-// shape needs new layout constants there.
+// layouts, chains and fold orders; what differs between the models' official code is a policy below. 4 streams, 24
+// mixer rows (pre 4, post 4, comb 16); the hidden size is the policy's (kHidden below, 4096 when not named) —
+// static_asserts in mhc_lib.cuh (Shp).
 //
 // A policy is a struct of constexpr members:
 //   kFnF32       fn storage: true = fp32, false = bf16 (both in quads [h][24][4]: the 4 streams of one dim h); the
@@ -19,7 +19,13 @@
 //   kSinkhorn    Sinkhorn iterations (colnorm, then kSinkhorn − 1 × {rownorm, colnorm})
 //   kCol         the collapse chain's first two terms (below)
 //   kEmbedFromR  layer-0 pre: true = e read from R's stream 0 (the model wrote R = [e, e, e, e]; R not written),
-//                false = e read from `in` [M][4096] and R = [e, e, e, e] written by the pre
+//                false = e read from `in` [M][H] and R = [e, e, e, e] written by the pre
+// Optional members (absent = the default; mhc_lib.cuh hidden_of / pre_prev_of / norm_rounded_of):
+//   kHidden      H, a stream's width: 4096 (default; ERNIE 5.5, GLM-5.3) or another multiple of 512 (DeepSeek-V4.1 5120)
+//   kPrePrev     false (default): the collapse weights R' with this mixer's pre. true (DeepSeek-V4.1, model.py 983–996):
+//                with the previous mixer's pre (Args::pre_in; layer 0: the identity), this mixer's pre to Args::pre_out
+//   kNormRounded false (default): the collapse's RMS statistic over ol² (vLLM's fused op). true (DeepSeek-V4.1): over
+//                bf16(ol)² (its RMSNorm reads the bf16 hc_pre output)
 #pragma once
 
 namespace PLUS_NS::mhclib {

@@ -82,6 +82,10 @@ if STEP_ROWS and LOGIT_ROWS > STEP_ROWS:
     qlog.fail("serve", f"server.slots {sv['slots']} × (drafts {BLOCK} + 1)" + (f" / decode.copy_rows {dc['copy_rows']}"
               if COPY else "") + f" = {LOGIT_ROWS} rows a verify step; this engine's verify step takes at most "
               f"{STEP_ROWS} (server/model.py STEP_ROWS) — at most {STEP_ROWS // (BLOCK + 1)} slots")
+# decode.prediction: a chat request's `prediction` as a copy source (with copy drafts; app.py parses it)
+PRED = dc["prediction_max"] if COPY and dc["prediction"] else 0
+if COPY and dc["prediction"] and PRED < 1:
+    qlog.fail("serve", f"decode.prediction_max must be ≥ 1, got {PRED}")
 # decode.copy_shared: copy drafts in shared rounds too — the engine's optional spec_round_copy (checked after init)
 COPY_SHARED = COPY and bool(dc.get("copy_shared", False))
 # init's cfg.draft (every rank): the drafter an engine declares at init (decode.draft with a drafter: MODEL:
@@ -347,10 +351,11 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_en
                   msg_start=chat.msg_start,
                   think_open=getattr(chat, "think_open", None), think_other=getattr(chat, "think_other", ()),
                   think_answer=getattr(chat, "think_answer", None), ckpt_align=getattr(model, "CKPT_ALIGN", 1),
+                  ckpt_at_lcp=getattr(model, "CKPT_AT_LCP", False),
                   chunk_big=getattr(model, "CHUNK_BIG", 0), pack=bool(sv["prefill_pack"]),
                   ck_inside=bool(sv["checkpoint_inside"]), gather_ms=float(sv["prefill_gather_ms"]),
                   pack_rows=int(sv["prefill_pack_rows"]), gather_idle_ms=float(sv["prefill_gather_idle_ms"]),
-                  decode_rounds=int(sv["decode_rounds"]))
+                  decode_rounds=int(sv["decode_rounds"]), prediction=PRED)
 SERVED = sv["served_name"] or names.SERVED  # the model name in the API (empty setting: plus.toml served)
 GUIDE = None
 if settings.patch_on(eng, "tool_grammar"):  # P808: tool_choice required / named under the call's grammar (grammar.py)
@@ -366,7 +371,8 @@ qlog.ok("serve", f"http://{sv['host']}:{sv['port']}/v1 · {SERVED} · {sv['slots
                  f"chunk {sv['chunk']}"
                  f"{' (' + ', '.join(x for x in (P8 + ' linears' if P8 != 'off' else '', 'fp8 attention' if PA8 else '') if x) + ')' if P8 != 'off' or PA8 else ''} · "
                  f"{str(BLOCK) + ' drafts a round' if BLOCK else 'plain decoding'}"
-                 f"{' · copy ≤ ' + str(dc['copy_rows']) + ' rows' if sched.copy else ''} · default "
+                 f"{' · copy ≤ ' + str(dc['copy_rows']) + ' rows' if sched.copy else ''}"
+                 f"{' · prediction ≤ ' + format(sched.pred_max, ',') + ' tokens' if sched.pred_max else ''} · default "
                  f"sampling T {d['temperature']} · top_k {d['top_k']} · top_p {d['top_p']}")
 front.state = "ready"
 

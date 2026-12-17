@@ -2,7 +2,7 @@
 // hooks (cut, weights, cap), cluster-size hook, P016 switches (patch, exact classification), timing; P019 sparse_logits
 // (cands, sample_sparse, accept_sparse, slow-path counter, sparse_ok, bench_sparse); min_p (optional min_p / q_min_p
 // arguments, the ex2 probe weight_monotone); penalties (penalty.cu: pen_reset, pen_prompt, pen_add, penalize,
-// pen_bench). Tests: engine/tests/test_sample.py, test_penalty.py (common; any engine's export builds it — the one patch
+// pen_bench); P811 spec_gumbel (gumbel, gumbel_part, gumbel_pick). Tests: engine/tests/test_sample.py, test_penalty.py (common; any engine's export builds it — the one patch
 // it names, P016 block_verify, is in every engine's patches.def).
 #include <ATen/CPUGeneratorImpl.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -508,9 +508,54 @@ double bench_sparse(int what, int R, int k, int sets, int iters, int reps, int t
   }, sets, iters, reps, what == 2 && iters == 1);
 }
 
+// ---- P811 spec_gumbel (sample.h "Gumbel draws") ----------------------------------------------------------------------
+// logits [R, V], temp [R], seed [R] i64, ctr [R] or [N, R] i64 (+ top_k, top_p, min_p; trunc: the cut pass) → token [N, R]
+torch::Tensor gumbel(torch::Tensor logits, torch::Tensor temp, torch::Tensor seed, torch::Tensor ctr, OptT top_k,
+                     OptT top_p, OptT min_p, bool trunc) {
+  dev(logits, torch::kFloat32, "logits"), dev(temp, torch::kFloat32, "temp"), dev(seed, torch::kInt64, "seed");
+  dev(ctr, torch::kInt64, "ctr");
+  const int R = int(logits.size(0)), V = int(logits.size(1));
+  const int N = ctr.dim() == 1 ? 1 : int(ctr.size(0));
+  TORCH_CHECK(temp.numel() == R && seed.numel() == R && ctr.numel() == int64_t(N) * R, "row counts");
+  auto tk = topk_t(top_k, R), tp = topp_t(top_p, R);
+  const float* mp = minp_p(min_p, R, "min_p");
+  auto tok = torch::empty({N, R}, logits.options().dtype(torch::kInt32));
+  auto ws = torch::empty({int64_t(PLUS_NS::gumbel_ws_bytes(R))}, logits.options().dtype(torch::kUInt8));
+  for (int n = 0; n < N; n++)
+    PLUS_NS::sample_rows_gumbel(logits.data_ptr<float>(), R, V, temp.data_ptr<float>(), tk.data_ptr<int>(),
+                                tp.data_ptr<float>(), mp, u64p(seed), u64p(ctr) + size_t(n) * R,
+                                tok.data_ptr<int>() + size_t(n) * R, trunc, ws.data_ptr(), st());
+  return tok;
+}
+// a vocabulary part x [R, Vp] (ids off …), temp [R], seed [R], ctr [R] → recs [R, 4] i32 (the GumbelRec bits)
+torch::Tensor gumbel_part(torch::Tensor x, int64_t off, torch::Tensor temp, torch::Tensor seed, torch::Tensor ctr) {
+  dev(x, torch::kFloat32, "x"), dev(temp, torch::kFloat32, "temp"), dev(seed, torch::kInt64, "seed");
+  dev(ctr, torch::kInt64, "ctr");
+  const int R = int(x.size(0)), Vp = int(x.size(1));
+  auto rec = torch::empty({R, 4}, x.options().dtype(torch::kInt32));
+  auto ws = torch::empty({int64_t(PLUS_NS::gumbel_ws_bytes(R))}, x.options().dtype(torch::kUInt8));
+  PLUS_NS::gumbel_part_rows(x.data_ptr<float>(), long(Vp), R, Vp, int(off), temp.data_ptr<float>(), u64p(seed), u64p(ctr),
+                            reinterpret_cast<PLUS_NS::GumbelRec*>(rec.data_ptr<int>()), ws.data_ptr(), st());
+  return rec;
+}
+// recs [W, R, 4] i32 (rank k's of row r) → token [R]
+torch::Tensor gumbel_pick(torch::Tensor rec) {
+  dev(rec, torch::kInt32, "rec");
+  TORCH_CHECK(rec.dim() == 3 && rec.size(2) == 4, "recs [W, R, 4]");
+  const int W = int(rec.size(0)), R = int(rec.size(1));
+  auto tok = torch::empty({R}, rec.options());
+  PLUS_NS::gumbel_pick(reinterpret_cast<const PLUS_NS::GumbelRec*>(rec.data_ptr<int>()), W, long(R), R, tok.data_ptr<int>(),
+                       st());
+  return tok;
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("gumbel", &gumbel, py::arg("logits"), py::arg("temp"), py::arg("seed"), py::arg("ctr"), py::arg("top_k") = py::none(),
+        py::arg("top_p") = py::none(), py::arg("min_p") = py::none(), py::arg("trunc") = false);
+  m.def("gumbel_part", &gumbel_part);
+  m.def("gumbel_pick", &gumbel_pick);
   m.def("cands", &cands);
   m.def("sample_sparse", &sample_sparse, py::arg("cands"), py::arg("V"), py::arg("temp"), py::arg("seed"), py::arg("ctr"),
         py::arg("top_k") = py::none(), py::arg("top_p") = py::none(), py::arg("min_p") = py::none());

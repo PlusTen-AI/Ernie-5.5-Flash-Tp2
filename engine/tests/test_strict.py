@@ -13,6 +13,8 @@ it when core/spec.*, core/strict.h or kernels/sample change; the host half of P8
      the emitted tokens (greedy, T 1, T 1 top_p 0.99) == the same round with the hook off on the reference-masked
      logits, the states after == the kept rows' modes; hook off: rows untouched, greedy tokens == argmax matching;
      Spec::first: the first token after <ctrl1> never <ctrl2> (mode 2), an open block later may close (mode 1)
+  3b. P811 spec_gumbel: coupled rounds (Spec::gumbel) emit the rows' direct Gumbel draws whatever the drafts; first()
+     == the direct draw
   4. P019 at world 4 (and 2): sample_cands per quarter (ninf_ok: masked rows stay sparse) → sample_rows_sparse /
      spec_accept_sparse == sample_rows / spec_accept on the full rows, bitwise (tokens, probabilities, n_acc, next;
      P016 on and off); without ninf_ok a masked row is flagged dense
@@ -182,6 +184,42 @@ okf = (int(t2[0]) == int(m2.argmax()) and int(t2[0]) not in SPECIAL and same(t2[
        int(t0[0]) == CLOSE and same(t0[1], row) and int(s2[0]) == int(s2r[0]))
 say(okf, f"Spec::first: after <ctrl1> {int(t2[0])} (close masked), open later {int(t1[0])} (close allowed), hook off "
     f"{int(t0[0])}; T 1 {int(s2[0])} == hook off on the masked row {int(s2r[0])}")
+
+
+# ---- 3b. P811 spec_gumbel: coupled rounds ---------------------------------------------------------------------------
+# Spec::gumbel on: each sequence's verify rows drawn at their positions (ctr pos + 1 + j, seed q.seed) by
+# sample_rows_gumbel, kept while the draw equals the draft — the emitted tokens == the direct draws (plain decoding)
+# whatever the drafts; Spec::first == the direct draw at q.pos
+okg = True
+for cfg in (((1.0, 0, 1.0),) * 3, ((0.8, 0, 0.9),) * 3, ((1.0, 0, 1.0), (0.0, 0, 1.0), (1.3, 20, 1.0))):
+    ks = [5, 3, 0]
+    M3 = sum(k + 1 for k in ks)
+    lg3 = logits(M3, 40, 1.5)
+    temp_r, tk_r, tp_r, sd_r, ct_r, r0 = [], [], [], [], [], [0]
+    for b, k in enumerate(ks):
+        for j in range(k + 1):
+            temp_r.append(cfg[b][0]), tk_r.append(cfg[b][1]), tp_r.append(cfg[b][2])
+            sd_r.append(7 + b), ct_r.append(100 + 20 * b + 1 + j)
+        r0.append(r0[-1] + k + 1)
+    trunc = any(c[1] > 0 or c[2] < 1.0 for c in cfg)
+    D = LM.gumbel_draw(lg3, torch.tensor(temp_r, device=dev), torch.tensor(tk_r, **I32), torch.tensor(tp_r, device=dev),
+                       torch.tensor(sd_r, dtype=torch.int64, device=dev), torch.tensor(ct_r, dtype=torch.int64, device=dev),
+                       trunc).tolist()
+    dr3 = [[D[r0[0] + j] for j in range(3)] + [(D[r0[0] + 3] + 1) % V, D[r0[0] + 4]],
+           [D[r0[1] + j] for j in range(3)], []]
+    want = D[r0[0]:r0[0] + 3] + [D[r0[0] + 3]] + D[r0[1]:r0[1] + 3] + [D[r0[1] + 3]] + [D[r0[2]]]
+    got = LM.spec_round_gumbel([11, 12, 13], dr3, lg3, [c[0] for c in cfg], [c[1] for c in cfg], [c[2] for c in cfg], 7)
+    r = got[0].tolist() == want and got[1].tolist() == [4, 4, 1]
+    okg &= r
+    print(f"[strict]      P811 {cfg}: emitted {got[1].tolist()} == direct draws {r}")
+row = torch.randn(V, generator=gen(31), device=dev)
+f1 = LM.spec_first_gumbel(row, 1.0, 5, 77)
+f0 = LM.gumbel_draw(row[None].contiguous(), torch.tensor([1.0], device=dev), torch.zeros(1, **I32),
+                    torch.ones(1, device=dev), torch.tensor([5], dtype=torch.int64, device=dev),
+                    torch.tensor([77], dtype=torch.int64, device=dev), False).tolist()[0]
+okg &= f1 == f0
+say(okg, f"P811 coupled rounds: emitted == the rows' direct Gumbel draws (T 1 / T 0.8 top_p 0.9 / mixed greedy + top_k); "
+    f"Spec::first == the direct draw ({f1} / {f0})")
 
 
 # ---- 4. P019 at world 4 / 2 ------------------------------------------------------------------------------------------

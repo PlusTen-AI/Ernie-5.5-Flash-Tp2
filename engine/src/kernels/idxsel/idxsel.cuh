@@ -161,6 +161,7 @@ __device__ __forceinline__ void check_rule() {
   static_assert(R::kTop <= L && (!R::kCountLast || R::kTop < L), "kTop: ≤ kList entries (count: one spare)");
   static_assert(R::kPool == 4 || R::kPool == 1, "token lists: int4 rows (4-token pools) or single tokens");
   static_assert(R::kLd >= R::kPool * R::kTop && R::kLd % 4 == 0, "kLd: the selected pools' tokens fit, 16-byte rows");
+  static_assert(ratio_of<R>() == 1 || (R::kPool == 1 && !R::kOwnTail), "kRatio: entry lists (kPool 1, no own tail)");
 }
 // the 512-entry kernels' rules (k_merge, k_merge2: static shared memory for 512-entry lists, int4 token rows)
 template <class R>
@@ -174,8 +175,14 @@ __device__ __forceinline__ bool dense_row(int p, int row, int* idx, int* cntout)
   if constexpr (R::kDense) {
     if (pools<R>(p) <= R::kTop) {
       int* orow = idx + (size_t)row * R::kLd;
-      for (int i = threadIdx.x; i < R::kLd; i += NT) orow[i] = i <= p ? i : -1;
-      if (R::kCount && threadIdx.x == 0) cntout[row] = p + 1;
+      if constexpr (ratio_of<R>() > 1) {  // entry lists: every entry 0 … U − 1
+        const int U = pools<R>(p);
+        for (int i = threadIdx.x; i < R::kLd; i += NT) orow[i] = i < U ? i : -1;
+        if (R::kCount && threadIdx.x == 0) cntout[row] = U;
+      } else {
+        for (int i = threadIdx.x; i < R::kLd; i += NT) orow[i] = i <= p ? i : -1;
+        if (R::kCount && threadIdx.x == 0) cntout[row] = p + 1;
+      }
       return true;
     }
   }
@@ -184,6 +191,11 @@ __device__ __forceinline__ bool dense_row(int p, int row, int* idx, int* cntout)
 // final list after its K selected pools' tokens: the tail kPool·U … p, then −1 (and the count)
 template <class R, int NT>
 __device__ __forceinline__ void final_tail(int* orow, int K, int p, int row, int* cntout) {
+  if constexpr (ratio_of<R>() > 1) {  // entry lists: every entry is scored, no tail
+    for (int i = K + threadIdx.x; i < R::kLd; i += NT) orow[i] = -1;
+    if (R::kCount && threadIdx.x == 0) cntout[row] = K;
+    return;
+  }
   const int U = pools<R>(p);
   for (int i = R::kPool * K + threadIdx.x; i < R::kLd; i += NT) {
     const int tk = R::kPool * U + i - R::kPool * K;
@@ -1036,6 +1048,88 @@ __global__ void __launch_bounds__(kLvThreads) k_csels(const uint32_t* __restrict
   }
 }
 
+// ---- two-level selection (idxsel.h "Two-level selection"; DeepSeek-V4.1 layer 20 → 24, 28, 32, 36) -------------------
+// Rules: R the entry rule (its U per row: pools<R>(p)), Rb the block lists' (kList = kTop = K blocks, kPool 1, kDense
+// false — k_mergew's non-final merges), BLK entries a block (a divisor of 64: blocks never straddle a 64-entry block).
+// Entries and blocks are global (no rank split: the models that use it replicate the indexer).
+// the count of a sorted candidate list of L entries (the entries before the first unused, g = INT_MAX)
+template <int L>
+__device__ __forceinline__ int cand_count(const Cand* a) {
+  int lo = 0, hi = L;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (a[mid].g != INT_MAX) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+// level one, first stage: block maxima Lb [rows][ldb] (block g of row r at Lb + r·ldb + g: the best score of its
+// entries < U) → per chunk of K blocks every block of the row's nb = ⌈U / BLK⌉ as a candidate {okey(max), g}, the
+// newest block nb − 1 as {okey(+inf), nb − 1}; sorted by g (the chunk's blocks in order). Grid (chunks, rows), 512
+// threads; out [row][chunk][K]. The merge tree (k_mergew<Rb, false>) then keeps the top K of the chunks.
+template <class R, class Rb, int BLK>
+__global__ void __launch_bounds__(512) k_blk0(const float* __restrict__ Lb, int ldb, const Seq* __restrict__ seqs,
+                                              int B, int r0, Cand* __restrict__ out, int nch) {
+  check_rule<Rb>();
+  static_assert(64 % BLK == 0, "blocks inside the 64-entry blocks");
+  constexpr int K = list_len<Rb>();
+  static_assert(Rb::kTop == K, "the block lists hold the top K blocks");
+  const int r = r0 + blockIdx.y, ch = blockIdx.x, tid = threadIdx.x;
+  const int si = find_seq(seqs, B, r);
+  const int U = si < 0 ? 0 : pools<R>(seqs[si].pos0 + r - seqs[si].row0);
+  const int nb = (U + BLK - 1) / BLK, lo = ch * K, n = max(0, min(K, nb - lo));
+  const bool sel = nb > K;  // ≤ K blocks: all of them (their keys are not read: no selection)
+  const float* Lr = Lb + (size_t)blockIdx.y * ldb + lo;
+  Cand* o = out + ((size_t)blockIdx.y * nch + ch) * K;
+  for (int i = tid; i < K; i += 512) {
+    const int g = lo + i;
+    o[i] = i < n ? Cand{g == nb - 1 ? okey(INFINITY) : sel ? okey(Lr[i]) : 0u, g} : Cand{0u, INT_MAX};
+  }
+}
+// level two: the compact scores Lc [rows][ldl] of the candidate blocks' entries (compact index i = BLK·j + e: entry e of
+// the row's j-th listed block, the list cb [rows][ldb] sorted by block) → per chunk of kC0 compact entries the chunk's
+// top min(kTop, n) by key64 with g = the global entry BLK·cb[j].g + e (k_sel0's code with that map). nc [rows]: the
+// row's valid compact entries (its newest block's entries ≥ U excluded: the last ones); a dense row (kDense, U ≤ kTop)
+// selects nothing here (its final list is every entry). Grid (chunks, rows), 512 threads; out [row][chunk][L].
+template <class R, int BLK, bool PDL = false>
+__global__ void __launch_bounds__(512) k_selc(const float* __restrict__ Lc, int ldl, const Cand* __restrict__ cb,
+                                              int ldb, const int* __restrict__ nc, const Seq* __restrict__ seqs,
+                                              int B, int r0, Cand* __restrict__ out, int nch) {
+  check_rule<R>();
+  enter<PDL>();
+  __shared__ uint32_t sk[kC0];
+  __shared__ RadixSh sh;
+  __shared__ int wsum[16];
+  const int r = r0 + blockIdx.y, ch = blockIdx.x, tid = threadIdx.x;
+  Cand* o = out + ((size_t)blockIdx.y * nch + ch) * list_len<R>();
+  const int si = find_seq(seqs, B, r);
+  const int U = si < 0 ? 0 : pools<R>(seqs[si].pos0 + r - seqs[si].row0);
+  const int ul = (si < 0 || (R::kDense && U <= R::kTop)) ? 0 : nc[blockIdx.y];
+  const int lo = ch * kC0, n = max(0, min(kC0, ul - lo)), K = min(R::kTop, n);
+  const float* Lr = Lc + (size_t)blockIdx.y * ldl + lo;
+  const Cand* cr = cb + (size_t)blockIdx.y * ldb;
+  for (int i = tid; i < n; i += 512) sk[i] = okey(Lr[i]);
+  __syncthreads();
+  auto gof = [=](int i) { return BLK * cr[(lo + i) / BLK].g + (lo + i) % BLK; };
+  auto kof = [&](int i) { return sk[i]; };
+  const uint64_t T = n > K ? radix_kth(kof, n, gof, K, sh) : 0;
+  constexpr int kPer = kC0 / 512;
+  int cn = 0;
+#pragma unroll
+  for (int j = 0; j < kPer; j++) {
+    const int i = kPer * tid + j;
+    cn += i < n && key64(sk[i], gof(i)) >= T;
+  }
+  int total;
+  int pos = block_excl(cn, wsum, &total);
+#pragma unroll
+  for (int j = 0; j < kPer; j++) {
+    const int i = kPer * tid + j;
+    if (i < n && key64(sk[i], gof(i)) >= T) o[pos++] = {sk[i], gof(i)};
+  }
+  list_tail<R>(o, total);
+}
+
 // ---- launches ----------------------------------------------------------------------------------------------------------
 // the PDL instance (P380 dec_pdl) or the plain one — the same kernel body
 template <typename... P, typename... A>
@@ -1109,6 +1203,52 @@ void merge_final(const Cand* cand, int nrank, const Seq* seqs, int B, int M, int
     constexpr int LL = list_len<R>();
     launch(pdl, k_mergew<R, true, false>, k_mergew<R, true, true>, dim3(1, M), dim3(512), mergew_smem<R>(), s, cand,
        long(LL), long(M) * LL, nrank, (Cand*)nullptr, 1, seqs, B, idx, cnt);
+  }
+}
+
+// the k_mergew tree of nch lists a row (in: [rows][nch][L]) → out [rows][L] (nch = 1: in is out — the caller passed out)
+template <class R>
+void merge_tree(int nch, int rows, Cand* la, Cand* lb, Cand* out, bool pdl, cudaStream_t s) {
+  constexpr int LL = list_len<R>();
+  if (nch > 1) mergew_init<R>();
+  Cand *in = la, *nx = lb;
+  for (int n = nch; n > 1;) {
+    const int no = cdiv(n, kFanW);
+    Cand* o = no == 1 ? out : nx;
+    launch(pdl, k_mergew<R, false, false>, k_mergew<R, false, true>, dim3(no, rows), dim3(512), mergew_smem<R>(), s,
+       in, long(n) * LL, long(LL), n, o, no, (const Seq*)nullptr, 0, (int*)nullptr, (int*)nullptr);
+    std::swap(in, nx);
+    n = no;
+  }
+}
+// level one of the two-level selection: block maxima Lb [rows][ldb] of rows r0 … r0 + rows − 1 → each row's top K blocks
+// (newest pinned) as a sorted list out [rows][K]; nch = cdiv(the most blocks a row, K) chunks, la / lb the tree's lists
+// ([rows][nch][K], [rows][cdiv(nch, kFanW)][K]; unused when nch = 1)
+template <class R, class Rb, int BLK>
+void select_blocks(const float* Lb, int ldb, const Seq* seqs, int B, int r0, int rows, int nch, Cand* la, Cand* lb,
+                   Cand* out, cudaStream_t s) {
+  k_blk0<R, Rb, BLK><<<dim3(nch, rows), 512, 0, s>>>(Lb, ldb, seqs, B, r0, nch == 1 ? out : la, nch);
+  merge_tree<Rb>(nch, rows, la, lb, out, false, s);
+}
+// level two: the compact scores Lc of the rows' candidate entries (cb, nc: k_selc) → this rank's lists out [rows][L]
+// (then merge_final); nch = cdiv(the most compact entries a row, kC0)
+template <class R, int BLK>
+void select_cand(const float* Lc, int ldl, const Cand* cb, int ldb, const int* nc, const Seq* seqs, int B, int r0,
+                 int rows, int nch, Cand* la, Cand* lb, Cand* out, bool pdl, cudaStream_t s) {
+  launch(pdl, k_selc<R, BLK, false>, k_selc<R, BLK, true>, dim3(nch, rows), dim3(512), 0, s, Lc, ldl, cb, ldb, nc, seqs,
+     B, r0, nch == 1 ? out : la, nch);
+  if constexpr (narrow<R>()) {
+    Cand *in = la, *nx = lb;
+    for (int n = nch; n > 1;) {
+      const int no = cdiv(n, kFan);
+      Cand* o = no == 1 ? out : nx;
+      launch(pdl, k_merge<R, false, false>, k_merge<R, false, true>, dim3(no, rows), dim3(512), 0, s, in,
+         long(n) * kList, long(kList), n, o, no, seqs, B, (int*)nullptr, (int*)nullptr);
+      std::swap(in, nx);
+      n = no;
+    }
+  } else {
+    merge_tree<R>(nch, rows, la, lb, out, pdl, s);
   }
 }
 

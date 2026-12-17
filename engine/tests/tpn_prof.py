@@ -6,7 +6,9 @@ tools/tpn.sh (appends --rank; the head's address as XX_HEAD_IP), inside the site
 What it adds to step_prof.py (whose init is world 2: ext.init_cfg's default): init's cfg with the run's world and this
 rank's cables (ext.run_world: XX_PEER_IPS, XX_LINKS), --head-ip from XX_HEAD_IP, this rank's tensor table
 (ext.rank_table: tools/tensor_table.py --world W of its own node's checkpoint folder), and with --pool G the server's KV
-pool (kv_pool_init(G, 0, warm) right after the init calls and draft_init: the serving shape). Under tools/tp2.sh (no
+pool (kv_pool_init(G, cap, warm) right after the init calls and draft_init: the serving shape; G and cap default to
+the model's serving settings server.memory_free_gib / kv_pool_gib — settings.pool_args —, --pool with no number takes
+memory_free_gib, --pool-cap C sets the cap, 0 = none). Under tools/tp2.sh (no
 XX_PEER_IPS) it is world 2 and step_prof.py's own --head-ip stays.
 --prompts FILE:KEY  doc_long = that key's list of a json in the tree (every rank the same tokens: the source tree's
 file — e.g. a model's engine/tests/<prompts>.json:<key>), written for step_prof as {"doc_long": …}; a plain file or
@@ -65,7 +67,18 @@ def take(flag, n=1):
 
 
 W, LINKS = ext.run_world()
-pool = float(argv[argv.index("--pool") + 1]) if "--pool" in argv else -1.0
+def _num(flag):  # the number after flag, None when flag is absent or bare
+    if flag not in argv:
+        return None
+    i = argv.index(flag)
+    try:
+        return float(argv[i + 1])
+    except (IndexError, ValueError):
+        return None
+
+
+use_pool = "--pool" in argv
+pool_rs, pool_cap = _num("--pool"), _num("--pool-cap")
 model = argv[argv.index("--model") + 1] if "--model" in argv else f"/models/{names.CKPT}"
 PROSE = os.path.join(HERE, "prose_prompt.json")  # MODEL: the prose content, when the model has one
 if "--seqs" in argv:  # the decode content: prose and code by default (with the model's prose file); 'prose' → that file
@@ -100,7 +113,7 @@ def init_cfg(*a, **k):
             a = a[:8] + (min(a[8], base_rows),) + a[9:]
         elif "max_rows" in k:
             k["max_rows"] = min(k["max_rows"], base_rows)
-    if pool >= 0:
+    if use_pool:
         if len(a) > 11:
             a = a[:11] + (True,) + a[12:]
         else:
@@ -194,8 +207,10 @@ def _dfl_check(E, M):
 
 def after_init(E, M, draft=True):
     r = _after(E, M, draft)
-    if pool >= 0:
-        n = E.kv_pool_init(pool, 0.0, True)
+    if use_pool:
+        import settings  # noqa: E402  (server/)
+        rs, cp = settings.pool_args(ROOT, pool_rs, pool_cap)  # the served pool (an explicit --pool / --pool-cap wins)
+        n = E.kv_pool_init(rs, cp, True)
         mf = E.mem_free()  # a collective (every rank's MemAvailable): every rank calls it, not only the one that prints
         if rank == 0:
             print(f"[tpnp] world {W} · KV pool {n} chunks · {n * 2 / 1024:.2f} GiB a rank ≈ "
@@ -207,6 +222,8 @@ def after_init(E, M, draft=True):
 
 
 ext.init_cfg, ext.after_init = init_cfg, after_init
-take("--pool")  # (step_prof's own --pool: only its plain mode reads it)
+for f in ("--pool", "--pool-cap"):  # (step_prof's own --pool: only its plain mode reads it)
+    if f in argv:
+        take(f, 1 if _num(f) is not None else 0)
 sys.argv = [os.path.join(HERE, "step_prof.py")] + argv + extra
 runpy.run_path(sys.argv[0], run_name="__main__")

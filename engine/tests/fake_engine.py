@@ -26,6 +26,11 @@ the rows past the masks unmasked) to the allowed ids: the model's token when all
 stand-in for a masked draw); used once by that draw, cleared by reset or an empty mask; gm_drawn counts the tokens
 drawn under a mask. A copy round of a masked slot breaks the contract
 (the server runs none for a constrained sequence).
+fill_more (*opt*, `more` = R > 0; 0: fill_more_rows answers 0, the server marks nothing): a marked fill leaves its slot
+open at its end; until a step of that slot alone (kind PROMPT / LAST, from that end, ≥ the promised rows — marked again
+or not) closes it, any other step on it, a fill_ckpt point < R past it, or a ckpt_save of it breaks the contract;
+reset / ckpt_restore / ckpt_share / set_history close it. The model's tokens do not depend on it (the stand-in keeps no
+deep state): the contract is what the server is checked on.
 Test knobs: `restore_fail` (the next n ckpt_restore / ckpt_share return −1 as if no chunk were free), `mem` (GiB that
 mem_free reports for every rank), `reclaim` (GiB the next mem_reclaim gives back into mem), `log` (every call: (name,
 args)), `contract` (the violations seen; raised too)."""
@@ -111,8 +116,8 @@ class _Seq:
 
 
 class FakeEngine:
-    def __init__(self, name="fake", patches=None, mtp=False):
-        self.name, self.mtp = name, mtp
+    def __init__(self, name="fake", patches=None, mtp=False, more=0):
+        self.name, self.mtp, self.more = name, mtp, more
         self.patch0 = dict(PATCHES, **(patches or {}))
         self.log, self.contract = [], []
         self.restore_fail = 0
@@ -156,6 +161,8 @@ class FakeEngine:
         self.last_rows = []     # the last step's logit rows: (slot, position of the row)
         self.gmask = {}         # P808: slot → its pending masks (bytes: rows of RW)
         self.gm_drawn = {}      # P808: slot → tokens drawn under a mask (a test's check)
+        self.open = {}          # fill_more: slot → (its open end, the rows promised after it)
+        self.more_armed = 0     # fill_more: the next fill's mark (rows promised)
         self.verified, self.stats = [], self._zero()
         return {"iface": iface.IFACE, "world": self.world, "vocab": VOCAB, "verify_rows": VERIFY_ROWS,
                 "drafts": self.ndraft}
@@ -290,17 +297,49 @@ class FakeEngine:
                 self._bad(f"{what}: slot {i} rows {p[:3]}…{p[-1:]} (history {len(s.toks)})")
             if p[-1] >= self.ctx:
                 self._bad(f"{what}: slot {i} row {p[-1]} ≥ ctx {self.ctx}")
+        armed, self.more_armed = self.more_armed, 0  # (fill_more: this call only — consumed even when it throws)
+        if armed and (what != "fill" or kind != iface.PROMPT or len(slot) != 1):
+            self._bad(f"{what}: kind {kind}, {len(slot)} sequence(s) after fill_more (a fill of one prompt)")
+        for b, i in enumerate(slot):
+            o = self.open.get(i)
+            if o is not None and (len(slot) != 1 or kind not in (iface.PROMPT, iface.LAST) or pos[0] != o[0] or
+                                  len(ids) < o[1]):
+                self._bad(f"{what}: slot {i} open at {o[0]} (fill_more({o[1]})): kind {kind}, {len(slot)} sequence(s), "
+                          f"rows {pos[ss[b]]} … +{ss[b + 1] - ss[b]}")
         self._map([(i, pos[ss[b + 1] - 1] + 1) for b, i in enumerate(slot)], f"{what} ({len(ids)} rows)")
         for b, i in enumerate(slot):
             self.slots[i].extend(ids[ss[b]:ss[b + 1]], nxt[b:b + 1])
             self.seqs.pop(i, None)  # (a step leaves the round loop: spec_begin starts it again)
+            self.open.pop(i, None)
+        if armed:
+            self.open[slot[0]] = (pos[-1] + 1, armed)
         self.step_rows = [(i, p) for b, i in enumerate(slot) for p in pos[ss[b]:ss[b + 1]]]  # (prompt_lp's rows)
+        self.lp_step, self.lp_armed = getattr(self, "lp_armed", False), False  # (prompt_lp_next: this step marked)
+
+    def fill_more_rows(self):
+        """*opt*: R, the rows a marked fill's next step reads at least (the `more` knob; 0: none now)"""
+        return self.more
+
+    def fill_more(self, n):
+        """*opt*: the next call is a fill of one prompt whose end only the slot's next prompt step (≥ n rows) reads"""
+        self._rec("fill_more", (n,))
+        if self.more <= 0 or n < self.more or self.more_armed:
+            self._bad(f"fill_more({n}): R {self.more}" + (" — twice before a fill" if self.more_armed else ""))
+        self.more_armed = n
+
+    def prompt_lp_next(self):
+        """*opt*: the next step keeps every row for prompt_lp (an engine that skips rows' work in a prompt step) — the
+        stand-in marks the step; a prompt_lp after a step it did not mark breaks the contract"""
+        self._rec("prompt_lp_next", ())
+        self.lp_armed = True
 
     def prompt_lp(self, row0, targets, top):
         """*opt*: the last step's rows row0 … → (lp, rank, ids, lps), a stand-in's values (lp_fake): the target's
         log-probability a hash of (position, target); the top tokens hashes of the position — the first one of a
         slot's newest row is the model's own next token (what a greedy draw after the step gives)"""
         self._rec("prompt_lp", (row0, targets, top))
+        if not getattr(self, "lp_step", False):
+            self._bad("prompt_lp after a step prompt_lp_next did not mark")
         rows = getattr(self, "step_rows", [])
         n = len(targets) if isinstance(targets, list) else 0
         if n < 1 or row0 < 0 or row0 + n > len(rows) or not 0 <= top <= 20:
@@ -332,6 +371,9 @@ class FakeEngine:
         self._id(k, "fill_ckpt")
         if kind != iface.PROMPT or len(slot) != 1 or not pos or not pos[0] < at < pos[-1] + 1:
             self._bad(f"fill_ckpt: kind {kind}, slots {slot}, point {at} not inside rows {pos[:1]}…{pos[-1:]}")
+        o = self.open.get(slot[0])
+        if self.more_armed or (o is not None and at - o[0] < self.more):
+            self._bad(f"fill_ckpt: slot {slot[0]} point {at} — fill_more mark {self.more_armed}, open {o}")
         try:
             self.fill(kind, ids, pos, slot, ss, nxt)
         except RuntimeError:
@@ -394,6 +436,7 @@ class FakeEngine:
         self.seqs.pop(slot, None)
         self.pen.pop(slot, None)
         self.gmask.pop(slot, None)
+        self.open.pop(slot, None)
         if self.ck:
             for k, e in enumerate(self.ck):
                 if e and e["slot"] == slot:
@@ -614,6 +657,8 @@ class FakeEngine:
     def ckpt_save(self, slot, k):
         self._rec("ckpt_save", (slot, k))
         self._id(k, "ckpt_save")
+        if slot in self.open:  # (the engine answers false; the server never asks: no checkpoint at a marked fill's end)
+            self._bad(f"ckpt_save: slot {slot} open at {self.open[slot][0]} (fill_more)")
         s = self.slots[slot]
         q = len(s.toks)
         need = self.ckpt_need(q)
@@ -649,6 +694,7 @@ class FakeEngine:
             s.chunks[j] = self._alloc()
         s.truncate(q)
         s.dr = list(e["dr"])  # the drafter's rows as saved (its row q − 1 too)
+        self.open.pop(slot, None)
         for kk, x in enumerate(self.ck):
             if x and x["slot"] == slot and x["q"] > q:
                 self._ck_free(kk)
@@ -677,6 +723,7 @@ class FakeEngine:
             d.chunks.append(self._alloc())
         d.extend(src.toks[:q])
         d.dr = list(e["dr"])
+        self.open.pop(dst, None)
         self.seqs.pop(dst, None)
         return q
 
@@ -749,6 +796,7 @@ class FakeEngine:
     def set_history(self, s, n):
         self._rec("set_history", (s, n))
         self.slots[s].truncate(n)
+        self.open.pop(s, None)
 
     def patch(self, n, on):
         self._rec("patch", (n, on))

@@ -9,6 +9,8 @@ exactness on truncated rows, invariance with mixed parameters, timing. The base 
 block rule, output distribution, enumeration identity in fractions, gain on reference rows, invariance, timing.
 P019 sparse_logits (test_p019_*): sample_cands == a sorted reference, sample_rows_sparse / spec_accept_sparse == the
 full kernels bitwise on halved rows (dense markers exactly where the sparse conditions fail), the dense flag, timing.
+P811 spec_gumbel (test_p811_gumbel): Gumbel draws vs a float64 reference, frequencies, halves + pick == the full
+row, greedy / degenerate rows, invariance.
 
 Statistics: Pearson chi-square over the bins expecting ≥ 5 (the rest pooled into one bin, or — if the pool expects
 < 5 — a Poisson upper-tail test of its count), p-value from the regularised incomplete gamma; a case passes at
@@ -1871,6 +1873,121 @@ def test_p019_perf(ctx):
                    for nm in ("all", "mixed"))
     return {"ok": True, "msg": f"µs: sample_cands (L2/DRAM) {c} · sample full→sparse {s} · accept k=4 (20,.95) P016 "
             f"full→sparse {a}"}
+
+
+# ---- P811 spec_gumbel: Gumbel draws (sample.h "Gumbel draws", gumbel.cuh) ---------------------------------------
+def _f32_int(n):
+    """a positive integer rounded to fp32 (24 significant bits, ties to even), exactly (float(n) would round twice)"""
+    s = n.bit_length() - 24
+    if s <= 0:
+        return float(n)
+    q, r, h = n >> s, n & ((1 << s) - 1), 1 << (s - 1)
+    q += r > h or (r == h and q & 1)
+    return float(q << s)
+
+
+def _g_noise64(seed, ctr, ids):
+    """g_v = −log2(E_v) in float64, E_v = −log1p(−d) (U ≥ 2^63) or −ln d, d = fl32((U << 1) | 1) · 2^-65 exact (gumbel.cuh)
+    — the true values the fp32 kernel rounds"""
+    out = []
+    for v in ids:
+        U = _u64(seed, ctr, v, 2)
+        d = _f32_int(((U << 1) | 1) & 0xFFFFFFFFFFFFFFFF) * 2.0 ** -65
+        out.append(-math.log2(-math.log1p(-d) if U >> 63 else -math.log(d)))
+    return torch.tensor(out, dtype=F64)
+
+
+def test_p811_gumbel(ctx):
+    """P811 sample_rows_gumbel / gumbel_part_rows / gumbel_pick:
+    1. tokens == a float64 reference argmax of x·log2(e)/T + g(seed, ctr, v) over SUPPORT rows (rest −inf), 2048 draws;
+       a differing token only where the reference's top two scores are within 1e-5 (counted)
+    2. frequencies vs softmax(x / T): 2^20 draws, T 0.6 / 1.0 / 1.4 untruncated, and top_k 5 / top_p 0.9 (the kept set
+       = sample_cut's: every draw inside it, frequencies vs the renormalised softmax)
+    3. two vocabulary halves (gumbel_part off 0 / V/2) + gumbel_pick == the full row's draw, bitwise, every row and
+       counter (untruncated, 8 rows × 512 counters, T 1.0 / 0.7 / 0 mixed); greedy and degenerate rows (+inf, NaN, all
+       −inf) == sample_rows' argmax
+    4. invariance: each row drawn alone == in a batch of 16 (bitwise)"""
+    m = _mod(ctx)
+    gen = torch.Generator().manual_seed(811)
+    msgs, ok = [], True
+    # 1. reference argmax
+    row = _support_row(gen, "inf")
+    T, seed, n, near, bad = 1.0, 12345, 2048, 0, 0
+    ctr = torch.arange(n, device="cuda") + 7
+    tok = m.gumbel(row.view(1, V).expand(n, V).contiguous(), torch.full((n,), T, device="cuda"),
+                   torch.full((n,), seed, dtype=torch.int64, device="cuda"), ctr).view(-1).cpu()
+    xs = row[SUPPORT].double().cpu() * (1.4426950408889634 / T)
+    for i in range(n):
+        sc = xs + _g_noise64(seed, i + 7, SUPPORT)
+        top = torch.topk(sc, 2)
+        want = SUPPORT[top.indices[0].item()]
+        if tok[i].item() != want:
+            if (top.values[0] - top.values[1]).item() <= 1e-5 * max(1.0, abs(top.values[0].item())):
+                near += 1
+            else:
+                bad += 1
+    ok &= bad == 0
+    msgs.append(f"ref {n} draws: {bad} differ, {near} near ties")
+    # 2. distribution
+    R, N = 16, 65536
+    pmin = 1.0
+    for i, (T, tk, tp) in enumerate(((0.6, 0, 1.0), (1.0, 0, 1.0), (1.4, 0, 1.0), (1.0, 5, 1.0), (1.0, 0, 0.9))):
+        row = _support_row(gen, "neg")
+        rows = row.expand(R, V).contiguous()
+        temp = torch.full((R,), T, device="cuda")
+        tkt = torch.full((R,), tk, dtype=torch.int32, device="cuda")
+        tpt = torch.full((R,), tp, device="cuda")
+        trunc = tk > 0 or tp < 1.0
+        c = torch.arange(N * R, device="cuda").view(N, R) + (i << 40)
+        tok = m.gumbel(rows, temp, _i64(gen, R), c, top_k=tkt, top_p=tpt, trunc=trunc).flatten()
+        p = _softmax(row, T)
+        if trunc:
+            z = m.cut(rows[:1], temp[:1], top_k=tkt[:1], top_p=tpt[:1])[0, 0].item()
+            keep = _zkeys(row.view(1, V))[0] >= z
+            inside = bool(keep[tok.long()].all())
+            ok &= inside
+            p = torch.where(keep.cpu() if not p.is_cuda else keep, p, torch.zeros_like(p))
+            p = p / p.sum()
+        bins = _bins(tok, SUPPORT)
+        pv, tv, noise = _gof(torch.bincount(bins, minlength=len(SUPPORT) + 1), _bin_probs(p, SUPPORT))
+        pmin = min(pmin, pv)
+        ok &= pv >= P_MIN
+        ctx.detail(f"p811 dist T={T} top_k={tk} top_p={tp}: p={pv:.3g} TV={tv:.2e} (noise {noise:.1e})")
+    msgs.append(f"dist 2^20×5: min p {pmin:.3f}")
+    # 3. halves + pick == full; greedy / degenerate == argmax
+    R, N = 8, 512
+    rows = torch.stack([_support_row(gen, "neg") for _ in range(R)])
+    rows[5, 100] = INF
+    rows[6, 2000] = float("nan")
+    rows[7] = -INF
+    temp = torch.tensor([1.0, 0.7, 0.0, 1.0, 1.4, 1.0, 1.0, 1.0], device="cuda")
+    seed = _i64(gen, R)
+    same, tot = 0, 0
+    for k in range(N):
+        c = torch.arange(R, device="cuda") * 1000 + k
+        full = m.gumbel(rows, temp, seed, c).view(-1)
+        h0 = m.gumbel_part(rows[:, : V // 2].contiguous(), 0, temp, seed, c)
+        h1 = m.gumbel_part(rows[:, V // 2:].contiguous(), V // 2, temp, seed, c)
+        pick = m.gumbel_pick(torch.stack([h0, h1]).contiguous())
+        same += int((pick == full).sum().item())
+        tot += R
+    g = m.sample(rows, torch.zeros(R, device="cuda"), seed, torch.arange(R, device="cuda"))[0].view(-1)
+    full = m.gumbel(rows, temp, seed, torch.arange(R, device="cuda")).view(-1)
+    greedy_ok = bool(full[2] == g[2]) and bool((full[5:] == g[5:]).all())
+    ok &= same == tot and greedy_ok
+    msgs.append(f"halves+pick == full {same}/{tot} · greedy/degenerate == argmax {greedy_ok}")
+    # 4. invariance
+    R = 16
+    rows = torch.stack([_support_row(gen, "neg") for _ in range(R)])
+    temp = torch.rand(R, generator=gen).cuda() + 0.5
+    seed, c = _i64(gen, R), torch.arange(R, device="cuda") + 99
+    batch = m.gumbel(rows, temp, seed, c).view(-1)
+    alone = torch.cat([m.gumbel(rows[i:i + 1].contiguous(), temp[i:i + 1].contiguous(), seed[i:i + 1].contiguous(),
+                                c[i:i + 1].contiguous()).view(-1) for i in range(R)])
+    inv = bool(torch.equal(batch, alone))
+    ok &= inv
+    msgs.append(f"alone == batched {inv}")
+    return {"ok": ok, "msg": " · ".join(msgs)}
 
 
 class Ctx:

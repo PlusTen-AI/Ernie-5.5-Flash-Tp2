@@ -30,6 +30,13 @@ struct AttnShape {
   long ld_qkv = 3072;           // elements a qkv row
   long off_k = 1024, off_v = 2048;  // columns of head 0's k / v (q at 0)
   long ld_o = 1024;             // elements an output row
+  // P901 vit_p32 (default off; the model turns it on): P carried as a bf16 pair (hi + the remainder) through two PV
+  // MMAs — P to ~16 bits instead of bf16's 8, near PyTorch's math SDPA (fp32 P · fp32 V, the official towers' 3D
+  // scaled_dot_product_attention); off: the form above, bit for bit
+  bool p32 = false;
+  // P902 vit_p16 (default off; wins over p32): P in fp16 (11 bits) and V converted bf16 → fp16 in registers (exact for
+  // |v| < 65,520 above fp16's subnormal range), one PV MMA — P901's precision class at the base's MMA count
+  bool p16 = false;
 };
 
 // Host: one tile a 64-query-row piece of each sequence: int4 {sequence start row, sequence rows, q0, 0} into tiles

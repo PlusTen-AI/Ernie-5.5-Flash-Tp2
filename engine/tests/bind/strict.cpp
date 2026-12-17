@@ -1,6 +1,7 @@
 // strict.cpp — engine/tests/test_strict.py: P807 strict_think (kernels/sample strict_rows / strict_chain, core/spec's
 // first / round with a stand-in target) and P019 sparse_logits at world 4 (sample_cands per vocabulary quarter,
-// sample_rows_sparse / spec_accept_sparse on 4 records) against the full-row kernels; µs of each call (CUDA graphs of
+// sample_rows_sparse / spec_accept_sparse on 4 records) against the full-row kernels; P811 spec_gumbel's coupled rounds
+// (spec_round_gumbel, gumbel_draw, spec_first_gumbel); µs of each call (CUDA graphs of
 // back-to-back calls, best of reps).
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
@@ -173,6 +174,62 @@ std::vector<torch::Tensor> spec_first_t(bool strict, int64_t open, int64_t close
   return {torch::tensor({tok}, torch::dtype(torch::kInt32)), r};
 }
 
+// P811 spec_gumbel: a round of B sequences (no strict) with Spec::gumbel on — lg [M, V] the verify rows; sequence b at
+// pos 100 + 20 b, seed seed + b, its temp / top_k / top_p → (emitted flat, counts); gumbel_draw: sample_rows_gumbel on
+// rows lg with per-row temp / top_k / top_p / seed / ctr (the direct draws the round must reproduce); first with gumbel
+std::vector<torch::Tensor> spec_round_gumbel(std::vector<int64_t> last, std::vector<std::vector<int64_t>> drafts,
+                                             torch::Tensor lg, std::vector<double> temp, std::vector<int64_t> top_k,
+                                             std::vector<double> top_p, int64_t seed) {
+  const int B = int(last.size()), V = int(lg.size(1)), M = int(lg.size(0));
+  Spec sp(8, 64, 8, V, st());
+  sp.gumbel = true;
+  auto buf = torch::empty_like(lg);
+  std::vector<SpecSeq> q(B);
+  std::vector<SpecSeq*> v;
+  for (int b = 0; b < B; b++) {
+    q[b].slot = b, q[b].pos = 100 + 20 * b, q[b].last = int(last[b]), q[b].src_ok = true;
+    q[b].temp = float(temp[b]), q[b].top_k = int(top_k[b]), q[b].top_p = float(top_p[b]), q[b].seed = uint64_t(seed + b);
+    for (int64_t d : drafts[b]) q[b].drafts.push_back(int(d));
+    v.push_back(&q[b]);
+  }
+  SpecTarget tg;
+  tg.reserve = [](const std::vector<int>&, const std::vector<long>&) {};
+  tg.verify = [&](const std::vector<int>& in, const std::vector<int>&, const std::vector<int>&, const std::vector<int>&,
+                  bool) -> const float* {
+    TORCH_CHECK(int(in.size()) == M, "verify rows ", in.size(), " ≠ ", M);
+    buf.copy_(lg);
+    return buf.data_ptr<float>();
+  };
+  tg.commit = [](const std::vector<SpecSeq*>&, const std::vector<int>&, const std::vector<int>&, const std::vector<int>&) {};
+  tg.draft = [](const std::vector<SpecSeq*>&) {};
+  const auto out = sp.round(tg, v, false, false, 0.f);
+  sync();
+  std::vector<int> flat, cnt;
+  for (int b = 0; b < B; b++) cnt.push_back(int(out[b].size())), flat.insert(flat.end(), out[b].begin(), out[b].end());
+  auto ti = torch::dtype(torch::kInt32);
+  return {torch::tensor(flat, ti), torch::tensor(cnt, ti)};
+}
+torch::Tensor gumbel_draw(torch::Tensor lg, torch::Tensor temp, torch::Tensor top_k, torch::Tensor top_p, torch::Tensor seed,
+                          torch::Tensor ctr, bool trunc) {
+  const int R = int(lg.size(0)), V = int(lg.size(1));
+  auto tok = torch::empty({R}, lg.options().dtype(torch::kInt32));
+  auto ws = torch::empty({int64_t(gumbel_ws_bytes(R))}, lg.options().dtype(torch::kUInt8));
+  sample_rows_gumbel(lg.data_ptr<float>(), R, V, temp.data_ptr<float>(), top_k.data_ptr<int>(), top_p.data_ptr<float>(),
+                     nullptr, u64p(seed), u64p(ctr), tok.data_ptr<int>(), trunc, ws.data_ptr(), st());
+  sync();
+  return tok;
+}
+int64_t spec_first_gumbel(torch::Tensor row, double temp, int64_t seed, int64_t pos) {
+  Spec sp(8, 64, 8, int(row.numel()), st());
+  sp.gumbel = true;
+  SpecSeq q;
+  q.slot = 1, q.pos = int(pos), q.temp = float(temp), q.seed = uint64_t(seed);
+  auto r = row.clone();
+  const int tok = sp.first(q, r.data_ptr<float>());
+  sync();
+  return tok;
+}
+
 // ---- timing ---------------------------------------------------------------------------------------------------------
 // µs a call: `iters` calls captured in one graph, replayed `reps` times, the best replay / iters (one call first,
 // outside the capture: one-time device queries)
@@ -275,6 +332,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("accept_sparse", &accept_sparse_t);
   m.def("spec_round", &spec_round_t);
   m.def("spec_first", &spec_first_t);
+  m.def("spec_round_gumbel", &spec_round_gumbel);
+  m.def("gumbel_draw", &gumbel_draw);
+  m.def("spec_first_gumbel", &spec_first_gumbel);
   m.def("patch", [](const std::string& n, bool on) { patch::set(n, on); });
   m.def("t_cands", &t_cands);
   m.def("t_sample_sparse", &t_sample_sparse);

@@ -235,6 +235,13 @@ copy_shared = false
 # step); the engine keeps max(slots × (drafts + 1), this) logit rows.
 copy_rows = 64
 copy_match = 8          # tokens the reply's tail must repeat before a copy is offered (each copy not taken whole doubles it, up to 8×)
+# OpenAI's predicted outputs (with copy): a chat request's `prediction` ({"type": "content", "content": text or text
+# parts}) is a copy source beside its history — the reply's tail matched there too, the tokens that follow verified
+# as copy drafts in the same rounds, so the reply is the one it gets without the field (a wrong prediction only costs
+# rows). Never prompt text: the prefix cache, checkpoints and the KV pool do not see it. Another shape is ignored,
+# never an error. false = the field is ignored (as before).
+prediction = false
+prediction_max = 65536  # a prediction's tokens at most (a longer one is cut there)
 
 [thinking]
 # The chat template's efforts, how requests map onto them and a thinking-token budget per level (budget_<level>,

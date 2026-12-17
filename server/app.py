@@ -29,7 +29,12 @@ thread.
 tool_choice required / named (P808 tool_grammar, when the model and its image have it — grammar.py): the call after its
 forced opening is decoded under its grammar (the tool's parameters JSON schema), as vLLM decodes it with xgrammar; auto:
 each call the model opens itself, from its opening to its end token (grammar.Guide.arm); a grammar that does not
-compile is a 400 (vLLM's)."""
+compile is a 400 (vLLM's).
+`prediction` (OpenAI's predicted outputs, /v1/chat/completions, with decode.prediction): {"type": "content", "content":
+text or [{"type": "text", "text": …}, …]} — its text, tokenized as plain text (parts apart, at most decode.prediction_max
+tokens: cut there), is a copy-draft source of the request (copy_draft.Pred): drafts only, the reply is the reply without
+it. Another shape, empty text or more than PRED_BYTES is no prediction (never an error); with the setting off the field
+is ignored as before. A request with images / video takes it too (the reply's tokens are drawn the same way)."""
 import asyncio
 import functools
 import hmac
@@ -41,6 +46,7 @@ from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
+import copy_draft
 import model  # MODEL: the model's hooks (server/model.py; stdlib, no side effects)
 import names
 import settings
@@ -157,7 +163,45 @@ PARSER_STREAM = "stream" in __import__("inspect").signature(Parser).parameters
 BIG_BODY = 8 << 20  # a request body this large (media as data: URLs) is parsed in a thread, off the event loop
 ERR_TYPE = {400: "BadRequestError", 401: "AuthenticationError", 404: "NotFoundError", 499: "BadRequestError",
             500: "InternalServerError", 503: "ServiceUnavailableError"}
+PRED_BYTES = 4 << 20  # a prediction's text at most (UTF-8 bytes, all parts): a larger one is no prediction
 LP_MAX = 20  # prompt log-probabilities: the most top tokens a position (vLLM's max_logprobs default; the engine's bound)
+
+
+def pred_texts(v):
+    """`prediction` (OpenAI's predicted outputs) → its texts in order; [] for none, another shape, empty text or more
+    than PRED_BYTES (it only drafts: never an error)"""
+    if not isinstance(v, dict) or v.get("type") != "content":
+        return []
+    c = v.get("content")
+    if isinstance(c, str):
+        out = [c]
+    elif isinstance(c, list):
+        out = []
+        for part in c:
+            if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+                return []
+            out.append(part["text"])
+    else:
+        return []
+    out = [t for t in out if t]
+    return out if sum(len(t.encode("utf-8", "surrogatepass")) for t in out) <= PRED_BYTES else []
+
+
+def pred_of(encode, texts, most):
+    """the texts as one copy-draft source: each part's plain-text tokens, parts apart by −1 (never copied), cut at most
+    tokens → copy_draft.Pred or None"""
+    ids = []
+    try:
+        for t in texts:
+            if len(ids) >= most:
+                break
+            if ids:
+                ids.append(-1)
+            ids += encode(t)
+    except (ValueError, TypeError):  # (text the tokenizer refuses, e.g. a lone surrogate: no prediction)
+        return None
+    ids = ids[:most]
+    return copy_draft.Pred(ids) if any(x >= 0 for x in ids) else None
 
 
 def _lpv(x):
@@ -172,6 +216,11 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
     app = FastAPI()
     media_pool = ThreadPoolExecutor(MEDIA_THREADS, thread_name_prefix="media")
     prep = ThreadPoolExecutor(1, thread_name_prefix="prep")  # render + tokenize: first come, first through
+    # decode.prediction (the scheduler's, 0 = off): a prediction's tokens at most; its text as plain text (MODEL: the
+    # model's span tokenizer's encode_text, else the chat's own, else the raw prompt encoder)
+    pred_max = getattr(sched, "pred_max", 0)
+    pred_enc = getattr(getattr(chat, "seg", None), "encode_text", None) or getattr(chat, "encode_text", None) or \
+        getattr(chat, "encode", None)
 
     async def off(fn, *a, **kw):
         """fn(*a, **kw) in the prep thread; the event loop serves the other requests meanwhile (the tokenizer lets go
@@ -566,6 +615,11 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             if budget is None:
                 budget = think_cfg.get(f"budget_{level}", 0) or None if thinking else None
             extra = {"th": th, "n_prompt": n_prompt, "arr": arr}
+            pt = pred_texts(b.get("prediction")) if pred_max else []
+            if pt:  # decode.prediction: a copy source beside the history (never prompt text: no cache key changes)
+                pr = await off(pred_of, pred_enc, pt, pred_max)
+                if pr is not None:
+                    extra["pred"] = pr
             if force:
                 extra["force"], extra["prefix_out"] = (None, force) if not thinking else (force, None)
                 if guide is not None:  # P808: the rest of the call under its grammar (the matcher took the opening)

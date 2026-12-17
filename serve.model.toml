@@ -36,16 +36,16 @@ checkpoint_inside = true
 # for the requests still being tokenized instead of being read alone (~0.25 s a 140-token read) with the others behind it
 prefill_gather_ms = 30
 # on an idle server a new prompt's first read waits until 40 ms after it came (serve.toml server.prefill_gather_idle_ms;
-# boss 12-14): a burst's requests reach the server spread over tens of ms and now share one fill and one LAST step
+# 12-14): a burst's requests reach the server spread over tens of ms and now share one fill and one LAST step
 # (12-13 on GLM-5.3-Flash, 8 slots, with a 60 ms window: c4 first token 1.07 → 0.64 s, c8 1.29 → 0.85 s); a lone request on an
 # idle server waits the 40 ms; nothing while anything decodes. Same output (only the calls change)
 prefill_gather_idle_ms = 40
 # long prompts arriving together are read fewest-rows-left first, one that waited 4 chunks of others' rows first
-# (32,768 rows, as Ergo's 8 × 4,096; serve.toml server.prefill_shortest; boss 12-14): the first of a staggered burst
+# (32,768 rows, as Ergo's 8 × 4,096; serve.toml server.prefill_shortest; 12-14): the first of a staggered burst
 # gets its first token about as if read alone instead of all near the end. Same output (only the order of reads changes)
 prefill_shortest = 4
 # while other requests decode, a prompt is read in pieces of 4,096 rows with one decode round after each (serve.toml
-# server.decode_chunk / decode_rounds; boss 12-14): a running reply waits one piece, not a whole chunk (12-13 bench c4
+# server.decode_chunk / decode_rounds; 12-14): a running reply waits one piece, not a whole chunk (12-13 bench c4
 # staggered: longest gap 2.14 s) — the prompt itself takes longer while others decode (smaller steps). Same output
 decode_chunk = 4096
 decode_rounds = 1

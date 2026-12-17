@@ -134,10 +134,13 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   common patches at their defaults and all off, a sha256 per case — linear (bf16, MXFP8 W8A16, P013 / P098 12-bit,
   NVFP4, K splits, P114 pairs, P671 / P670 parts), the format GEMM (FP8 block, MXFP8 W8A8, e8b), idxsel, the EXL3 mul1
   policy (K 3 / 3.5 / 4), the dense EXL3 linear (`kernels/exl3`, K 5 / 6 / 8, both kinds), the iHC boundary
-  (`kernels/mhc` ihc_lib; a base without either library: "new, no base"). `tools/common_check.sh` runs it after a
-  common kernel change (base: the newest `common-*` tag, only the changed libraries); what it does not run (the
-  engines' MoE / latent / mHC / delta paths, sampling, TP2 comm, the frame) it prints with the test that covers it,
-  and paths new since the base as "new, no base".
+  (`kernels/mhc` ihc_lib; a base without either library: "new, no base"), the mHC boundary (`kernels/mhc` mhc_lib
+  under fixed policies of each engine shape: ERNIE's and GLM's H 4096, DeepSeek-V4.1's H 5120 with pre from the
+  previous mixer; `tests/bind/mhcfam_k.cu`). `tools/common_check.sh` runs it after a common kernel change (base: the
+  newest `common-*` tag, only the changed libraries; an mhc_lib change also runs `test_mhc.py --fam all`: the official
+  op in torch and every schedule == the base); what it does not run (the engines' MoE / latent / delta paths, hc_lib,
+  sampling, TP2 comm, the frame) it prints with the test that covers it, and paths new since the base as "new, no
+  base".
 - `patch_check.py --base` keeps the `+name` entries of `XX_PATCHES` (a base with a by-design change switched on).
 - `engine/tests/patch_screen.py`: a new model's (or a changed library's) runtime patches in one TP2 process, one load,
   ~20 min: `XX_TREE=<t> XX_GPU_LOCK=1 tools/tp2.sh screen python3 engine/tests/patch_screen.py`. Each patch not in

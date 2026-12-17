@@ -57,7 +57,10 @@ ap.add_argument("--prompts", default="", help="doc_long: FILE:KEY (a json in the
 ap.add_argument("--pos", default="8192,131072")
 ap.add_argument("--chunks", type=int, default=5)
 ap.add_argument("--rows", type=int, default=SV["chunk"], help="rows a chunk (default serve.toml server.chunk)")
-ap.add_argument("--pool", type=float, default=5.0, help="the KV pool with this many GiB kept free")
+ap.add_argument("--pool", type=float, default=None, help="the KV pool with this many GiB kept free (default: the "
+                "model's serving server.memory_free_gib — settings.pool_args)")
+ap.add_argument("--pool-cap", type=float, default=None, help="the KV pool's GiB at most (default: the serving "
+                "server.kv_pool_gib; 0 = no cap)")
 ap.add_argument("--out", default="/work/results/pf_timeline")
 ap.add_argument("--port", type=int, default=29611)
 ap.add_argument("--sampler-cpu", type=int, default=8, help="the link sampler's CPU")
@@ -133,7 +136,7 @@ ctx = max(POS) + max(CH, a.big_rows) + 256
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
 E.init(ext.init_cfg(M, a.model, table, a.rank, a.head_ip, a.port, 1, ctx, CH, 64, pool=True, world=W, links=LINKS))
 ext.after_init(E, M)
-n = E.kv_pool_init(a.pool, 0.0, True)
+n = E.kv_pool_init(*settings.pool_args(ROOT, a.pool, a.pool_cap), True)  # the served pool
 HH = hasattr(E, "hidden_hash")  # MODEL: the binding's hash of the last step's output hidden rows (optional)
 base = ext.doc_tokens(a.prompts)
 ids = (base * (ctx // len(base) + 2))[:ctx]

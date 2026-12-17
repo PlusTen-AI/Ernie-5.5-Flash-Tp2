@@ -101,6 +101,9 @@ Copy drafts (decode.copy, P168; copy_draft.py): a round with one decoding reques
 holds verifies the tokens that followed that text there instead (engine spec_copy: up to decode.copy_rows rows, each
 drawn as plain decoding draws it) — under the same caps; rounds shared by several requests are the rounds above. A
 copy that goes on makes no drafter drafts; the next draft round drafts from the copy's verify row (spec_draft).
+decode.prediction (Req.pred, copy_draft.Pred; the HTTP front parses OpenAI's `prediction`): the client's expected reply
+is a second copy source beside the history, in the same rounds under the same rules — never a prompt token, so placement,
+reuse, checkpoints and the KV books do not see it; a request without one runs exactly as before.
 /metrics' speculative counters (vLLM's names) are counted here: sequence-rounds that verified ≥ 1 draft, verified
 drafts (the drafter's and copies), accepted ones (emitted − 1); the rounds of the warm-up (before the scheduler) are
 not in them. Drafter rounds alone are also counted per draft position and per slot (accepted / verified), and by the
@@ -154,7 +157,16 @@ change nothing. Every step names its kind (iface.PROMPT / LAST / INJECT / DECODE
   share at q maps from the holder) / kv_copies(q) (chunks it copies) / kv_free, mem_free(), mem_reclaim() (optional:
   memory the engine rebuilds on its next use, given back below the floor).
   prompt_lp(row0, targets, top) → (lp, rank, ids, lps) (optional; Scheduler.lp_ok): the log-probabilities of the last
-  step's rows — only for a request that asks (Req.lp, below).
+  step's rows — only for a request that asks (Req.lp, below). prompt_lp_next() (optional; an engine that skips some
+  rows' work in a prompt step, e.g. DeepSeek-V4.1's bounded replay): called right before each prompt step of such a
+  request — that step computes every row prompt_lp reads; an engine without it is called as before.
+  peek.fill_more_rows() → R and fill_more(n) (optional; an engine that can leave out of a prompt fill the work only its
+  slot's next prompt step reads, e.g. DeepSeek-V4.1's layers 20 … 39 under bounded replay — R 0: not now): fill_more
+  right before a fill of one prompt whose end state nothing else reads (_open: no checkpoint there, no prompt
+  log-probabilities) and whose next piece, its own and not packed, reads n ≥ R rows (_piece raises a decode_chunk cut to
+  that); the chunk-end checkpoints P146's thinning would drop below the slot's next one are not taken there (the ones
+  that stay are, and their fills run whole). A request that ends before that next piece leaves its slot at its newest
+  checkpoint below (or empty: _settle). Without the call, or R 0, nothing changes.
 
 Request fields the HTTP front sets (app.py), each off unless the request sends it:
   Req.lp (prompt log-probabilities, /v1/completions echo + logprobs / prompt_logprobs; an engine with prompt_lp): the
@@ -276,7 +288,11 @@ class Req:
         self.t_low = None  # kvguard: when it began waiting while memory is below the floor (None: not waiting so)
         self.cp, self.cp_nodraft = None, False  # P168: copy state (copy_draft.State); a copy went on: no drafter drafts
         self.cpn = [0, 0, 0, 0]  # P168 copy rounds of this request: rounds, taken whole, rows verified, tokens emitted
+        self.pred = None  # decode.prediction: the client's predicted reply (copy_draft.Pred) — a copy source only
         self.cend = None  # server.decode_chunk: the end of the prompt chunk being read in pieces
+        # *opt* fill_more: the end its next piece reads at least — > pf while the slot's state at pf is open (its last
+        # fill was marked: only that piece reads it); else ≤ pf
+        self.more_to = 0
         self.ck_plan = []  # P146: planned checkpoint points of this read (last message start, CKPT_TAIL before the end)
         # prompt log-probabilities (the module docstring): lp = the top tokens a row (None: not asked), lp_gen: the
         # reply's first token's too, lp_out = [lp, rank, ids, lps] of the prompt's rows in order (engine prompt_lp)
@@ -381,8 +397,8 @@ class Scheduler:
                  checkpoints=128, checkpoint_every=8192, prefill_marks=False, copy=False, copy_rows=64, copy_match=8,
                  prefill_shortest=0,
                  decode_chunk=0, msg_start=(), think_open=None, think_other=(),
-                 think_answer=None, ckpt_align=1, chunk_big=0, copy_shared=0, pack=False, ck_inside=False,
-                 gather_ms=0, pack_rows=0, gather_idle_ms=0, decode_rounds=1):
+                 think_answer=None, ckpt_align=1, ckpt_at_lcp=False, chunk_big=0, copy_shared=0, pack=False, ck_inside=False,
+                 gather_ms=0, pack_rows=0, gather_idle_ms=0, decode_rounds=1, prediction=0):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
         # server.prefill_pack: the pieces of several prompts being read in one call (_pack; the engine gives a row the
         # same bits whatever rows share its step — docs/iface.md §1.3)
@@ -406,6 +422,12 @@ class Scheduler:
         # so a restored prefix and a fresh prefill split the same row groups (e.g. GLM-5.3: the prefill attention's row
         # pairs 2k, 2k + 1 — model.cc step runs an unpaired row alone)
         self.align = max(1, int(ckpt_align))
+        # MODEL: server/model.py CKPT_AT_LCP (default False: no change) — a request may restore a checkpoint AT the
+        # common prefix of a slot's history and its prompt, not only below it (_ck_at): for a model whose caches at a
+        # position hold nothing of the token there (no drafter row that reads the next token — an MTP layer does), e.g.
+        # a generation prompt that ends in a token the next turn renders otherwise (DeepSeek-V4.1: "<think>" →
+        # "</think>"), whose prompt-end checkpoint sits exactly at that common prefix
+        self.at_lcp = bool(ckpt_at_lcp)
         # MODEL: server/model.py CHUNK_BIG (default 0: off) — a prompt chunk of up to this many rows (an engine that
         # takes it as one step when its memory allows, else as steps of server.chunk — the guaranteed size)
         self.pf_rows = max(chunk, int(chunk_big or 0))
@@ -435,7 +457,9 @@ class Scheduler:
         self.block = block  # draft tokens per round (0 = plain decoding; the engine's draft_init has run)
         self.peek = getattr(eng, "eng", eng)  # reads that change nothing (the drafts) skip the command link
         # P168 copy drafts (decode.copy, with draft rounds): the matcher (rank 0 only; its drafts go as arguments)
-        self.copy = Copier(copy_rows, copy_match) if copy and block else None
+        self.copy = Copier(copy_rows, copy_match, pred=bool(prediction)) if copy and block else None
+        # decode.prediction (with copy drafts; app.py reads it): a prediction's tokens at most, 0 = the field ignored
+        self.pred_max = max(0, int(prediction or 0)) if self.copy else 0
         # decode.copy_shared (the engine's optional spec_round_copy): copies in rounds of several requests too — the
         # engine's logit rows (each request's copy ≤ them / the round's requests − 1 tokens); 0 = rounds of one only
         self.copy_lr = int(copy_shared) if self.copy else 0
@@ -451,6 +475,10 @@ class Scheduler:
         if self.ck_n:
             self.eng.ckpt_init(self.ck_n)
         self.lp_ok = hasattr(self.peek, "prompt_lp")  # the engine's optional prompt_lp (the HTTP front reads it)
+        self.lp_next = hasattr(self.peek, "prompt_lp_next")  # *opt*: the next step keeps every row for prompt_lp
+        # *opt* fill_more_rows / fill_more: the rows a fill's next prompt step must read for the engine to leave work out
+        # of that fill (R; 0: nothing now — read at each fill: a patch switched in process) — _open
+        self.more = getattr(self.peek, "fill_more_rows", None)
         self.vstats = getattr(self.peek, "spec_stats", None)
         self.inbox = queue.Queue()
         self.waiting, self.running = [], []
@@ -552,14 +580,14 @@ class Scheduler:
                 if c == len(s.hist) < len(P):
                     opts.append((c, 1, -s.used, s.i, None))
                 else:
-                    q, k = self._ck_at(s, c, len(P))
+                    q, k = self._ck_at(s, c, len(P), self.at_lcp)
                     if q:
                         opts.append((q, 0, -s.used, s.i, k))
         n, cont, _, i, k = max(opts) if opts else (0, 0, 0, 0, None)
         best, src = self.slots[i], None
         for s in self.slots:  # P146: a busy slot's checkpoint that holds more, taken over (its caches below it shared)
             if reuse and s.salt == r.salt and s.req is not None and s.ck and max(p for p, _ in s.ck.values()) > n:
-                q, kk = self._ck_at(s, _mlcp(s, P), len(P))
+                q, kk = self._ck_at(s, _mlcp(s, P), len(P), self.at_lcp)
                 if q > n:
                     n, cont, src, k = q, 0, s, kk
         if not n or src is not None:
@@ -657,9 +685,23 @@ class Scheduler:
             self._ck_gone(s, k)
         s.hist, s.media = [], {}
 
+    def _settle(self, s):
+        """*opt* fill_more: slot s's state at its history's end is open (a marked fill's next piece never ran — its
+        request ended): back to its newest checkpoint below (ckpt_restore; its entries above gone), else it starts over —
+        never continued from there"""
+        q, k = self._ck_at(s, len(s.hist), len(s.hist) + 1) if self.ck_n else (0, None)
+        if q and self.eng.ckpt_restore(s.i, k) == q:
+            s.hist = s.hist[:q]
+            s.media = {kk: v for kk, v in s.media.items() if kk < q}
+            for kk in [kk for kk, (p, _) in s.ck.items() if p > q]:
+                self._ck_gone(s, kk)
+            self.ck_t[k] = time.time()
+        else:
+            self._reset(s)
+
     # ---- P146 prefix checkpoints --------------------------------------------------------------------------------
     @staticmethod
-    def _ck_at(s, c, L):
+    def _ck_at(s, c, L, at=False):
         """(position, entry) of slot s's longest checkpoint a prompt of L tokens sharing c with its history can start
         from (< L: the prompt's last row still runs, for its logits), else (0, None). Below c, not at it: a drafter
         that reads the token after a row (an MTP layer's row q − 1 holds the token at q, written with the fill that
@@ -667,7 +709,7 @@ class Scheduler:
         a restore below c drafts what the cold read drafts too (the same seeded text)"""
         q, k = 0, None
         for kk, (p, _) in s.ck.items():
-            if q < p < c and p < L:
+            if q < p and (p <= c if at else p < c) and p < L:  # (at: CKPT_AT_LCP, a request's placement)
                 q, k = p, kk
         return q, k
 
@@ -809,8 +851,10 @@ class Scheduler:
 
     def _packable(self, r):
         """server.prefill_pack: may r's next piece share a call — its rest fits in a chunk, and it has neither prompt
-        log-probabilities (read step by step) nor media (fed by chunk)"""
-        return (len(r.prompt) - r.pf <= self.chunk and r.lp is None and not getattr(r.prompt, "media", None))
+        log-probabilities (read step by step) nor media (fed by chunk), and its slot's state is not open (*opt*
+        fill_more: the piece after a marked fill is read alone)"""
+        return (len(r.prompt) - r.pf <= self.chunk and r.lp is None and not getattr(r.prompt, "media", None)
+                and r.more_to <= r.pf)
 
     def _pack(self, pf, r):
         """server.prefill_pack: the prompts read with r (the _next_prefill choice) in one call → (requests, their
@@ -875,7 +919,8 @@ class Scheduler:
         starts reading; with server.decode_chunk, while other requests decode, a piece of one (MIN_PIECE ≤ rows, the
         chunk's rest ≥ MIN_PIECE) — the chunk-end checkpoints only at a chunk's end, so the same steps' worth as reading
         it whole; a planned checkpoint point (P146) ends the fill there — or, inside (a fill of one prompt), is saved
-        inside it (the fill then ends at the next planned point, if any)."""
+        inside it (the fill then ends at the next planned point, if any). *opt* fill_more: the piece after a marked fill
+        reads at least to r.more_to (a decode_chunk cut below it raised; _open checked that nothing else cuts below)."""
         P = r.prompt
         c0 = r.pf
         A = self.align
@@ -885,14 +930,14 @@ class Scheduler:
             return y if y > c0 else x
 
         if r.cend is None or r.cend <= c0:
-            r.cend = min(len(P), c0 + self.pf_rows)
-            if r.cend < len(P):
-                r.cend = al(r.cend)
+            r.cend = self._chunk_end(r, c0)
         c1 = r.cend
         if self.dchunk and c1 - c0 > self.dchunk and any(x.state in ("decode", "inject") for x in self.running):
             c1 = al(c0 + self.dchunk)
             if r.cend - c1 < MIN_PIECE:
                 c1 = r.cend
+        if c0 < r.more_to and c1 < r.more_to:  # *opt* fill_more (the cut's rule above, at more_to)
+            c1 = r.more_to if r.cend - r.more_to >= MIN_PIECE else r.cend
         # P146: the prompt's last row runs as a step of its own, after a checkpoint at len(P) − 1 — the same prompt sent
         # again (and a next turn that leaves the history at this prompt's end) restores there and runs that one row
         # (a checkpoint at the prompt's end can't serve it: its last row must run again for its logits)
@@ -911,6 +956,49 @@ class Scheduler:
             c1, end1 = plan, False
         return c0, c1, end1, plan, ins
 
+    def _chunk_end(self, r, c0):
+        """the end of r's chunk that starts at c0: server.chunk (CHUNK_BIG) rows on, cut at CKPT_ALIGN (_piece's al)"""
+        n = len(r.prompt)
+        e = min(n, c0 + self.pf_rows)
+        if e < n:
+            y = e - e % self.align
+            e = y if y > c0 else e
+        return e
+
+    def _cut(self, r, c0):
+        """*opt* fill_more: the end of r's piece from c0 as _piece cuts it, decode_chunk aside and every planned point a
+        cut (fill_ckpt aside) — no state changed"""
+        P = r.prompt
+        e = r.cend if r.cend is not None and r.cend > c0 else self._chunk_end(r, c0)
+        if self.ck_n and len(P) >= 2 and e == len(P):
+            q = (len(P) - 1) - (len(P) - 1) % self.align
+            if q > c0:
+                e = q
+        return min([e] + [d for d in r.ck_plan if c0 < d <= e and d < len(P) - 1])
+
+    def _open(self, r, c1, end1, plan, ins):
+        """*opt* fill_more (an engine that can leave out of a fill the work only its slot's next prompt step reads): r's
+        fill ending at c1 is marked when nothing else reads its end state — no checkpoint there (a planned point, the
+        prompt-end one, or a chunk-end one that stays: P146's thinning keeps the lowest chunk-end checkpoint of each
+        doubling of position, so one whose doubling holds one of the slot's already would be dropped below its next one
+        and is not taken), no prompt log-probabilities, no fill_ckpt — and r's next piece, read alone (_packable), reads
+        the engine's fill_more_rows R before any cut that stays (its chunk's end, a planned point, the prompt-end
+        checkpoint; a decode_chunk cut is raised: _piece). → the end that piece reads at least (≥ c1 + R, at CKPT_ALIGN
+        where it can be), 0: a plain fill"""
+        R = int(self.more()) if self.more is not None else 0
+        P, s = r.prompt, r.slot
+        if R <= 0 or r.lp is not None or ins or plan or end1 or c1 >= len(P):
+            return 0
+        if self.ck_n and c1 == r.cend and c1 - max((p for p, _ in s.ck.values()), default=0) >= self.ck_every:
+            j = (c1 // self.ck_every).bit_length()  # (_ck_thin's doublings)
+            if not any(k in self.ck_mid and p < c1 and (p // self.ck_every).bit_length() == j
+                       for k, (p, _) in s.ck.items()):
+                return 0  # (a chunk-end checkpoint that stays: taken after a whole fill)
+        e = self._cut(r, c1)
+        if e - c1 < R:
+            return 0
+        return min(e, -(-(c1 + R) // self.align) * self.align)
+
     def _prefill_chunk(self, r):
         """The next piece of r's prompt (_piece), read alone: a fill — or its last rows: the first token"""
         s, P = r.slot, r.prompt
@@ -924,18 +1012,23 @@ class Scheduler:
                 media.feed(self.eng, P.media, c0, c1)
             s.media.update({k: v for k, v in _media_rows(P).items() if c0 <= k < c1})
             _media_fed(P.media, c1)
+        if r.lp is not None and self.lp_next:  # (the step below runs every row: prompt_lp reads them)
+            self.eng.prompt_lp_next()
         if c1 < len(P):
             # the next token goes with the chunk: the drafter writes its last row now (none held over), so a checkpoint
             # here holds the drafter's state as a later step from it expects (a restore = the cold read, drafts too)
+            more = self._open(r, c1, end1, plan, ins)
             if ins:
                 self._fill_inside(r, c0, c1, ins)
             else:
+                if more:  # *opt* fill_more: only r's next piece (≥ more − c1 rows) reads this fill's end state
+                    self.eng.fill_more(more - c1)
                 self.eng.fill(iface.PROMPT, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], [P[c1]])
             if r.lp is not None:
                 self._lp_rows(r, c0, c1, P[c1])
             if self.marks:  # this chunk finished (rank 0's GPU only; the steps are in lockstep), then its time
                 self.peek.sync()
-            self._filled(r, c0, c1, end1, plan, time.time())
+            self._filled(r, c0, c1, end1, plan, time.time(), more)
             return
         if end1:
             self._ck_take(s)  # P146: at len(P) − 1 (the prompt's rest was one row: no fill before it)
@@ -952,19 +1045,22 @@ class Scheduler:
                 self._lp_rows(r, c0, c1, -1)
         self._first(r, c0, c1, t)
 
-    def _filled(self, r, c0, c1, end1, plan, t):
+    def _filled(self, r, c0, c1, end1, plan, t, more=0):
         """the books after a fill of r's rows [c0, c1) (finished at t with server.prefill_marks): its history, the copy
-        matcher, P146's checkpoints at the fill's end (a planned point, every checkpoint_every prefill tokens, len − 1)"""
+        matcher, P146's checkpoints at the fill's end (a planned point, every checkpoint_every prefill tokens, len − 1)
+        — none after a fill marked by *opt* fill_more (more: the end r's next piece reads at least, _open)"""
         s, P = r.slot, r.prompt
         if self.marks:
             r.marks.append((c1, t))
         s.hist += P[c0:c1]
         r.pf = c1
+        if more:
+            r.more_to = more
         if self.copy:
             self._copy_sync(s)
         if plan:
             r.ck_plan.remove(plan)
-        if plan or end1 or (self.ck_n and c1 == r.cend and
+        if plan or end1 or (not more and self.ck_n and c1 == r.cend and
                             c1 - max((p for p, _ in s.ck.values()), default=0) >= self.ck_every):
             # P146: a planned point, every checkpoint_every prefill tokens (mid: a chunk-end one), and at len(P) − 1
             self._ck_take(s, mid=not (plan or end1))
@@ -1491,6 +1587,9 @@ class Scheduler:
             r.prompt, r.cached, r.prompt0 = r.prompt0, r.cached0, None
         if r in self.running:
             self.running.remove(r)
+        if r.more_to > r.pf:  # *opt* fill_more: its slot's state at r.pf open (the piece that reads it never ran)
+            r.more_to = 0
+            self._settle(r.slot)
         r.slot.req, r.slot.used = None, time.time()
         dt = time.time() - (r.t_first or time.time())
         tps = (r.n_out - 1) / dt if r.n_out > 1 and dt > 0 else 0.0
@@ -1508,7 +1607,9 @@ class Scheduler:
                 + (f" · thinking closed ({r.forced})" if r.forced else "")
                 + (f" · preempted {r.preempts}× (pool full)" if r.preempts else "")
                 + (f" · copy {r.cpn[0]} rounds ({r.cpn[1]} whole, {r.cpn[3]:,} tokens of {r.cpn[2]:,} rows)"
-                   if r.cpn[0] else ""))
+                   if r.cpn[0] else "")
+                + (f" · prediction {len(r.pred.c):,} tokens ({r.cp.pn if r.cp else 0:,} emitted from it)"
+                   if r.pred is not None else ""))
         (qlog.ok if why in ("stop", "length") else qlog.warn)("req", line)
         if r.marks and r.t_place:  # server.prefill_marks: time to first token of a cold prompt of each length
             want = [L for L in (8192, 32768, 131072, 262144, 524288) if r.cached < L < r.marks[-1][0]] + [r.marks[-1][0]]
@@ -1637,7 +1738,10 @@ class Scheduler:
         cannot be read again (prompt log-probabilities, forced tokens pending, longer than the pool holds), ends with
         "length" as a full pool ended a reply before. Each pass then either runs something or has one request fewer
         running, so no request waits forever."""
-        cand = [x for x in self.running if x.state == "decode" and x.lp is None and len(x.slot.hist) + 2 <= self.kv.cap]
+        # (not a request with images / video: its pictures' pixels are let go once fed — server/media.py — and the
+        # re-read prompt is a plain token list: its feature rows could not be read again; it ends with "length")
+        cand = [x for x in self.running if x.state == "decode" and x.lp is None and len(x.slot.hist) + 2 <= self.kv.cap
+                and not getattr(x.prompt if x.prompt0 is None else x.prompt0, "media", None)]
         newest = max(self.running, key=lambda x: x.adm)
         if len(self.running) > 1 and newest in cand:
             self._preempt(newest)

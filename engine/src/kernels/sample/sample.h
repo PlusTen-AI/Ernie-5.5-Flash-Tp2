@@ -129,6 +129,7 @@
 // tokens × rows), independent of V.
 #pragma once
 #include "core/common.h"
+#include "kernels/sample/gumbel.cuh"  // P811: the noise, GumbelRec
 
 namespace PLUS_NS {
 
@@ -300,6 +301,26 @@ inline bool sparse_ok(float temp, int top_k, float top_p, int V) {
   const int kk = top_p <= 0.f ? 1 : top_k > 0 && top_k < V ? top_k : 0;
   return c - c == 0.f && kk >= 1 && kk <= kSparseK;  // (c − c: NaN unless c is finite)
 }
+
+// ---- P811 spec_gumbel: Gumbel draws (p811_gumbel.cuh; the rule and the noise: gumbel.cuh) --------------------------
+// A model's draw rule in place of sample_rows' inverse CDF (off until a model sets core/spec Spec::gumbel and its run()
+// draws through these): token = argmax over the kept tokens of fl(fl(x_v · c) + g(seed, ctr, v)), equal → the lower id
+// — the target's distribution (temperature, top_k / top_p / min_p truncation exactly as sample_rows: the kept set is
+// sample_cut's), greedy / degenerate rows sample_rows' argmax. ctr: the drawn token's position (a token never depends
+// on batching). Graph-capturable; ws: gumbel_ws_bytes(R) of device memory (the cut and the CTAs' recs).
+size_t gumbel_ws_bytes(int R);
+// Full rows [R, V] (V % 4 == 0, 16-B aligned); trunc: some row has top_k / top_p / min_p truncation (false: the cut
+// pass is skipped — every token kept; a truncated row then draws untruncated: the caller's promise)
+void sample_rows_gumbel(const float* logits, int R, int V, const float* temp, const int* top_k, const float* top_p,
+                        const float* min_p, const uint64_t* seed, const uint64_t* ctr, int* token, bool trunc, void* ws,
+                        cudaStream_t s);
+// A vocabulary part x [R][Vp] (row stride ldx; ids off … off + Vp − 1), untruncated (temperature only: a drafter's
+// draws) → rec [R]: the part's best kept score (gid −1 for greedy rows) and its argmax. The parts' recs (every rank's,
+// gathered) → gumbel_pick: rank k's rec of row r at rec[k·ld + r] → token[r] — the same token sample_rows_gumbel draws
+// from the full row (untruncated, the same scores), on every rank alike.
+void gumbel_part_rows(const float* x, long ldx, int R, int Vp, int off, const float* temp, const uint64_t* seed,
+                      const uint64_t* ctr, GumbelRec* rec, void* ws, cudaStream_t s);
+void gumbel_pick(const GumbelRec* rec, int W, long ld, int R, int* token, cudaStream_t s);
 
 // ---- test hooks --------------------------------------------------------------------------------------------------
 // CTAs per row cluster for later calls (0 = automatic: the rows' clusters spread over the SMs, at least 4096 logits

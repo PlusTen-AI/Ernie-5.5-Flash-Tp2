@@ -36,11 +36,37 @@
 //                                         output)
 //   void dec_out2(P, r, hs, h, d, v0, v1, a, b, c)                   G = 1: dims d, d + 1 of the folded o
 //   void fold_out(P, r, hs, h, d, float4 v, m, l, bool first)         the fold kernel: dims d … d + 3 (first: tid 0)
+//
+// Two key kinds (optional; DeepSeek-V4.1: window rows Fp8x32 and compressed rows Fp4x16 in one row's list,
+// kernels/latent/keyfmt.cuh) — a kFp8 policy that also has
+//   kRowBytes2                            the second kind's row bytes (kRowBytes: the first kind's)
+//   int kind(int code)                    0 | 1: the kind of the key with this code
+//   void expand2(bf16* row, int lane)     the second kind's expansion (expand: the first kind's)
+// A key row lands at the slot offset of the longer kind (kRS·2 − max(kRowBytes, kRowBytes2)) with its own bytes only;
+// the tile's padding rows (past the valid keys) are zero-filled at the first kind's length and expanded as the first
+// kind. Policies without kRowBytes2 compile to the kernels as they were (every branch below is `if constexpr`).
 #pragma once
+#include <type_traits>
+
 #include "kernels/latent/math.cuh"
 
 namespace PLUS_NS {
 namespace latent {
+
+// the two-kind policy members (dec.cuh head comment); absent: one kind
+template <class Pol, class = void>
+struct Kinds2 : std::false_type {};
+template <class Pol>
+struct Kinds2<Pol, std::void_t<decltype(Pol::kRowBytes2)>> : std::true_type {};
+template <class Pol>
+__host__ __device__ constexpr int row_bytes_max() {
+  if constexpr (Kinds2<Pol>::value) return Pol::kRowBytes > Pol::kRowBytes2 ? Pol::kRowBytes : Pol::kRowBytes2;
+  else return Pol::kRowBytes;
+}
+template <class Pol>
+__device__ __forceinline__ int row_bytes_of(int code) {  // a two-kind policy's key row bytes (code < 0: padding)
+  return code >= 0 && Pol::kind(code) ? Pol::kRowBytes2 : Pol::kRowBytes;
+}
 
 namespace dec {
 constexpr int kKT = 32;                // keys a tile
@@ -158,7 +184,18 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
   while (cc < ce && S.cs[cc] == S.cs[cc + 1]) cc++;
   int off = cc < ce ? S.cs[cc] : 0;
   auto issue = [&](int o, int n, int buf) {  // group 1: the tile's 32 rows (rows ≥ n zero-filled)
-    if constexpr (Pol::kFp8) {  // the row's bytes into the slot's upper part, 16 B a piece
+    if constexpr (Pol::kFp8 && Kinds2<Pol>::value) {  // two kinds: each row's own bytes at the longer kind's offset
+      constexpr int RB = row_bytes_max<Pol>(), OFF = kRS * 2 - RB, NP = RB / 16;
+      static_assert(Pol::kRowBytes % 16 == 0 && Pol::kRowBytes2 % 16 == 0, "key rows in 16-byte pieces");
+      for (int i = gt; i < kKT * NP; i += 128) {
+        const int kk = i / NP, p = i - kk * NP;
+        const int code = kk < n ? S.key[o + kk] : -1;
+        if (16 * p >= (code < 0 ? Pol::kRowBytes : row_bytes_of<Pol>(code))) continue;  // past this row's bytes
+        const uint8_t* src = code >= 0 ? static_cast<const uint8_t*>(Pol::key(P, rw, code)) + 16 * p
+                                       : static_cast<const uint8_t*>(Pol::dummy(P));
+        cp_async16(reinterpret_cast<uint8_t*>(&S.k[buf][kk][0]) + OFF + 16 * p, src, code >= 0);
+      }
+    } else if constexpr (Pol::kFp8) {  // the row's bytes into the slot's upper part, 16 B a piece
       constexpr int RB = Pol::kRowBytes, OFF = kRS * 2 - RB;
       for (int i = gt; i < kKT * (RB / 16); i += 128) {
         const int kk = i / (RB / 16), p = i - kk * (RB / 16);
@@ -182,17 +219,26 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
     }
     cp_arrive(&S.full[buf]);
   };
-  auto expand = [&](int buf, int use) {  // FP8, group 0: wait for the tile, expand its 32 rows (zero rows → 0)
+  // FP8, group 0: wait for the tile (list entries o …, n valid), expand its 32 rows (zero rows → 0)
+  auto expand = [&](int buf, int use, int o, int n) {
     if constexpr (Pol::kFp8) {
       mb_wait(&S.full[buf], use & 1);
-      for (int kk = wg; kk < kKT; kk += 4) Pol::expand(&S.k[buf][kk][0], lane);
+      for (int kk = wg; kk < kKT; kk += 4) {
+        if constexpr (Kinds2<Pol>::value) {  // the row's kind (warp-uniform)
+          if (kk < n && Pol::kind(S.key[o + kk])) Pol::expand2(&S.k[buf][kk][0], lane);
+          else Pol::expand(&S.k[buf][kk][0], lane);
+        } else {
+          (void)o, (void)n;
+          Pol::expand(&S.k[buf][kk][0], lane);
+        }
+      }
       __threadfence_block();
       bar_sync(3, 128);
     }
   };
   if (cc < ce && grp == 1) issue(off, min(kKT, S.cs[cc + 1] - off), 0);
   if constexpr (Pol::kFp8)
-    if (cc < ce && grp == 0) expand(0, 0);
+    if (cc < ce && grp == 0) expand(0, 0, off, min(kKT, S.cs[cc + 1] - off));
 
   float o[16][4], ac[16][4];  // P·V: dims 128·wg + 8j + 2t (+1), heads g | g + 8 of the group
 #pragma unroll
@@ -334,7 +380,7 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
     }
     // FP8: group 0 expands the next tile while group 1 runs this tile's P·V (other buffer)
     if constexpr (Pol::kFp8)
-      if (grp == 0 && ncc < ce) expand(buf ^ 1, (ti + 1) >> 1);
+      if (grp == 0 && ncc < ce) expand(buf ^ 1, (ti + 1) >> 1, noff, min(kKT, S.cs[ncc + 1] - noff));
     cc = ncc, off = noff;
   }
   if (pc > 0) return;

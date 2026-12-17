@@ -38,16 +38,20 @@ ap.add_argument("--model", default=f"/models/{names.CKPT}")
 ap.add_argument("--table", default="/work/cache/table.tsv")
 ap.add_argument("--prompts", default="", help="prompts.json (default: the first of /work/results/ref/prompts.json, "
                 "/work/ref/prompts.json that exists)")
-ap.add_argument("--reserve", type=float, default=15.0, help="GiB kept free (server.memory_free_gib)")
+ap.add_argument("--reserve", type=float, default=None, help="GiB kept free (default: the serving "
+                "server.memory_free_gib — settings.pool_args)")
 ap.add_argument("--free", type=float, default=118.0, help="table mode: GiB free on the node before start")
 ap.add_argument("--fixed", type=float, default=4.0,
                 help="table mode: GiB besides weights and pool (CUDA context, workspaces, per-slot state; assumed)")
-ap.add_argument("--cap", type=float, default=0.0, help="pool GiB at most (server.kv_pool_gib; 0 = no cap)")
+ap.add_argument("--cap", type=float, default=None, help="pool GiB at most (default: the serving server.kv_pool_gib; "
+                "0 = no cap)")
 ap.add_argument("--log", default="", help="the engine build log (default /tmp/build<rank>.log)")
 ap.add_argument("--rank", type=int)
 ap.add_argument("--head-ip")
 ap.add_argument("--port", type=int, default=29611)
 a = ap.parse_args()
+import settings  # noqa: E402  (server/)
+a.reserve, a.cap = settings.pool_args(os.path.dirname(os.path.dirname(HERE)), a.reserve, a.cap)  # the server's pool
 G = 1024 ** 3
 prev = {}
 TOKEN_B = M.TOKEN_BYTES or 1.0  # MODEL: growing cache bytes a token on one rank (server/model.py)

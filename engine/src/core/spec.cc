@@ -65,7 +65,17 @@ Spec::~Spec() {
   in_.destroy();
   if (a_smode_) smode_.destroy();
   if (gin_on_) gin_.destroy();
+  if (gdr_on_) gdr_.destroy();
+  if (gws_) cudaFree(gws_);
   for (auto e : ev_) cudaEventDestroy(e);
+}
+
+void Spec::gumbel_alloc() {  // P811
+  if (gdr_on_) return;
+  const size_t LR = LR_;
+  gdr_.init({LR * 4, LR * 4, LR * 4, LR * 4, LR * 8, LR * 8, LR * 4});
+  gdr_on_ = true;
+  gws_ = dmalloc<uint8_t>(gumbel_ws_bytes(LR_));
 }
 
 void Spec::qs_alloc() {
@@ -174,7 +184,13 @@ int Spec::first(SpecSeq& q, float* row) {
   CUDA_CHECK(cudaMemcpyAsync(a_topk_, &q.top_k, 4, cudaMemcpyHostToDevice, s_));
   CUDA_CHECK(cudaMemcpyAsync(a_seed_, &sd, 8, cudaMemcpyHostToDevice, s_));
   CUDA_CHECK(cudaMemcpyAsync(a_ctr_, &ct, 8, cudaMemcpyHostToDevice, s_));
-  sample_rows(row, 1, V_, a_temp_, a_topk_, a_topp_, a_minp_, a_seed_, a_ctr_, a_next_, s_prob_, s_);
+  if (gumbel) {  // P811: the row's Gumbel draw at its position
+    gumbel_alloc();
+    sample_rows_gumbel(row, 1, V_, a_temp_, a_topk_, a_topp_, a_minp_, a_seed_, a_ctr_, a_next_,
+                       truncated(t, q.top_k, tp, mp, V_), gws_, s_);
+  } else {
+    sample_rows(row, 1, V_, a_temp_, a_topk_, a_topp_, a_minp_, a_seed_, a_ctr_, a_next_, s_prob_, s_);
+  }
   int tok = 0;
   CUDA_CHECK(cudaMemcpyAsync(&tok, a_next_, 4, cudaMemcpyDeviceToHost, s_));
   CUDA_CHECK(cudaStreamSynchronize(s_));
@@ -256,6 +272,8 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
   const int M = int(ids.size()), ND = int(dr.size());
   if (M > LR_) qlog::fail("spec", "verify of %d rows > %d rows", M, LR_);
   if (!gsl.empty()) sp = false;  // P808: masked rows want full rows (the records cannot carry the mask)
+  const bool coupled = gumbel && sampled;  // P811: the rows' Gumbel draws decide (full rows)
+  if (coupled) sp = false;
   // P807: each row's mode, from its own prefix (row 0's input is `last`, row j's the draft before it)
   std::vector<int> smd;
   bool sany = false;
@@ -309,7 +327,39 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
     if (std::find(nacc.begin(), nacc.end(), kSparseDense) != nacc.end())  // a NaN / inf row: the full rows, same keys
       pc = nullptr, lg = const_cast<float*>(tg.full());
   }
-  if (!pc) {
+  if (coupled) {  // P811: every row drawn at its position (copy()'s keys), kept while the draw equals the draft
+    gumbel_alloc();
+    std::vector<float> gt(M), gp(M), gm(M);
+    std::vector<int> gk(M), drawn(M);
+    std::vector<uint64_t> gs(M), gc(M);
+    bool tr = false;
+    for (int b = 0; b < B; b++) {
+      const SpecSeq& q = *seqs[b];
+      for (int j = ss[b]; j < ss[b + 1]; j++) {
+        gt[j] = q.temp, gk[j] = q.top_k, gp[j] = q.top_p, gm[j] = q.min_p;
+        gs[j] = q.seed ^ xr_first, gc[j] = uint64_t(q.pos) + 1 + uint64_t(j - ss[b]);  // row j draws pos + 1 + (j − ss)
+      }
+      tr |= truncated(q.temp, q.top_k, q.top_p, q.min_p, V);
+    }
+    float *dt = reinterpret_cast<float*>(gdr_.at(0)), *dp = reinterpret_cast<float*>(gdr_.at(2));
+    float* dm = reinterpret_cast<float*>(gdr_.at(3));
+    int *dk = reinterpret_cast<int*>(gdr_.at(1)), *dtok = reinterpret_cast<int*>(gdr_.at(6));
+    uint64_t *ds = reinterpret_cast<uint64_t*>(gdr_.at(4)), *dc = reinterpret_cast<uint64_t*>(gdr_.at(5));
+    const StepInputs::Up gu[] = {{dt, gt.data(), size_t(M) * 4}, {dk, gk.data(), size_t(M) * 4},
+                                 {dp, gp.data(), size_t(M) * 4}, {dm, gm.data(), size_t(M) * 4},
+                                 {ds, gs.data(), size_t(M) * 8}, {dc, gc.data(), size_t(M) * 8}};
+    gdr_.send_pinned(gu, int(sizeof gu / sizeof gu[0]), size_t(gdr_.at(6) - gdr_.base()), s_);
+    sample_rows_gumbel(lg, M, V, dt, dk, dp, dm, ds, dc, dtok, tr, gws_, s_);
+    CUDA_CHECK(cudaEventRecord(ev_[2], s_));
+    CUDA_CHECK(cudaMemcpyAsync(drawn.data(), dtok, size_t(M) * 4, cudaMemcpyDeviceToHost, s_));
+    CUDA_CHECK(cudaStreamSynchronize(s_));
+    for (int b = 0; b < B; b++) {
+      int n = 0;
+      while (n < kv[b] && drawn[ss[b] + n] == seqs[b]->drafts[n]) n++;
+      nacc[b] = n, next[b] = drawn[ss[b] + n];
+    }
+  }
+  if (!pc && !coupled) {
     const float* qrows = q_;
     if (sampled && ND && !anyq) {
       onehot_rows(q_, V, a_dr_, ND, s_);  // greedy drafts: q one-hot at the draft
@@ -391,7 +441,8 @@ std::vector<int> Spec::copy(const SpecTarget& tg, SpecSeq& q, const std::vector<
   for (int i = 0; i < k; i++) ids[i + 1] = copy[i];
   tg.reserve({q.slot}, {long(q.pos) + M});  // (throws: the round did not happen)
   CUDA_CHECK(cudaEventRecord(ev_[0], s_));
-  const bool pen = q.penal(), sp = tg.cands && sparse_ok(q.temp, q.top_k, q.top_p, V);
+  const bool gd = gumbel && q.temp > 0.f;  // P811: the Gumbel draws (full rows)
+  const bool pen = q.penal(), sp = tg.cands && sparse_ok(q.temp, q.top_k, q.top_p, V) && !gd;
   std::vector<float> tmp(M, q.temp), tpp(M, q.top_p), mpp(M, q.min_p);
   std::vector<int> tpk(M, q.top_k), drawn(M);
   std::vector<uint64_t> sd(M, q.seed ^ xr_first), ct(M);
@@ -431,7 +482,12 @@ std::vector<int> Spec::copy(const SpecTarget& tg, SpecSeq& q, const std::vector<
     read();
     if (std::find(drawn.begin(), drawn.end(), kSparseDense) != drawn.end()) pc = nullptr, lg = const_cast<float*>(tg.full());
   }
-  if (!pc) {
+  if (!pc && gd) {
+    gumbel_alloc();
+    sample_rows_gumbel(lg, M, V, a_temp_, a_topk_, a_topp_, a_minp_, a_seed_, a_ctr_, a_next_,
+                       truncated(q.temp, q.top_k, q.top_p, q.min_p, V), gws_, s_);
+    read();
+  } else if (!pc) {
     sample_rows(lg, M, V, a_temp_, a_topk_, a_topp_, a_minp_, a_seed_, a_ctr_, a_next_, s_prob_, s_);
     read();
   }

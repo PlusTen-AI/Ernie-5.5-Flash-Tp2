@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ext  # noqa: E402
 import iface  # noqa: E402  # (server/, on the path through ext)
 import pf_rule  # noqa: E402
+import settings  # noqa: E402  # (server/, on the path through ext)
 import torch  # noqa: E402
 
 ap = argparse.ArgumentParser()
@@ -43,7 +44,10 @@ ap.add_argument("--name", default="long")
 ap.add_argument("--len", type=int, default=139264, help="the synthesized prompt's length (no --name in prompts.json)")
 ap.add_argument("--states", default="on,off")
 ap.add_argument("--ck", type=int, default=122880, help="the c8192 checkpoint (a multiple of 8192)")
-ap.add_argument("--reserve", type=float, default=15.0, help="GiB the KV pool leaves free")
+ap.add_argument("--reserve", type=float, default=None, help="GiB the KV pool leaves free (default: the serving "
+                "server.memory_free_gib — settings.pool_args)")
+ap.add_argument("--pool-cap", type=float, default=None, help="the KV pool's GiB at most (default: the serving "
+                "server.kv_pool_gib; 0 = no cap)")
 ap.add_argument("--out", default="/work/results/pf-check")
 ap.add_argument("--tag", default="")
 a = ap.parse_args()
@@ -70,7 +74,7 @@ probe = {0, 1, T - 1} | {x for k in range(2048, T, 2048) for x in (k - 1, k, k +
 t0 = time.time()
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build-pfc{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
 E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, 2, T + 256, CH, 128))
-E.kv_pool_init(a.reserve, 0.0, False)
+E.kv_pool_init(*settings.pool_args(os.path.dirname(ext.ROOT), a.reserve, a.pool_cap), False)
 CK = E.ckpt_on()
 if CK:
     E.ckpt_init(2)

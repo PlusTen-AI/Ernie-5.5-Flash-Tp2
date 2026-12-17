@@ -34,6 +34,13 @@
 //   kCount     true: the final merge writes the row's token count
 //   kList      optional (default 512): entries of a candidate list — a power of two 512 … 2048 (list_len)
 //   kPage      optional (default 64): pools a page, the ranks' interleave unit — a power of two ≥ 64 (page_len)
+//   kRatio     optional (default 1): positions an entry of a pooled cache (DeepSeek-V4.1's compressed rows: 2 or 1) —
+//              with kPool 1 and kOwnTail false the rule counts entries: a row at position p has U = (p + 1) / kRatio,
+//              its dense list (kDense, U ≤ kTop) is every entry 0 … U − 1, its final list has no tail (ratio_of)
+// Two-level selection (DeepSeek-V4.1 select_candidate_blocks; idxsel.cuh k_blk0 / k_selc): level one keeps a row's
+// top K blocks of BLK consecutive entries by the block's best score, its newest block (the one holding entry U − 1)
+// pinned in (key okey(+inf)); level two scores only the entries of those blocks (a compact array in list order) and
+// takes the row's top kTop by the same unique key64 — the global entry index as g.
 // Position split of the pools: kPage-pool pages dealt round the ranks — pool g on rank (g / kPage) % nrank at local
 // index ((g / kPage) / nrank) · kPage + g % kPage (= core/split.h PosSplit{nrank, rank, kPage}, in shifts). Flash /
 // Hy4: 64 pools (256 tokens); GLM-5.3: 256 tokens (the MLA page owner). The local index stays in 64-entry blocks
@@ -76,9 +83,21 @@ template <class R>
 struct PageOf<R, std::void_t<decltype(R::kPage)>> {
   static constexpr int v = R::kPage;
 };
+template <class R, class = void>
+struct RatioOf {
+  static constexpr int v = 1;
+};
+template <class R>
+struct RatioOf<R, std::void_t<decltype(R::kRatio)>> {
+  static constexpr int v = R::kRatio;
+};
 template <class R>
 __host__ __device__ constexpr int list_len() {
   return ListOf<R>::v;
+}
+template <class R>
+__host__ __device__ constexpr int ratio_of() {
+  return RatioOf<R>::v;
 }
 template <class R>
 __host__ __device__ constexpr int page_len() {
@@ -145,7 +164,7 @@ __host__ __device__ inline int local_count(int U, int rank, int nrank) {
 // U: the complete pools of a row at position p that are scored (the rest, 4U … p, is its tail)
 template <class R>
 __host__ __device__ inline int pools(int p) {
-  return p < 0 ? 0 : (R::kOwnTail ? p : p + 1) / R::kPool;
+  return p < 0 ? 0 : (R::kOwnTail ? p : p + 1) / (R::kPool * ratio_of<R>());
 }
 // the pools this rank scores for a row at position p
 template <class R>

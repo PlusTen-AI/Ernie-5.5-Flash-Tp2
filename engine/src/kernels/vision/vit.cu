@@ -3,6 +3,8 @@
 // same order, so its bits for GLM's shape are GLM's.
 #include <cmath>
 
+#include <cuda_fp16.h>
+
 #include "core/log.h"
 #include "kernels/vision/vit.h"
 
@@ -27,6 +29,22 @@ __device__ __forceinline__ void ldsm4(uint32_t r[4], const void* p) {
 __device__ __forceinline__ void ldsm4t(uint32_t r[4], const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
+}
+// d += a · b, m16n8k16 fp16 (P902's P · V), fp32 accumulate
+__device__ __forceinline__ void mma_h(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+               "{%0,%1,%2,%3};\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// a bf16 pair → the fp16 pair (exact for |v| < 65,520 above fp16's subnormal range)
+__device__ __forceinline__ uint32_t bf2_to_h2(uint32_t x) {
+  const __half2 h = __floats2half2_rn(__uint_as_float(x << 16), __uint_as_float(x & 0xffff0000u));
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+__device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
+  const __half2 h = __floats2half2_rn(lo, hi);
+  return *reinterpret_cast<const uint32_t*>(&h);
 }
 // d += a · b, m16n8k16 bf16, fp32 accumulate
 __device__ __forceinline__ void mma(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
@@ -62,6 +80,9 @@ __device__ __forceinline__ void a_load_kv(uint8_t* ks, uint8_t* vs, const bf16* 
   }
 }
 
+// FORM 0: P bf16 (the base) · 1: P901, P as a bf16 pair through two PV MMAs · 2: P902, P fp16 and V converted to
+// fp16 in registers, one PV MMA
+template <int FORM>
 __global__ void __launch_bounds__(kAThreads) k_attn(const bf16* __restrict__ qkv, bf16* __restrict__ o,
                                                     const int4* __restrict__ tiles, const AttnShape sh) {
   __shared__ __align__(128) uint8_t qs[AQ * 128];
@@ -142,15 +163,25 @@ __global__ void __launch_bounds__(kAThreads) k_attn(const bf16* __restrict__ qkv
     for (int j = 0; j < 8; j++) {
       oacc[j][0] *= corr[0], oacc[j][1] *= corr[0], oacc[j][2] *= corr[1], oacc[j][3] *= corr[1];
     }
-    uint32_t pf[4][4];
+    uint32_t pf[4][4], pl[4][4];
 #pragma unroll
     for (int j = 0; j < 8; j++) {
       float p[4];
 #pragma unroll
       for (int e = 0; e < 4; e++) p[e] = ex2(sacc[j][e] - mrow[e >> 1]);
       lrow[0] += p[0] + p[1], lrow[1] += p[2] + p[3];  // fp32 P sums (FlashAttention-2), bf16 P for the PV MMA
-      pf[j >> 1][(j & 1) * 2 + 0] = pack_bf2(p[0], p[1]);
-      pf[j >> 1][(j & 1) * 2 + 1] = pack_bf2(p[2], p[3]);
+      if constexpr (FORM == 2) {
+        pf[j >> 1][(j & 1) * 2 + 0] = pack_h2(p[0], p[1]);
+        pf[j >> 1][(j & 1) * 2 + 1] = pack_h2(p[2], p[3]);
+      } else {
+        pf[j >> 1][(j & 1) * 2 + 0] = pack_bf2(p[0], p[1]);
+        pf[j >> 1][(j & 1) * 2 + 1] = pack_bf2(p[2], p[3]);
+      }
+      if constexpr (FORM == 1) {  // P901: P's remainder past its bf16 as a second bf16 (P ≈ hi + lo to ~16 bits)
+        const uint32_t h0 = pf[j >> 1][(j & 1) * 2 + 0], h1 = pf[j >> 1][(j & 1) * 2 + 1];
+        pl[j >> 1][(j & 1) * 2 + 0] = pack_bf2(p[0] - __uint_as_float(h0 << 16), p[1] - __uint_as_float(h0 & 0xffff0000u));
+        pl[j >> 1][(j & 1) * 2 + 1] = pack_bf2(p[2] - __uint_as_float(h1 << 16), p[3] - __uint_as_float(h1 & 0xffff0000u));
+      }
     }
 #pragma unroll
     for (int u = 0; u < 4; u++) {  // keys 16u … 16u + 15
@@ -160,8 +191,18 @@ __global__ void __launch_bounds__(kAThreads) k_attn(const bf16* __restrict__ qkv
         uint32_t b[4];
         const int mi = lane >> 3, r = u * 16 + (mi & 1) * 8 + (lane & 7), ch = 2 * jj + (mi >> 1);
         ldsm4t(b, vs + r * 128 + ((ch ^ (r & 7)) << 4));
+        if constexpr (FORM == 2) {
+          mma_h(oacc[2 * jj], a4, bf2_to_h2(b[0]), bf2_to_h2(b[1]));
+          mma_h(oacc[2 * jj + 1], a4, bf2_to_h2(b[2]), bf2_to_h2(b[3]));
+          continue;
+        }
         mma(oacc[2 * jj], a4, b[0], b[1]);
         mma(oacc[2 * jj + 1], a4, b[2], b[3]);
+        if constexpr (FORM == 1) {
+          const uint32_t l4[4] = {pl[u][0], pl[u][1], pl[u][2], pl[u][3]};
+          mma(oacc[2 * jj], l4, b[0], b[1]);
+          mma(oacc[2 * jj + 1], l4, b[2], b[3]);
+        }
       }
     }
     __syncthreads();
@@ -206,8 +247,15 @@ void attn(const AttnShape& sh, const bf16* qkv, bf16* o, const int* tiles, int n
       sh.ld_qkv < sh.off_v + long(sh.heads) * kHeadDim || sh.ld_o < long(sh.heads) * kHeadDim)
     qlog::fail("vit", "attention shape: %d heads, ld %ld, k %ld, v %ld, ld_o %ld", sh.heads, sh.ld_qkv, sh.off_k,
                sh.off_v, sh.ld_o);
-  k_attn<<<dim3(unsigned(ntiles), unsigned(sh.heads)), kAThreads, 0, s>>>(qkv, o, reinterpret_cast<const int4*>(tiles),
-                                                                           sh);
+  if (sh.p16)  // P902 vit_p16
+    k_attn<2><<<dim3(unsigned(ntiles), unsigned(sh.heads)), kAThreads, 0, s>>>(qkv, o,
+                                                                             reinterpret_cast<const int4*>(tiles), sh);
+  else if (sh.p32)  // P901 vit_p32
+    k_attn<1><<<dim3(unsigned(ntiles), unsigned(sh.heads)), kAThreads, 0, s>>>(qkv, o,
+                                                                                reinterpret_cast<const int4*>(tiles), sh);
+  else
+    k_attn<0><<<dim3(unsigned(ntiles), unsigned(sh.heads)), kAThreads, 0, s>>>(qkv, o,
+                                                                                 reinterpret_cast<const int4*>(tiles), sh);
   CUDA_CHECK(cudaGetLastError());
 }
 

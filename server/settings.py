@@ -219,6 +219,16 @@ def load(root=REPO, overrides=(), env=None):
     return s
 
 
+def pool_args(root=REPO, reserve=None, cap=None):
+    """kv_pool_init's (reserve_gib, max_gib) as the server passes them (server/main.py): server.memory_free_gib and
+    server.kv_pool_gib in the settings' precedence (load: serve.toml < serve.model.toml < serve.local.toml <
+    environment); a value given (not None: a tool's own argument) wins. The measurement tools' pool is then the served
+    one (e.g. a model's kv_pool_gib cap), not every byte past the reserve."""
+    sv = load(root)["server"]
+    return (float(sv["memory_free_gib"]) if reserve is None else float(reserve),
+            float(sv["kv_pool_gib"]) if cap is None else float(cap))
+
+
 def env_values(s, alias, ep, env):
     """[((section, key), value, variable name)] of XX_<SECTION>_<KEY> set in env — an alias's old name too (the
     current name wins when both are set)."""

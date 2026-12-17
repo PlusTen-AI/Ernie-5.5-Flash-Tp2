@@ -204,6 +204,9 @@ class Spec {
   // slots, rows (≥ every verify's rows), drafts per round at most, vocabulary, the stream; world: P019's records a row
   // (the vocabulary parts: 2 or 4)
   Spec(int slots, int rows, int ndraft, int vocab, cudaStream_t s, int world = 2);
+  // P811's draw arrays and sample_rows_gumbel's workspace (made at the first gumbel draw, or here: a binding's warm-up
+  // before the KV pool takes the room left)
+  void gumbel_alloc();
   ~Spec();
   // the first token from a logits row (penalties, then sampled with q's parameters, counter q.pos): sets q.last
   int first(SpecSeq& q, float* row);
@@ -236,6 +239,16 @@ class Spec {
   // MODEL: the seeds of a sequence's first draw and copy-round draws (q.seed ^ xr_first) and of the accept draws
   // (q.seed ^ xr_acc) — an engine whose earlier release keyed these streams apart keeps them
   uint64_t xr_first = 0, xr_acc = 0;
+  // P811 spec_gumbel (MODEL: the model's switch, set by its binding from its patch; off = nothing below runs): every
+  // target draw of first(), copy() and round() by sample_rows_gumbel (kernels/sample gumbel.cuh: Gumbel-max with the
+  // noise g(seed, ctr, id), seed q.seed ^ xr_first, ctr = the drawn token's position — a row's token is a function of
+  // its logits and (seed, position) only), and a round with a sampled sequence accepts while the target's draw equals
+  // the draft — copy()'s rule ("coupled"): every emitted token is the target's own draw at its position, i.e. plain
+  // decoding's token whatever the drafts, their count, their confidences or the round's other sequences (lossless for
+  // any verify-length rule). The drafter draws with the same noise (gumbel_part_rows / its own kernels) and leaves
+  // qd[slot].prob false; no q rows. Rounds of greedy sequences only keep the base path (its greedy accept is the same
+  // rule, P019 records included). The binding's own plain draws (spb::Samp::gumbel) must follow the same switch.
+  bool gumbel = false;
   // P019 (SpecTarget::cands): true while a verify may leave records; pen_on while it applies the round's penalties
   // itself — pen_rows on its logit rows (x [R][ld], this rank's vocabulary part [off, off + Vb))
   bool sparse = false, pen_on = false;
@@ -297,6 +310,14 @@ class Spec {
   void gm_apply(float* x, int ld, const std::vector<int>& rows, const std::vector<const uint32_t*>& masks);
   cudaEvent_t ev_[5];
   void time_round(int B, int M);
+  // P811: the per-row draw arrays (temp, top_k, top_p, min_p, seed, ctr, token) [rows], one pinned copy a round, and
+  // sample_rows_gumbel's workspace (made at the first gumbel draw)
+  StepInputs gdr_;
+  bool gdr_on_ = false;
+  void* gws_ = nullptr;
+  static bool truncated(float t, int tk, float tp, float mp, int V) {
+    return t > 0.f && ((tk > 0 && tk < V) || tp < 1.f || mp > 0.f);
+  }
 };
 
 }  // namespace PLUS_NS

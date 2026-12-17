@@ -29,6 +29,8 @@
 //   float pf_head(P, r, hs, h, m, l, ref)  lane 0 of head h of set hs: the row's state → the scale c of its o (and any
 //                                          m / l / lse output)
 //   void pf_out2(P, r, hs, h, d, x0, x1)   dims d, d + 1 of o·c
+// Two key kinds (dec.cuh's optional members kRowBytes2, kind, expand2): the producer brings each row's own bytes (the
+// tile's full mbarrier expects their sum) at the longer kind's slot offset, the expanders expand each row by its kind.
 #pragma once
 #include "kernels/latent/dec.cuh"
 
@@ -60,7 +62,7 @@ template <class Pol, bool XP, bool CPA = false>
 __global__ void __launch_bounds__(pf::threads<Pol>(), 1) k_pf(typename Pol::Params P) {
   using namespace pf;
   using E = typename Pol::Exp;
-  constexpr int kThr = threads<Pol>(), QQ = Pol::kQk / 4, KS = QQ / 16, RB = Pol::kRowBytes;
+  constexpr int kThr = threads<Pol>(), QQ = Pol::kQk / 4, KS = QQ / 16, RB = row_bytes_max<Pol>();
   constexpr int kRS = dec::row_stride<Pol>();
   extern __shared__ __align__(128) uint8_t smraw[];
   Smem<Pol, XP>& S = *reinterpret_cast<Smem<Pol, XP>*>(smraw);
@@ -147,14 +149,34 @@ __global__ void __launch_bounds__(pf::threads<Pol>(), 1) k_pf(typename Pol::Para
         if (lane == 0) S.n[b] = n;
         const int kk = lane & 15, odd = lane >> 4;
         if (kk < n) {
-          const uint8_t* src =
-              static_cast<const uint8_t*>(Pol::key(P, rw, listed ? S.key[e + kk] : st + e + kk)) + 16 * odd;
+          const int kc = listed ? S.key[e + kk] : st + e + kk;
+          const uint8_t* src = static_cast<const uint8_t*>(Pol::key(P, rw, kc)) + 16 * odd;
           uint8_t* dst = reinterpret_cast<uint8_t*>(&S.k[b][kk][0]) + (Pol::kFp8 ? kRS * 2 - RB : 0) + 16 * odd;
+          if constexpr (Kinds2<Pol>::value) {  // this row's own pieces
+            const int np = row_bytes_of<Pol>(kc) / 16;
+            for (int j = 0; 2 * j < NP; j++)
+              if (2 * j + odd < np) cp_async16_hint(dst + 32 * j, src + 32 * j, pol);
+          } else {
 #pragma unroll
-          for (int j = 0; 2 * j < NP; j++)
-            if (2 * j + odd < NP) cp_async16_hint(dst + 32 * j, src + 32 * j, pol);
+            for (int j = 0; 2 * j < NP; j++)
+              if (2 * j + odd < NP) cp_async16_hint(dst + 32 * j, src + 32 * j, pol);
+          }
         }
         cp_arrive(&S.full[b]);
+      } else if constexpr (Kinds2<Pol>::value) {  // bulk copies of each row's own bytes; the tile expects their sum
+        static_assert(Pol::kRowBytes % 16 == 0 && Pol::kRowBytes2 % 16 == 0, "bulk rows: multiples of 16 bytes");
+        const int rb = lane < n ? row_bytes_of<Pol>(code) : 0;
+        const unsigned tot = __reduce_add_sync(0xffffffffu, unsigned(rb));
+        if (lane == 0) {
+          S.n[b] = n;
+          mb_expect(&S.full[b], tot);
+        }
+        __syncwarp();
+        if (lane < n) {
+          uint8_t* dst = reinterpret_cast<uint8_t*>(&S.k[b][lane][0]) + kRS * 2 - RB;
+          if (Pol::kind(code)) bulk_row<Pol::kRowBytes2>(dst, Pol::key(P, rw, code), &S.full[b], pol);
+          else bulk_row<Pol::kRowBytes>(dst, Pol::key(P, rw, code), &S.full[b], pol);
+        }
       } else {
         if (lane == 0) {
           S.n[b] = n;
@@ -171,11 +193,23 @@ __global__ void __launch_bounds__(pf::threads<Pol>(), 1) k_pf(typename Pol::Para
   if constexpr (Pol::kFp8) {
     if (warp >= 9) {  // expanders: rows 8·(warp − 9) … of each tile, then ready[b]
       const int r0 = 8 * (warp - 9);
+      int wst = 0, wnk = 0;  // (two kinds, window form: the codes are wst + index)
+      if constexpr (Kinds2<Pol>::value)
+        if (!listed) Pol::window(P, rw, wst, wnk);
+      (void)wst, (void)wnk;
       for (int ti = 0;; ti++) {
         const int b = ti % NB;
         mb_wait(&S.full[b], (ti / NB) & 1);
         const int n = S.n[b];
-        for (int kk = r0; kk < r0 + 8 && kk < n; kk++) Pol::expand(&S.k[b][kk][0], lane);
+        for (int kk = r0; kk < r0 + 8 && kk < n; kk++) {
+          if constexpr (Kinds2<Pol>::value) {
+            const int kc = listed ? S.key[ti * KT + kk] : wst + ti * KT + kk;
+            if (Pol::kind(kc)) Pol::expand2(&S.k[b][kk][0], lane);
+            else Pol::expand(&S.k[b][kk][0], lane);
+          } else {
+            Pol::expand(&S.k[b][kk][0], lane);
+          }
+        }
         mb_arrive(&S.ready[b]);
         if (n == 0) return;
       }

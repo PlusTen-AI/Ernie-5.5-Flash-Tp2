@@ -10,7 +10,7 @@ base moves its pin (no weights, one GPU; the two builds ~2.5 min on a GB10).
   Mac, in a dev export of any engine:   python3 engine/tests/lib_check.py --agent <name> [--base <rev>]
       = --prep (scratch/lib_check/<rev>: tools/export.sh <this model> --common <rev>, this tree's tests/bind and ext.py
         laid over it), then tools/agent.sh <name> --gpu python3 engine/tests/lib_check.py --base <rev>
-  node (dev container, after --prep):  python3 engine/tests/lib_check.py [--base <rev>] [--only linear,gemm,idxsel,exl3,exl3d,ihc]
+  node (dev container, after --prep):  python3 engine/tests/lib_check.py [--base <rev>] [--only linear,gemm,idxsel,exl3,exl3d,ihc,mhc]
       [--build: compile both builds only]
 Cases (each in both patch states):
   linear  kernels/linear (tests/bind/tune.cpp): bf16, MXFP8 W8A16, bf16 + the P013 12-bit copy, the 12-bit copy only
@@ -35,6 +35,13 @@ Cases (each in both patch states):
           65 / 300 / 4096, onepass (P2410) at T 65 / 300 / 4096, dec (P2411) at T 1 / 6 / 24 / 64, dec + norm (P2412) at
           T 1 / 6 / 64; the post step alone (k_post, dec::post). The schedules are called directly (no patch switch),
           so both patch states run the same calls
+  mhc     kernels/mhc mhc_lib.cuh (tests/bind/mhcfam.cpp + mhcfam_k.cu): the mHC boundary under fixed policies of each
+          engine shape — e55 (H 4096, fp32 fn, ERNIE's factor and collapse), g53 (H 4096, bf16 fn, GLM's), dsv41 (H 5120,
+          pre from the previous mixer: "new, no base" against a common from before the shape was a policy member) — modes 0–3 × base (M 1 / 6 / 40 / 130
+          / 300), chunk_rows (rb 128 at M 1 / 6 / 24 / 40 / 130, early chunk, R 8, rb 16, row ranges), pf NB 1 / 2,
+          pf2 NB 2 / 4 (+ discard, row ranges) at M 37 / 300, each schedule also in its cpa form (P2417's argument);
+          dsv41 also pre in place, the tail (post + collapse + ol, post alone, collapse alone) and stream_mean. Called
+          directly (no patch switch)
 Exit 1 when a case differs (or is missing in this tree, or a build fails); paths new since the base are listed."""
 import argparse
 import hashlib
@@ -52,7 +59,7 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENG = os.path.dirname(HERE)          # engine/
 TREE = os.path.dirname(ENG)          # the export (repo root)
-FAMS = ("linear", "gemm", "idxsel", "exl3", "exl3d", "ihc")
+FAMS = ("linear", "gemm", "idxsel", "exl3", "exl3d", "ihc", "mhc")
 BUILD = {  # family → (binding, engine-relative sources): the same lists as the family's own test / tools/tune.py
     "linear": ("tune", ["src/kernels/linear/linear.cu", "src/core/weights.cc", "src/model/patches.cc"]),
     "gemm": ("gemmlib", ["tests/bind/gemmlib_inst.cu", "src/core/weights.cc"]),
@@ -60,6 +67,7 @@ BUILD = {  # family → (binding, engine-relative sources): the same lists as th
     "exl3": ("exl3lib", ["tests/bind/exl3lib_k.cu"]),
     "exl3d": ("exl3d", ["tests/bind/exl3d_k.cu"]),
     "ihc": ("ihclib", ["tests/bind/ihclib_k.cu"]),
+    "mhc": ("mhcfam", ["tests/bind/mhcfam_k.cu"]),
 }
 LIB = {"exl3d": "kernels/exl3/exl3_dense.h", "ihc": "kernels/mhc/ihc_lib.cuh"}  # a family whose library a base may not have yet (then: skipped there)
 # library paths this tool does not run, and where they are checked (printed with every run)
@@ -67,8 +75,8 @@ ELSEWHERE = [
     ("kernels/expert fmt_nvfp4_a4 (W4A4) + pair_chain, kernels/moe_common (route / top-k / plan / chain / sync)",
      "the engines' MoE bindings: test_moe_common.py --engine glm|ernie|hy4 --old <export on the base> --new ."),
     ("kernels/latent", "the engine's attention cores: test_latent.py --old scratch/lib_check/<rev> (GLM, ERNIE, HY4)"),
-    ("kernels/mhc mhc_lib / hc_lib (ihc_lib: the ihc family here)",
-     "the engine's MhcPolicy (kernels/mhc/mhc.h): test_mhc.py in an engine that has one"),
+    ("kernels/mhc hc_lib (gated HC; mhc_lib, ihc_lib: the mhc / ihc families here)",
+     "no common case (the gated-HC engine's own checks); test_mhc.py --fam all: mhc_lib against the official op"),
     ("kernels/delta", "the engine's gdn / kda family: test_delta.py --old <base engine/src> (GLM, Qwen)"),
     ("kernels/sample", "test_sample.py + test_penalty.py + test_strict.py (against references, not vs the base; "
      "tools/common_check.sh unit)"),
@@ -518,11 +526,81 @@ def side():
             for T in Ts:
                 put(f"ihc post {sname} T {T}", m.post(sc, R0[:T].contiguous(), Y0[:T].contiguous(), P0[:T].contiguous()))
 
+    # ---- mhc ----
+    def mhc():
+        m = load("mhc")
+        names = ("e55", "g53", "dsv41")  # tests/bind/mhcfam_k.cu's order
+        m.reserve(4096)
+        e = torch.empty(0, device=dev)
+        SCHED = [  # (label, sched, arg, flags, rows force, Ms, ranges)
+            ("base", 0, 0, 0, 0, (1, 6, 40, 130, 300), None),
+            ("chunk_rows rb 128", 1, 128, 1, 0, (1, 6, 24, 40, 130), None),
+            ("chunk_rows rb 128 early chunk", 1, 128, 3, 0, (6,), None),
+            ("chunk_rows rb 128 R 8", 1, 128, 1, 8, (24,), None),
+            ("chunk_rows rb 16", 1, 16, 0, 0, (40, 300), None),
+            ("chunk_rows rb 128 rows 0+37 37+54", 1, 128, 1, 0, (91,), [0, 37, 37, 54]),
+            ("pf NB 1", 2, 1, 0, 0, (37, 300), None),
+            ("pf NB 2", 2, 2, 0, 0, (37, 300), None),
+            ("pf2 NB 2", 3, 2, 0, 0, (37, 300), None),
+            ("pf2 NB 4", 3, 4, 0, 0, (300,), None),
+            ("pf2 NB 4 discard", 3, 4, 1, 0, (37, 300), None),
+            ("pf2 NB 4 discard rows 0+100 100+200", 3, 4, 1, 0, (300,), [0, 100, 100, 200]),
+        ]
+        for p in range(m.policies()):
+            pol = m.policy(p)
+            fn_f32, from_r, H, pprev = bool(pol[0]), bool(pol[8]), int(pol[9]), bool(pol[10])
+            D, nm = 4 * H, names[p]
+            g = seed(f"mhc {nm}")
+
+            def mk(broadcast):
+                fn = torch.randn(24, D, generator=g) / (D ** 0.5 / 2)
+                if not fn_f32:
+                    fn = fn.bfloat16().float()
+                return m.upload(p, fn, torch.randn(24, generator=g) / 5, torch.randn(3, generator=g) / 3,
+                                (1.0 + 0.2 * torch.randn(H, generator=g)).bfloat16(), broadcast)
+
+            hm, hb = mk(False), mk(True)
+            Mx = 300
+            R0 = (torch.randn(Mx, D, generator=g) / 3).bfloat16().to(dev)
+            O0 = (torch.randn(Mx, H, generator=g) / 4).bfloat16().to(dev)
+            P0 = (torch.sigmoid(torch.randn(Mx, 4, generator=g)) * 2).to(dev)
+            C0 = torch.softmax(torch.randn(Mx, 4, 4, generator=g), -1).reshape(Mx, 16).contiguous().to(dev)
+            Q0 = (torch.sigmoid(torch.randn(Mx, 4, generator=g)) + 1e-6).to(dev)
+            for mode in (0, 1, 2, 3):
+                for lab, sc, arg, flags, rf, Ms, ranges in SCHED:
+                    for cpa in ((False,) if sc == 0 else (False, True)):
+                        for M in Ms:
+                            x = O0[:M].contiguous()
+                            R = x[:, None, :].expand(-1, 4, -1).reshape(M, D).contiguous() if mode == 2 and from_r else R0[:M].contiguous()
+                            m.cpa(cpa)
+                            m.rows_force(rf)
+                            m.poison()
+                            put(f"mhc {nm} mode {mode} {lab}{' cpa' if cpa else ''} M {M}",
+                                m.run(sc, mode, arg, flags, hm if mode != 2 else hb, x, R, P0[:M].contiguous(),
+                                      C0[:M].contiguous(), Q0[:M].contiguous() if pprev else e, ranges or [0, M]))
+                            m.rows_force(0)
+                            m.cpa(False)
+                if pprev:  # pre_in and pre_out one buffer
+                    for lab, sc, arg, flags, M in (("chunk_rows rb 128", 1, 128, 3, 6), ("pf2 NB 4 discard", 3, 4, 1, 300)):
+                        x = O0[:M].contiguous()
+                        R = R0[:M].contiguous()
+                        m.poison()
+                        put(f"mhc {nm} mode {mode} {lab} pre in place M {M}",
+                            m.run_inplace(sc, mode, arg, flags, hm if mode != 2 else hb, x, R, P0[:M].contiguous(),
+                                          C0[:M].contiguous(), Q0[:M].contiguous()))
+            if pprev and m.has_tail():
+                for M in (1, 6, 300):
+                    x, R, po, co, q = (t[:M].contiguous() for t in (O0, R0, P0, C0, Q0))
+                    put(f"mhc {nm} tail post+collapse+ol M {M}", m.tail(hm, x, R, po, co, q, True))
+                    put(f"mhc {nm} tail post M {M}", m.tail(hm, x, R, po, co, e, False))
+                    put(f"mhc {nm} tail collapse M {M}", m.tail(hm, x[:0], R, po, co, q, False))
+                    put(f"mhc {nm} stream_mean M {M}", m.smean(p, R, 3 * H, H))
+
     t = time.time()
     for fam in ONLY:
         if fam in absent:
             continue
-        {"linear": linear, "gemm": gemm, "idxsel": idxsel, "exl3": exl3, "exl3d": exl3d, "ihc": ihc}[fam]()
+        {"linear": linear, "gemm": gemm, "idxsel": idxsel, "exl3": exl3, "exl3d": exl3d, "ihc": ihc, "mhc": mhc}[fam]()
     torch.cuda.synchronize()
     res["_s"] = round(time.time() - t, 1)
     with open(a.out, "w") as f:
