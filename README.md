@@ -19,34 +19,24 @@ MXFP4 kernels, DSpark speculative decoding, two-rail RDMA between the Sparks. No
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-**Decode on 2x DGX Spark, tok/s** (plus 1.2.0 · our bench, 2026-11-25, engine 0.5.0 · 131K-token agent context ·
-effort max, engine high · default sampling T 1.0, top_p 0.95 · seed 1)
+**Decode on a GB10 pair, tok/s** (Plus 1.4.24 · our agent bench, 2026-12-18, two HP ZGX: the GB10 of DGX Spark ·
+131K-token agent context · effort max, engine high · default sampling T 1.0, top_p 0.95 · seed 1 · 8 slots)
 
 | | one agent | four agents at once, total |
 | --- | ---: | ---: |
-| writing | **58.6** | **124** |
-| code | 70 | |
-| JSON | 70 | 147 |
-| counting | 97 | 199 |
-| rewriting a file with one edit (copy drafts) | **307** | |
+| writing | **56.7** | **127.0** |
+| code | 55.3 | 142.9 |
+| JSON | 78.6 | 132.6 |
+| counting | 120.9 | 230.7 |
 
-**1 · 4 · 8 · 16 at once, total tok/s** (coding) \*
-
-| | 1 | 4 | 8 | 16 |
-| --- | ---: | ---: | ---: | ---: |
-| coding | **71** | 128 | 183 | **247** |
-
-**Prompts** (plus 1.2.0)
+**Prompts** (Plus 1.4.24 · our agent bench, 2026-12-18)
 
 | | tok/s | first token |
 | --- | ---: | ---: |
-| reading a 128K prompt | **3,259** | 40 s |
-| reading a 990K prompt \* | 1,894 | 523 s |
-| an agent's next turn after a tool result | | **3.3 s** |
+| reading a 128K prompt | **3,409** | 38.5 s |
+| an agent's next turn after a tool result (+7.8K new tokens) | | **3.2 s** |
 
 Context: **1,048,576** tokens a request · **~6.7M** in the KV pool (12 GiB kept free).
-
-\* updated 2026-11-28, engine 0.6.0 (server/bench_lite.py: the coding item at ≈9.4K context; prefill_marks)
 
 ```sh
 git clone https://github.com/PlusTen-AI/Ernie-5.5-Flash-Tp2.git && cd Ernie-5.5-Flash-Tp2
@@ -58,7 +48,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.4.24** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.4.25** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves the [`ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) checkpoint (`de3ffd3e`)
 at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. The weights
 run as Baidu ships them: block FP8 linears and MXFP4 routed experts (W4A8), FP8 KV caches, an FP4 indexer. Rank 0
@@ -95,57 +85,36 @@ Left out: FlashIndexer head routing (approximate; off in Baidu's default serving
 
 ## Performance
 
-Measured on one pair with our bench (2026-11-25, engine 0.5.0): a real 131K-token agent conversation as the context,
-effort max (the engine's `high`), default sampling (T 1.0, top_p 0.95), seed 1; served defaults (4 slots, DSpark block
-7, copy drafts on). Decode is tokens written after the first over the writing time.
+Measured on one pair (2026-12-18, engine 1.4.24; two HP ZGX, the GB10 of DGX Spark) with our agent bench: a real
+131K-token agent conversation as the context, effort max (the engine's `high`), default sampling (T 1.0, top_p 0.95),
+seed 1; 8 slots (`server.slots`, 4 by default), otherwise served defaults (DSpark block 7, copy drafts on). Decode is
+tokens written after the first over the writing time; n at once is the total over a 90 s window, each stream sending
+its next request as soon as one ends.
 
 The summary is at the top. In detail:
 
-**1 to 4 at once** (131K-token agent context · effort max, engine high · T 1.0, top_p 0.95 · seed 1 · engine 0.5.0)
+**1 to 4 at once** (131K-token agent context · effort max, engine high · T 1.0, top_p 0.95 · seed 1)
 
 | | 1 | 2 | 3 | 4 |
 | --- | ---: | ---: | ---: | ---: |
-| decode, total tok/s | **58.6** | 87.7 | 107.0 | **124.2** |
-| prefill, total tok/s (cold 128K prompts) | **3,259** | 3,277 | 3,272 | 3,281 |
-| slowest first token | 40 s | 80 s | 120 s | 160 s |
+| decode, total tok/s | **56.7** | 86.3 | 105.5 | **127.0** |
+| accepted | 60% | 67% | 69% | 71% |
 
-Updated 2026-11-28 (engine 0.6.0): up to 16 requests at once (`server.slots`, 4 by default), measured with
-`server/bench_lite.py` on the bench's coding item:
-
-**Decode by streams at once, coding** (≈9.4K-token context · effort max · default sampling · 2,048 tokens a stream ·
-16 slots · engine 0.6.0)
-
-| | 1 | 4 | 8 | 16 |
-| --- | ---: | ---: | ---: | ---: |
-| total tok/s | **71.0** | 128.1 | 183.0 | **246.8** |
-| accepted | 64% | 70% | 73% | 71% |
+Four cold 128K prompts at once read at 3,437 tok/s in total (the slowest first token at 152.7 s).
 
 Decode depends on how predictable the text is (accepted = drafts the model kept):
 
-**Decode by item, tok/s** (131K-token agent context · effort max, engine high · T 1.0, top_p 0.95 · seed 1 · engine
-0.5.0)
+**Decode by item, tok/s** (131K-token agent context + one task · effort max, engine high · T 1.0, top_p 0.95 · seed 1)
 
 | | 1 at once | accepted | 4 at once | accepted |
 | --- | ---: | ---: | ---: | ---: |
-| coding | **70.3** | 67% | **121.5** | 73% |
-| JSON | 70.0 | 66% | 147.0 | 80% |
-| reasoning | 66.4 | 66% | 128.0 | 74% |
-| summary | 52.1 | 56% | 107.3 | 68% |
-| prose | 44.1 | 49% | 92.7 | 59% |
-| prose (Korean) | 46.0 | 50% | 96.5 | 60% |
-| counting | 97.0 | 89% | 199.4 | 95% |
-
-**Prefill by prompt length** (one cold read of a 990K-token prompt · the server's `prefill_marks` · updated
-2026-11-28, engine 0.6.0; 0.5.0: 625.8 s for 995K)
-
-| prompt | first token | tok/s |
-| ---: | ---: | ---: |
-| 8K | 2.1 s | 3,907 |
-| 32K | 8.6 s | 3,816 |
-| 128K | **37.9 s** | **3,454** |
-| 256K | 85.6 s | 3,063 |
-| 512K | 209.2 s | 2,506 |
-| 990K | **522.7 s** | **1,894** |
+| coding | **55.3** | 56% | **142.9** | 75% |
+| JSON | 78.6 | 75% | 132.6 | 76% |
+| reasoning | 66.9 | 64% | 137.4 | 74% |
+| summary | 55.1 | 58% | 114.3 | 68% |
+| prose | 43.2 | 49% | 98.7 | 60% |
+| prose (Korean) | 46.4 | 51% | 99.7 | 60% |
+| counting | 120.9 | 99% | 230.7 | 96% |
 
 - A prompt is read in 8,192-row chunks (2.1 s each at the start of a prompt); prompts that arrive together are read
   fewest rows left first, one that has waited while 4 chunks of others' rows were read going first
@@ -155,10 +124,6 @@ Decode depends on how predictable the text is (accepted = drafts the model kept)
   being read alone; `server.prefill_gather_idle_ms`: on an idle server a prompt's first read waits until 40 ms after it
   came); while requests are decoding, a prompt is read in pieces of 4,096 rows with a round after each
   (`server.decode_chunk`, `decode_rounds`).
-  Four cold 128K prompts at once read at 3,281 tok/s in total.
-- A conversation that continues at 1M tokens (+8,028 new tokens, 99% reused) gets its first token in 9.0 s (0.5.0: 10.8 s).
-- Copy drafts: a 1,591-token file rewritten with one edit goes from 92.9 to 311 tok/s (5.4 to 39 tokens a round),
-  the same tokens; over HTTP at the default sampling 306.7 tok/s, the file exact.
 
 ## What is checked
 
