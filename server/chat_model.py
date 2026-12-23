@@ -14,20 +14,22 @@ added-token text becomes the token, as a plain tokenizer over the rendered text 
 Efforts: ERNIE's template has low / medium / high (minimal → low, xhigh / max → high, none named → high); none /
 no_think / enable_thinking false → thinking off.
 
-Parser (decoding_ernie.py's grammar, on token ids so a written marker stays text): the output starts in reasoning when
+Parser (1.4.27: Baidu's serving parser, vLLM-ERNIE's ernie5, on token ids so a written marker stays text — Parser
+below; decoding_ernie.py stays the checkpoint's file, unused by the server): the output starts in reasoning when
 thinking is on (the generation prompt ends with <ernie:think>), </ernie:think> switches to content, <ernie:tool_call>
 starts a tool block of <invoke name="…"><parameter name="…">value</parameter>…</invoke> that ends at
-</ernie:tool_call>; arguments are resolved against the tool's JSON schema as decoding_ernie does (string vs JSON
-value), raw strings when the schema cannot decide. <|ernie:im_end|> / <|ERNIE_MASK|> end the reply (generation_config
-eos 8 and 2; the scheduler stops there)."""
+</ernie:tool_call>; each value typed by its property's schema as vLLM-ERNIE types it. <|ernie:im_end|> /
+<|ERNIE_MASK|> end the reply (generation_config eos 8 and 2; the scheduler stops there)."""
 import dataclasses
 import json
 import os
+import re
+import uuid
 
-from ernie_proto import decoding_ernie as dec
 from ernie_proto.encoding_ernie import (CALL, CALL_END, END, MASK, START, THINK, THINK_END, EncodeSegment,
                                         RenderedChat, render_chat)
 from ernie_proto.tokens import SegmentTokenizer
+from proto.glm47 import coerce, schema_types  # vLLM's coerce_to_schema_type / extract_types_from_schema (one port)
 from proto.stream import Detok, qlog
 
 # ---- the frame's names (chat.py, proto/render.py) -------------------------------------------------------------------
@@ -94,8 +96,32 @@ def normalize_messages(messages):
             m["content"] = [{"type": "text", "text": p.get("text", "")} for p in c]
         elif c is None:
             m["content"] = ""
+        if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            m["tool_calls"] = [_history_call(tc) for tc in m["tool_calls"]]
         out.append(m)
     return out
+
+
+def _history_call(tc):
+    """An assistant tool call sent back: its arguments as the encoder needs them, an object — a JSON object string
+    parsed; "", null, a string that is not JSON or JSON that is not an object → {} with a warning (vLLM's chat
+    messages, vllm/renderers/chat_utils/chat_message.py, the path Baidu's vLLM-ERNIE serves; the common chat frame's
+    chat._tool_calls). Before, the encoder's json.loads refused the request (400): a session holding one such call
+    (another model's reply, a client's edit) was stuck."""
+    if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
+        return tc
+    a = tc["function"].get("arguments")
+    if isinstance(a, dict):
+        return tc
+    try:
+        a = json.loads(a) if isinstance(a, str) and a.strip() else None
+    except (ValueError, RecursionError):
+        a = None
+    if not isinstance(a, dict):
+        if qlog:
+            qlog.warn("chat", "a history tool call's arguments are not a JSON object: rendered as {}")
+        a = {}
+    return dict(tc, function=dict(tc["function"], arguments=a))
 
 
 class Chat:
@@ -168,78 +194,259 @@ class Chat:
         return self.tok.decode(list(ids), skip_special_tokens=skip_special_tokens)
 
 
+# ---- the reply's tool calls: vLLM-ERNIE's ernie5 parser (the official serving parser), on token ids ------------------
+# Baidu's vLLM-ERNIE (src/vllm_ernie/models/ernie5_5/parser.py, the `--tool-call-parser ernie5` of vLLM's ERNIE-5.5-Flash
+# recipe) runs vLLM's parser engine with MiniMax-M2's grammar (vllm/parser/minimax_m2.py): the four markers are token
+# terminals, <invoke name="…">, the name's end and </invoke> text terminals; parameters are read from the invoke's text
+# by _PARAM_RE and typed by coerce_param. Ported here (state for state, whole reply), with the engine's two rules on top.
+_NULL_WORDS = ("null", "none", "nil")
+_BOOL_WORDS = {"yes": True, "on": True, "no": False, "off": False}
+_COMBINATORS = ("anyOf", "oneOf", "allOf")
+_INVOKE = re.compile(r"<invoke name=(\"|')?")  # INVOKE_PREFIX_DQ / _SQ / _UNQUOTED (the longest at a place)
+_NAME_END = re.compile(r"[\"']?>")              # NAME_END_DQ / _SQ / _UNQUOTED (the first place, the longest there)
+_PARAM_RE = re.compile(r"<\s*parameter\s+name\s*=\s*"
+                       r"(?:\"(?P<dq_name>[^\"]*)\"|'(?P<sq_name>[^']*)'|(?P<bare_name>[^>\s]+))"
+                       r"\s*>(?P<value>.*?)(?:<\s*/\s*parameter\s*>|(?=<\s*parameter\s+name\s*=))", re.DOTALL)
+_LOST = re.compile(r"<\s*/?\s*parameter\b")  # left over after the parameters: a value cut or a parameter lost
+_LOST_OUT = re.compile(r"<\s*/?\s*(?:parameter|invoke)\b")  # in the ignored text: a value's cut tail, a call lost
+
+
+def _warn(msg):
+    if qlog:
+        qlog.warn("parse", msg)
+
+
+def _lookup_pointer(root, ref):
+    node = root
+    for part in ref[1:].split("/")[1:]:
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict):
+            node = node.get(part)
+        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        else:
+            return None
+    return node
+
+
+def _resolve_refs(schema, root, seen=()):
+    """vLLM-ERNIE _resolve_refs: local $ref inlined on the node and its anyOf / oneOf / allOf branches"""
+    if not isinstance(schema, dict):
+        return schema
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#") and ref not in seen:
+        target = _lookup_pointer(root, ref)
+        if isinstance(target, dict):
+            siblings = {k: v for k, v in schema.items() if k != "$ref"}
+            return _resolve_refs({**target, **siblings}, root, (*seen, ref))
+    resolved = dict(schema)
+    for k in _COMBINATORS:
+        if isinstance(schema.get(k), list):
+            resolved[k] = [_resolve_refs(b, root, seen) for b in schema[k]]
+    return resolved
+
+
+def _schema_properties(schema):
+    """vLLM-ERNIE _schema_properties: the top-level properties, merged from anyOf / oneOf / allOf when absent"""
+    if not isinstance(schema, dict):
+        return {}
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        return props
+    merged = {}
+    for k in _COMBINATORS:
+        if isinstance(schema.get(k), list):
+            for b in schema[k]:
+                for key, v in _schema_properties(b).items():
+                    merged.setdefault(key, v)
+    return merged
+
+
+def _coerce_param(value, schema):
+    """vLLM-ERNIE coerce_param: null / none / nil → null; vLLM's coerce_to_schema_type by the schema's types (loose
+    names such as int / bool included, no schema validation); yes / on / no / off for a boolean"""
+    if value.lower() in _NULL_WORDS:
+        return None
+    types = schema_types(schema)
+    v = coerce(value, types)
+    if v is value and {"boolean", "bool"} & {t.lower() for t in types if isinstance(t, str)}:
+        return _BOOL_WORDS.get(value.strip().lower(), value)
+    return v
+
+
+def _scan(text):
+    """A block's text from <ernie:tool_call> on → ([(name, invoke args text)], state, outside): the grammar's states —
+    preamble (text ignored), name, args (to </invoke>: the call's end), between (text ignored); outside: the ignored
+    text (preamble and between)."""
+    calls, pos, state, outside = [], 0, "preamble", []
+    while True:
+        m = _INVOKE.search(text, pos)
+        if m is None:
+            outside.append(text[pos:])
+            return calls, state, "".join(outside)
+        outside.append(text[pos:m.start()])
+        n = _NAME_END.search(text, m.end())
+        if n is None:
+            return calls, "name", "".join(outside)
+        e = text.find("</invoke>", n.end())
+        if e < 0:
+            return calls, "args", "".join(outside)
+        calls.append((text[m.end():n.start()].strip(), text[n.end():e]))
+        pos, state = e + len("</invoke>"), "between"
+
+
 class Parser:
     """Token ids of a reply → events (kind, value): ("reasoning", text), ("content", text), ("tool_delta", chunk),
-    ("tool", call). tools: the request's tool list (None: tool blocks stay text); suppress: tool_choice "none"."""
+    ("tool", call). tools: the request's tool list (None: tool blocks stay text); suppress: tool_choice "none" (a
+    block the model writes anyway is dropped, neither a call nor text); max_calls: parallel_tool_calls false / named
+    → the first call only (vLLM keeps the first).
+
+    As vLLM-ERNIE's ernie5 parser reads a reply: <ernie:tool_call> (from the content, or straight from the thinking,
+    which it ends) opens a block; text before and between the invokes is ignored; an invoke runs from
+    <invoke name="…"> to </invoke>, and a marker token inside it is text (</ernie:tool_call> too); </ernie:tool_call>
+    between invokes ends the block; text after the block is content. A parameter is read up to its </parameter> or
+    the next <parameter, a repeated one keeps its last value, and each value is typed by its property's schema
+    (_coerce_param); a call naming a tool the request did not offer is dropped (validate_tool_names). A marker token
+    the grammar has no move for is text where it stands (</ernie:tool_call> in the thinking, <ernie:think> in the
+    content). Where this engine differs (1.4.27; the order, boss 12-23: vLLM-ERNIE's behaviour where it has one, ours
+    only where following it runs a call with a broken argument or a cut call):
+    - a reply that ends inside an invoke — max_tokens (finish "length") or the end token — gives no calls (the reply's
+      closed ones too) and only the text before, the finish staying (muse-inference serving/tool_parsers/atem.py, the
+      rule of every engine; vLLM-ERNIE gives the open call its closed parameters). Calls are held until the reply ends
+      and given there (the content after the first block too). A reply that ends between invokes (every one closed,
+      no </ernie:tool_call>) keeps the closed calls, as vLLM-ERNIE.
+    - a block vLLM-ERNIE would run with a parameter lost or a value cut — a value holding "</parameter>" or
+      "</invoke>" (XML, tool docs), a parameter never closed before </invoke>, a parameter or invoke tag in the text
+      the reading ignores — gives no calls: the reply as written (each block's text in place) is the content, finish
+      "stop" (as vLLM's JSON parsers give a reply they cannot read; the checkpoint's decoding_ernie refuses it too).
+    - a plain-text <invoke name="…"> in the content (no <ernie:tool_call> token: the answer explaining the format)
+      stays text; vLLM-ERNIE's grammar starts a call there.
+    A call naming a tool the request did not offer is dropped as vLLM-ERNIE drops it, here with a warning naming it."""
 
     def __init__(self, chat, thinking, tools=None, suppress=False, max_calls=None):
-        # suppress (tool_choice "none"): a tool block the model writes anyway is dropped (neither a call nor text)
         self.c, self.tools, self.suppress = chat, (tools or None), bool(tools) and suppress
         self.state = "reasoning" if thinking else "content"
         self.det = Detok(chat, skip=False)
-        self.block, self.ncall, self.max_calls = [], 0, max_calls  # max_calls: parallel_tool_calls false / named
-        # → the first call only (vLLM keeps the first)
+        self.block, self.ncall, self.max_calls = [], 0, max_calls
+        self.calls = []  # the parsed calls, given when the reply ends
+        self.skip = self.tools is None  # (no tools: the markers are text, as vLLM skips tool parsing)
+        # from the first block on, the content waits for the reply's end: after = [text, or (block's text as written,)]
+        # — a broken block gives the reply as written (its blocks' text in place), else the text only
+        self.started = self.broken = False
+        self.after = []
 
     def _text(self, ev, txt):
         if txt:
             kind = "reasoning" if self.state == "reasoning" else "content"
+            if kind == "content" and self.started:
+                self.after.append(txt)
+                return
+            self._emit(ev, kind, txt)
+
+    def _emit(self, ev, kind, txt):
+        if txt:
             if ev and ev[-1][0] == kind:
                 ev[-1] = (kind, ev[-1][1] + txt)
             else:
                 ev.append((kind, txt))
 
-    def _calls(self, ev):
+    def _schema(self, name):
+        for t in self.tools or ():
+            f = t.get("function", t)
+            if f.get("name") == name:
+                return f.get("parameters") or {}
+        return None
+
+    def _block(self, ev, text, raw):
+        """a block's closed invokes → held calls; one the reading would run with a parameter lost or cut → the
+        reply as written (raw: the block's text as written)"""
         if self.suppress:
             return
-        text = self.c.decode(self.block, False)
-        calls = None
-        for mode in ("schema", "raw"):
-            try:
-                calls = dec._parse_calls(text, self.tools, mode)
+        self.after.append((raw,))
+        calls, _, outside = _scan(text)
+        parsed = []
+        for name, args in calls:
+            raw_args = {}
+            for m in _PARAM_RE.finditer(args):
+                k = (m.group("dq_name") or m.group("sq_name") or m.group("bare_name") or "").strip()
+                if k:
+                    raw_args[k] = m.group("value")
+            if _LOST.search(_PARAM_RE.sub("", args)):
                 break
-            except (dec.CompletionParseError, ValueError, TypeError) as e:
-                if qlog and mode == "raw":
-                    qlog.warn("parse", f"tool block kept as text: {e}")
-        if calls is None:  # unparseable: the client gets the text
-            self.state = "content"
-            self._text(ev, CALL + text + CALL_END)
-            return
-        for c in calls:
-            if self.max_calls is not None and self.ncall >= self.max_calls:
-                break
-            d = {"index": self.ncall, "id": c["id"], "type": "function", "function": dict(c["function"])}
-            ev.append(("tool_delta", d))
-            ev.append(("tool", c))
-            self.ncall += 1
+            parsed.append((name, raw_args))
+        else:
+            if not _LOST_OUT.search(outside):
+                for name, raw_args in parsed:
+                    root = self._schema(name)
+                    if root is None:  # (vLLM-ERNIE validates the names)
+                        _warn(f"tool call to {name!r} dropped: the request declares no such tool")
+                        continue
+                    props = _schema_properties(root)
+                    vals = {k: _coerce_param(v, _resolve_refs(props.get(k), root)) for k, v in raw_args.items()}
+                    self.calls.append({"id": "call_" + uuid.uuid4().hex, "type": "function",
+                                       "function": {"name": name, "arguments": json.dumps(vals, ensure_ascii=False)}})
+                return
+        if not self.broken:
+            _warn("a tool block vLLM-ERNIE would run with a parameter lost or cut (a value holding </parameter> or "
+                  "</invoke>, a parameter never closed): the reply's calls not run, its text given as content")
+        self.broken = True
 
     def feed(self, ids, final=False):
-        ev = []
+        ev, c = [], self.c
         for t in ids:
             if self.state == "tool":
-                if t == self.c.call_end:
-                    self._calls(ev)
-                    if self.state == "tool":
-                        self.state = "after"
-                elif t not in self.c.markers:
+                if t == c.call_end and _scan(c.decode(self.block, False))[1] in ("preamble", "between"):
+                    block, self.block, self.state = self.block, [], "content"
+                    text = c.decode(block, False)
+                    self._block(ev, text, CALL + text + CALL_END)
+                else:  # (inside an invoke a marker token is its text)
                     self.block.append(t)
                 continue
-            if t in self.c.markers:
+            if t in c.markers:
                 self._text(ev, self.det.flush())
-                if t == self.c.think_end and self.state == "reasoning":
-                    self.state = "content"
-                elif t == self.c.call and self.tools is not None and self.state in ("content", "after"):
-                    self.state, self.block = "tool", []
-                elif t == self.c.call and self.state != "reasoning":  # no tools offered: the block is text
-                    self._text(ev, CALL)
-                elif t == self.c.call_end and self.state != "reasoning":
-                    self._text(ev, CALL_END)
-                continue  # other markers (the end, a stray role or think tag) are not text
-            if self.state == "reasoning" or self.state in ("content", "after"):
-                self._text(ev, self.det.add([t]))
+                if t == c.think_end:
+                    if self.state == "reasoning":
+                        self.state = "content"
+                elif t == c.call:
+                    if self.skip:  # (from the thinking it still ends it)
+                        self.state = "content"
+                        self._text(ev, CALL)
+                    else:
+                        self.state, self.block = "tool", []
+                        self.started = not self.suppress
+                elif t == c.call_end:
+                    if self.skip or self.state == "reasoning":
+                        self._text(ev, CALL_END)
+                elif t == self.c.ids[THINK]:
+                    if self.state == "content":
+                        self._text(ev, THINK)
+                continue  # the turn markers (the end, a role start) are not text
+            self._text(ev, self.det.add([t]))
         if final:
-            if self.state == "tool":  # cut off inside a tool block (length): the client gets the text
-                self.state = "content"
-                if not self.suppress:
-                    self._text(ev, CALL + self.c.decode(self.block, False))
+            cut = False
+            if self.state == "tool":
+                block, self.block, self.state = self.block, [], "content"
+                text = c.decode(block, False)
+                if _scan(text)[1] in ("preamble", "between"):
+                    self._block(ev, text, CALL + text)  # every invoke closed (no </ernie:tool_call>): the calls
+                else:
+                    if not self.suppress:
+                        _warn(f"the reply ended inside a tool call ({final}): it and {len(self.calls)} closed "
+                              "call(s) dropped")
+                    self.calls, cut = [], True
             self._text(ev, self.det.flush())
+            if self.broken and not cut:
+                self.calls = []
+                self._emit(ev, "content", "".join(p if isinstance(p, str) else p[0] for p in self.after))
+            else:
+                self._emit(ev, "content", "".join(p for p in self.after if isinstance(p, str)))
+            self.after = []
+            for call in self.calls:
+                if self.max_calls is not None and self.ncall >= self.max_calls:
+                    break
+                d = {"index": self.ncall, "id": call["id"], "type": "function", "function": dict(call["function"])}
+                ev.append(("tool_delta", d))
+                ev.append(("tool", call))
+                self.ncall += 1
+            self.calls = []
         return ev

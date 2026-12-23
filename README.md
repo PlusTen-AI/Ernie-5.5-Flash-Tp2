@@ -35,7 +35,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.4.26** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.4.27** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -51,8 +51,9 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 - **DSpark speculative decoding** with the draft Baidu bundles in the checkpoint (block 7), the verify length chosen
   per round, and copy drafts for replies that repeat text of their history (a file rewritten with one edit).
 - **1M context, agent-ready.** Up to 1,048,576 tokens a request from one KV pool (~6.7M tokens on the pair); prefix
-  reuse across turns, even when the client drops the last reply's reasoning; ERNIE's own chat template and output
-  parser (Baidu's files, unchanged), thinking with three effort levels, tool calls.
+  reuse across turns, even when the client drops the last reply's reasoning; ERNIE's own chat template
+  (Baidu's file, unchanged), replies read as Baidu's vLLM-ERNIE parser reads them, thinking with three effort levels,
+  tool calls (a call cut by `max_tokens`, or one that would run with a value cut, gives no calls).
 
 Left out: FlashIndexer head routing (approximate; off in Baidu's default serving) and vision (the Preview is text only).
 
@@ -121,7 +122,8 @@ checks: [docs/design.md](docs/design.md), the model's math: [docs/model.md](docs
 ## Credits
 
 ERNIE 5.5 Flash and its checkpoint are Baidu's. The chat template and output parser (`server/ernie_proto/`
-`encoding_ernie.py`, `decoding_ernie.py`) are copied unchanged from the checkpoint (Apache-2.0, Copyright 2026 Baidu);
+`encoding_ernie.py`, `decoding_ernie.py`) are copied unchanged from the checkpoint (Apache-2.0, Copyright 2026 Baidu;
+the server reads replies with a port of vLLM-ERNIE's `ernie5` parser, Apache-2.0, in `server/chat_model.py`);
 `tokens.py` follows its `tokenization_ernie.py`. The model's math is written from
 [vLLM-ERNIE](https://github.com/baidu/vLLM-ERNIE) (`4a971d3`, Apache-2.0) on vLLM 0.32.0, used as the reference only.
 

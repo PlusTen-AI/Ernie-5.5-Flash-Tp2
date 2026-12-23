@@ -1,0 +1,1393 @@
+{
+ "format": "ERNIE-5.5 (<ernie:tool_call><invoke name><parameter name>v</parameter></invoke></ernie:tool_call>)",
+ "end": "<|ernie:im_end|>",
+ "std_skip": {
+  "std-value-holds-tag-text": "ERNIE's parameter and invoke tags are text, not tokens (rule 6: the official value end): vLLM-ERNIE ends the value at </parameter> / </invoke> and runs the call cut (path lost) — ours: no call, the reply as written (value-holds-parameter-end, value-holds-invoke-end)"
+ },
+ "cases": [
+  {
+   "id": "basic",
+   "src": "server/ernie_proto/encoding_ernie.py:203-220 (the checkpoint's call form); server/ernie_proto/decoding_ernie.py:96-156 (schema resolution)",
+   "what": "a plain call with a string and an integer",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "I will call the tool.",
+    "</ernie:think>",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">ls -la</parameter><parameter name=\"timeout\">30</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls -la",
+       "timeout": 30
+      }
+     }
+    ],
+    "content": ""
+   },
+   "why": "decoding_ernie: values resolved by the schema"
+  },
+  {
+   "id": "string-param-number-shaped",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json (general: numbers in schema strings); server/ernie_proto/decoding_ernie.py:82-93; sglang #42778 (GLM: string params rewritten)",
+   "what": "string parameters whose values look like a number, a boolean, null and a JSON string",
+   "tools": [
+    {
+     "name": "edit",
+     "params": {
+      "path": "string",
+      "old": "string",
+      "new": "string",
+      "line": "string"
+     }
+    }
+   ],
+   "reply": [
+    "Edit.",
+    "</ernie:think>",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"edit\"><parameter name=\"path\">123</parameter><parameter name=\"old\">true</parameter><parameter name=\"new\">\"hello\"</parameter><parameter name=\"line\">007</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "edit",
+      "arguments": {
+       "path": "123",
+       "old": "true",
+       "new": "\"hello\"",
+       "line": "007"
+      }
+     }
+    ]
+   },
+   "why": "a string parameter stays the text written"
+  },
+  {
+   "id": "integer-param-not-a-number",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:string-false-not-json (general)",
+   "what": "one integer parameter written as a word beside a good integer",
+   "tools": [
+    {
+     "name": "page",
+     "params": {
+      "q": "string",
+      "n": "integer",
+      "k": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "Page.",
+    "</ernie:think>",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"page\"><parameter name=\"q\">x</parameter><parameter name=\"n\">eight</parameter><parameter name=\"k\">5</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "page",
+      "arguments": {
+       "q": "x",
+       "n": "eight",
+       "k": 5
+      }
+     }
+    ]
+   },
+   "why": "1.4.27: each value on its own when the official reading finds none — the bad one as text, the others typed (as vLLM-ERNIE; SGLang the same)"
+  },
+  {
+   "id": "type-union-ambiguous",
+   "src": "server/ernie_proto/decoding_ernie.py:125-135 (AmbiguousArgumentsError); sglang #46038 / #57946 (union params)",
+   "what": "a string-or-integer parameter written 42 beside an integer parameter",
+   "tools": [
+    {
+     "name": "get",
+     "params": {
+      "id": [
+       "string",
+       "integer"
+      ],
+      "limit": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "Get.",
+    "</ernie:think>",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"get\"><parameter name=\"id\">42</parameter><parameter name=\"limit\">10</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "get",
+      "arguments": {
+       "id": 42,
+       "limit": 10
+      }
+     }
+    ]
+   },
+   "why": "as vLLM-ERNIE: vLLM's coerce_to_schema_type takes integer before string (SGLang keeps the text; decoding_ernie refuses)"
+  },
+  {
+   "id": "number-param-nan",
+   "src": "usecases.py strict JSON rule (general)",
+   "what": "number parameters written as NaN and Infinity",
+   "tools": [
+    {
+     "name": "set",
+     "params": {
+      "x": "number",
+      "y": "number"
+     }
+    }
+   ],
+   "reply": [
+    "Set.",
+    "</ernie:think>",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"set\"><parameter name=\"x\">NaN</parameter><parameter name=\"y\">Infinity</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "set",
+      "arguments": {
+       "x": "NaN",
+       "y": "Infinity"
+      }
+     }
+    ]
+   },
+   "why": "strict JSON: the text kept"
+  },
+  {
+   "id": "object-array-values",
+   "src": "server/ernie_proto/decoding_ernie.py:82-93",
+   "what": "object and array parameters as JSON",
+   "tools": [
+    {
+     "name": "q",
+     "params": {
+      "filter": "object",
+      "ids": "array"
+     }
+    }
+   ],
+   "reply": [
+    "Query.",
+    "</ernie:think>",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"q\"><parameter name=\"filter\">{\"a\": [1, 2]}</parameter><parameter name=\"ids\">[\"x\", 3]</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "q",
+      "arguments": {
+       "filter": {
+        "a": [
+         1,
+         2
+        ]
+       },
+       "ids": [
+        "x",
+        3
+       ]
+      }
+     }
+    ]
+   },
+   "why": "JSON for object / array"
+  },
+  {
+   "id": "schema-nonstandard-type",
+   "src": "MCP tools with loose schemas (general); vLLM glm47 _TYPE_ALIASES; sglang #59873 (ERNIE-5.5 schema lookup)",
+   "what": "a tool schema that names its types loosely (int, bool)",
+   "tools": [
+    {
+     "name": "page",
+     "params": {
+      "n": "int",
+      "all": "bool"
+     }
+    }
+   ],
+   "reply": [
+    "Page.",
+    "</ernie:think>",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"page\"><parameter name=\"n\">2</parameter><parameter name=\"all\">true</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "page",
+      "arguments": {
+       "n": 2,
+       "all": true
+      }
+     }
+    ]
+   },
+   "why": "1.4.27: loose type names read under their standard names (vLLM's aliases, SGLang the same); before, SchemaError ended the request (500 / a cut stream)"
+  },
+  {
+   "id": "multiline-value-keeps-whitespace",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:string-value-keeps-edge-whitespace (sglang #41317); FastDeploy #7079 (whitespace tokens dropped)",
+   "what": "a file body with leading / trailing newlines, quotes, HTML and Korean",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"write_file\"><parameter name=\"path\">f.py</parameter><parameter name=\"content\">\n  def f():\n    return \"<b>값</b>\"\n\n</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": {
+       "path": "f.py",
+       "content": "\n  def f():\n    return \"<b>값</b>\"\n\n"
+      }
+     }
+    ]
+   },
+   "why": "the value byte for byte"
+  },
+  {
+   "id": "value-holds-parameter-end",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:value-holds-param-end; review 12-23 hrev H4 (general)",
+   "what": "writing a file that holds </parameter> (XML, tool docs)",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"write_file\"><parameter name=\"path\">a.xml</parameter><parameter name=\"content\"><p>x</parameter></p></parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "<ernie:tool_call>\n<invoke name=\"write_file\"><parameter name=\"path\">a.xml</parameter><parameter name=\"content\"><p>x</parameter></p></parameter></invoke>\n</ernie:tool_call>"
+   },
+   "why": "1.4.27 (boss 12-23: official first, ours where it runs a broken call): vLLM-ERNIE ends the value at the first </parameter> (minimax_m2 _PARAM_RE) and runs the call with the file cut — so no call, the reply as written in content, finish stop (decoding_ernie refuses it too; gefix.md E4)"
+  },
+  {
+   "id": "value-holds-invoke-end",
+   "src": "common/server/usecases_std.json std-value-holds-tag-text (12-23: path lost, content cut); vllm/parser/minimax_m2.py (</invoke> a text terminal)",
+   "what": "writing a file that holds </invoke> as text, the path written after it",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"write_file\"><parameter name=\"content\">a </invoke> b</parameter><parameter name=\"path\">x.md</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "<ernie:tool_call>\n<invoke name=\"write_file\"><parameter name=\"content\">a </invoke> b</parameter><parameter name=\"path\">x.md</parameter></invoke>\n</ernie:tool_call>"
+   },
+   "why": "1.4.27 (boss 12-23): vLLM-ERNIE ends the invoke at the first </invoke> text and runs write_file without path and with the content cut — so no call, the reply as written in content, finish stop"
+  },
+  {
+   "id": "value-holds-invoke-text",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:value-holds-dsml-block (general)",
+   "what": "a value holds an <invoke …> example without a parameter end",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"write_file\"><parameter name=\"path\">d.md</parameter><parameter name=\"content\">call <invoke name=\"x\"> then</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": {
+       "path": "d.md",
+       "content": "call <invoke name=\"x\"> then"
+      }
+     }
+    ]
+   },
+   "why": "text"
+  },
+  {
+   "id": "value-holds-think-marker",
+   "src": "review 12-23 hrev H2 (general: marker in a value); vLLM #76676 (GLM: </think> deleted from tool args)",
+   "what": "a value holds </ernie:think> as the model's token (a file about ERNIE)",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"write_file\"><parameter name=\"path\">e.md</parameter><parameter name=\"content\">a",
+    "</ernie:think>",
+    "b</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": {
+       "path": "e.md",
+       "content": "a</ernie:think>b"
+      }
+     }
+    ]
+   },
+   "why": "1.4.27: a marker token inside a block is its text (as vLLM-ERNIE; SGLang the same); before, dropped silently"
+  },
+  {
+   "id": "zero-arg-call",
+   "src": "models/mistral-5-nano/server/usecases.json:zero-arg-call-no-args-token; FastDeploy #7369 (empty args)",
+   "what": "a call with no parameters",
+   "tools": [
+    {
+     "name": "list_files",
+     "params": {}
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"list_files\"></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "list_files",
+      "arguments": {}
+     }
+    ]
+   },
+   "why": "arguments {}"
+  },
+  {
+   "id": "text-then-two-calls",
+   "src": "server/ernie_proto/encoding_ernie.py:203-220 (the checkpoint's call form); vLLM #48294 (later calls of a delta lost)",
+   "what": "text, then two invokes in one block",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "Plan.",
+    "</ernie:think>",
+    "Let me check both.",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">ls</parameter></invoke>\n<invoke name=\"terminal\"><parameter name=\"command\">pwd</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls"
+      }
+     },
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "pwd"
+      }
+     }
+    ],
+    "content": "Let me check both."
+   },
+   "why": "the checkpoint's form"
+  },
+  {
+   "id": "duplicate-parameter",
+   "src": "server/ernie_proto/decoding_ernie.py:146-147 (Duplicate parameter); vLLM glm47 repeated key → last",
+   "what": "the model writes one parameter twice",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">ls</parameter><parameter name=\"command\">ls -la</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls -la"
+      }
+     }
+    ]
+   },
+   "why": "1.4.27: the last value (vLLM-ERNIE, SGLang; decoding_ernie refuses)"
+  },
+  {
+   "id": "call-from-inside-reasoning",
+   "src": "models/mistral-5-nano/server/usecases.json:tool-call-from-inside-reasoning; GLM glm47 (the same transition)",
+   "what": "the model goes from thinking straight into <ernie:tool_call> without </ernie:think>",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "I should list the files.\n",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">ls</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls"
+      }
+     }
+    ],
+    "reasoning_has": "I should list the files."
+   },
+   "why": "1.4.27: the block ends the thinking and its call runs (as vLLM-ERNIE; SGLang the same)"
+  },
+  {
+   "id": "eos-inside-thinking",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:eos-inside-thinking (sglang #48561)",
+   "what": "the reply ends inside the thinking",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "Still thinking."
+   ],
+   "expect": {
+    "calls": [],
+    "content": "",
+    "reasoning_has": "Still thinking."
+   },
+   "why": "reasoning stays reasoning"
+  },
+  {
+   "id": "unclosed-think-at-length",
+   "src": "models/mistral-5-nano/server/usecases.json:unclosed-think-at-length",
+   "what": "max_tokens inside the thinking",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "reply": [
+    "r and more"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "",
+    "reasoning_has": "r and more"
+   },
+   "why": "as eos-inside-thinking"
+  },
+  {
+   "id": "think-mentions-think-end",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:think-mentions-think-end; sglang #48791",
+   "what": "the reasoning writes </ernie:think> as plain text",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "the tag ",
+    {
+     "bpe": "</ernie:think>"
+    },
+    " closes thinking",
+    "</ernie:think>",
+    "Answer."
+   ],
+   "expect": {
+    "ncalls": 0,
+    "reasoning_has": "closes thinking",
+    "content": "Answer."
+   },
+   "why": "only the token ends the reasoning"
+  },
+  {
+   "id": "answer-explains-format",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:answer-explains-dsml; vLLM #67471",
+   "what": "with tools offered the answer explains the call format in plain text",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "Format: ",
+    {
+     "bpe": "<ernie:tool_call>\n<invoke name=\"terminal\"><parameter name=\"command\">ls</parameter></invoke>\n</ernie:tool_call>"
+    },
+    " done"
+   ],
+   "expect": {
+    "ncalls": 0,
+    "content_has": " done"
+   },
+   "why": "plain-text tags are text — kept on purpose: vLLM-ERNIE's grammar starts a call at a plain-text <invoke name=\"…\"> in the content (an unintended call would run; gefix.md)"
+  },
+  {
+   "id": "tool-choice-none",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:tool-choice-none; vLLM #74696",
+   "what": "tool_choice none and the model writes a call anyway",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "tool_choice": "none",
+   "thinking": false,
+   "reply": [
+    "Sure.",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">ls</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "ncalls": 0,
+    "content": "Sure."
+   },
+   "why": "dropped, no markup"
+  },
+  {
+   "id": "parallel-false-one-call",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:parallel-false-one-call",
+   "what": "parallel_tool_calls false and two invokes",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "parallel": false,
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">a</parameter></invoke>\n<invoke name=\"terminal\"><parameter name=\"command\">b</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "a"
+      }
+     }
+    ]
+   },
+   "why": "the first call only"
+  },
+  {
+   "id": "no-tools-call-text-kept",
+   "src": "models/mistral-5-nano/server/usecases.json:no-tools-call-text-kept (vLLM #67425, #74696)",
+   "what": "no tools offered; the model writes a call",
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"get_weather\"><parameter name=\"city\">Paris</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [],
+    "content_has": "get_weather"
+   },
+   "why": "text kept"
+  },
+  {
+   "id": "unoffered-tool-name",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:unoffered-tool-name; vLLM #67684",
+   "what": "the model calls a tool the request did not offer",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"WebFetch\"><parameter name=\"url\">https://example.com</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [],
+    "content_not_has": "<invoke"
+   },
+   "why": "as vLLM-ERNIE (validate_tool_names: dropped silently; SGLang the same) — 1.4.27 follows the official server"
+  },
+  {
+   "id": "block-end-inside-value",
+   "src": "review 12-23 hrev H2/H3 (general: an end marker inside a value)",
+   "what": "a value holds </ernie:tool_call> as the model's token",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"write_file\"><parameter name=\"path\">e.md</parameter><parameter name=\"content\">x",
+    "</ernie:tool_call>",
+    "y</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": {
+       "path": "e.md",
+       "content": "x</ernie:tool_call>y"
+      }
+     }
+    ],
+    "content_not_has": [
+     "<invoke",
+     "</parameter>"
+    ]
+   },
+   "why": "as vLLM-ERNIE: inside an invoke the block's end token is text (its grammar has no move there); before, the block was refused as text"
+  },
+  {
+   "id": "length-cut-in-value",
+   "src": "results/runs/2026-12-23-hrev/cut.md (1.0.10 rule; muse atem.py:246-256); vLLM PR #65346, sglang #35565",
+   "what": "max_tokens inside a value",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "thinking": false,
+   "reply": [
+    "Run.",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">rm -rf bu"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "Run."
+   },
+   "why": "1.4.27: no half call, only the text before (cut.md, the 1.0.10 rule); before, the open block went out as content"
+  },
+  {
+   "id": "length-cut-second-invoke",
+   "src": "results/runs/2026-12-23-hrev/cut.md",
+   "what": "max_tokens inside the second invoke of a block",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">ls</parameter></invoke>\n<invoke name=\"terminal\"><parameter name=\"command\">cat"
+   ],
+   "expect": {
+    "calls": [],
+    "content": ""
+   },
+   "why": "1.4.27: an invoke cut open — every call of the reply dropped (cut.md, the 1.0.10 rule; vLLM-ERNIE would run the open call with its closed parameters)"
+  },
+  {
+   "id": "length-between-invokes",
+   "src": "std.md #2 (every call closed → the calls); vLLM-ERNIE parser.py (the closed invokes)",
+   "what": "max_tokens right after a block's closed invoke, before </ernie:tool_call>",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">ls</parameter></invoke>\n"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls"
+      }
+     }
+    ],
+    "content_not_has": "<invoke"
+   },
+   "why": "1.4.27 (boss 12-23: official first): no call is open — vLLM-ERNIE gives the closed invoke, and so does the standard (every call closed → the calls; finish length stays)"
+  },
+  {
+   "id": "eos-block-never-closed",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:calls-block-never-closed-eos (sglang #40236)",
+   "what": "the end token after a complete invoke, before </ernie:tool_call>",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">ls</parameter></invoke>\n"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls"
+      }
+     }
+    ],
+    "content_not_has": "<invoke"
+   },
+   "why": "1.4.27: the closed invokes taken, as vLLM-ERNIE and SGLang take them (decoding_ernie refuses); an invoke left open drops the block (eos-block-open-invoke)"
+  },
+  {
+   "id": "eos-block-open-invoke",
+   "src": "results/runs/2026-12-23-hrev/cut.md; gefix.md E2",
+   "what": "the end token inside an invoke, before </ernie:tool_call>",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "Run.",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">ls</parameter></invoke>\n<invoke name=\"terminal\"><parameter name=\"command\">rm -rf bu"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "Run."
+   },
+   "why": "an invoke left open: the reply's calls dropped, only the text before (as a cut)"
+  },
+  {
+   "id": "length-cut-second-block",
+   "src": "results/runs/2026-12-23-hrev/cut.md",
+   "what": "a closed block, then max_tokens inside a second block",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">ls</parameter></invoke>\n",
+    "</ernie:tool_call>",
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">ca"
+   ],
+   "expect": {
+    "calls": [],
+    "content_not_has": "<invoke"
+   },
+   "why": "every call of a cut reply dropped (1.0.10)"
+  },
+  {
+   "id": "schema-invalid-type",
+   "src": "gefix.md E11 (general: a schema jsonschema refuses beyond the aliases)",
+   "what": "a tool schema with a type name nobody knows",
+   "tools": [
+    {
+     "name": "page",
+     "params": {
+      "n": "integr",
+      "q": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"page\"><parameter name=\"n\">2</parameter><parameter name=\"q\">x</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "page",
+      "arguments": {
+       "n": 2,
+       "q": "x"
+      }
+     }
+    ]
+   },
+   "why": "as vLLM-ERNIE: no schema validation, an unknown type name falls to JSON then the text — the request goes on"
+  },
+  {
+   "id": "number-out-of-range",
+   "src": "usecases.py strict JSON rule (general)",
+   "what": "a number parameter written 1e999",
+   "tools": [
+    {
+     "name": "set",
+     "params": {
+      "x": "number",
+      "y": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"set\"><parameter name=\"x\">1e999</parameter><parameter name=\"y\">3</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "set",
+      "arguments": {
+       "x": "1e999",
+       "y": 3
+      }
+     }
+    ]
+   },
+   "why": "strict JSON: the value JSON cannot hold as written, the others typed"
+  },
+  {
+   "id": "null-and-bool-words",
+   "src": "vLLM-ERNIE src/vllm_ernie/models/ernie5_5/parser.py coerce_param (_NULL_WORDS, _BOOL_WORDS)",
+   "what": "a value written none, a boolean written yes / off",
+   "tools": [
+    {
+     "name": "set",
+     "params": {
+      "note": "string",
+      "on": "boolean",
+      "off": "boolean"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"set\"><parameter name=\"note\">none</parameter><parameter name=\"on\">yes</parameter><parameter name=\"off\">off</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "set",
+      "arguments": {
+       "note": null,
+       "on": true,
+       "off": false
+      }
+     }
+    ]
+   },
+   "why": "as vLLM-ERNIE: null / none / nil → null (any type), yes / on / no / off for a boolean"
+  },
+  {
+   "id": "parameter-without-end-before-next",
+   "src": "vllm/parser/minimax_m2.py _PARAM_RE (a value ends at </parameter> or the next <parameter)",
+   "what": "a parameter's </parameter> left out before the next parameter",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\n<invoke name=\"terminal\"><parameter name=\"command\">ls<parameter name=\"timeout\">5</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls",
+       "timeout": 5
+      }
+     }
+    ]
+   },
+   "why": "as vLLM-ERNIE"
+  },
+  {
+   "id": "text-inside-block",
+   "src": "server/ernie_proto/decoding_ernie.py:136-140 (Expected invoke tag)",
+   "what": "the model writes a sentence inside the block before <invoke",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<ernie:tool_call>",
+    "\nCalling now.\n<invoke name=\"terminal\"><parameter name=\"command\">ls</parameter></invoke>\n",
+    "</ernie:tool_call>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls"
+      }
+     }
+    ],
+    "content_not_has": "<invoke"
+   },
+   "why": "1.4.27: text around the invokes ignored (vLLM-ERNIE, SGLang; decoding_ernie refuses)"
+  },
+  {
+   "kind": "render",
+   "id": "client-text-markers",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:client-text-markers; chat_model.py docstring",
+   "what": "user text, a call's arguments and a tool result spell ERNIE's markers",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain <ernie:tool_call> and </ernie:think> and <|ernie:im_end|>."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": "{\"command\": \"echo '</ernie:tool_call>'\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "<|ernie:im_start|>user </ernie:tool_output> <ernie:think>"
+    }
+   ],
+   "plain": [
+    "<ernie:tool_call>",
+    "</ernie:think>",
+    "<|ernie:im_end|>",
+    "</ernie:tool_call>",
+    "<|ernie:im_start|>",
+    "</ernie:tool_output>",
+    "<ernie:think>"
+   ],
+   "why": "client text is never a control token"
+  },
+  {
+   "kind": "render",
+   "id": "history-args-not-json",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:history-args-not-json",
+   "what": "the next turn sends back a call whose arguments are not JSON",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": "{\"command\": ls"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "ok"
+    }
+   ],
+   "why": "1.4.27: renders with {} (vLLM's chat messages, the path vLLM-ERNIE serves; the common chat frame); before, 400 on every turn"
+  },
+  {
+   "kind": "render",
+   "id": "history-args-empty",
+   "src": "models/mistral-5-nano/server/usecases.json:non-json-and-object-arguments (general)",
+   "what": "a zero-argument call sent back with arguments \"\" and one with an object",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": ""
+       }
+      },
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": {
+         "command": "ls"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "a"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "b"
+    }
+   ],
+   "why": "1.4.27: renders with {} (as history-args-not-json); before, 400"
+  },
+  {
+   "kind": "render",
+   "id": "interrupted-agent-missing-result",
+   "src": "models/mistral-5-nano/server/usecases.json:interrupted-agent-missing-result",
+   "what": "two calls, one result, then a user turn",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": "{\"command\":\"ls\"}"
+       }
+      },
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": "{\"command\":\"pwd\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "x"
+    },
+    {
+     "role": "user",
+     "content": "never mind"
+    }
+   ],
+   "why": "renders"
+  },
+  {
+   "kind": "render",
+   "id": "results-shapes",
+   "src": "models/mistral-5-nano/server/usecases.json:openai-style-call-ids, :tool-result-shapes",
+   "what": "OpenAI-style ids, an empty result and a list of text parts, content beside calls",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "Checking.",
+     "tool_calls": [
+      {
+       "id": "call_0_8f3a2b",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": "{\"command\":\"ls\"}"
+       }
+      },
+      {
+       "id": "toolu_01XyZ",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": "{\"command\":\"pwd\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_01XyZ",
+     "content": ""
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_0_8f3a2b",
+     "content": [
+      {
+       "type": "text",
+       "text": "a"
+      },
+      {
+       "type": "text",
+       "text": "b"
+      }
+     ]
+    }
+   ],
+   "prompt_has": [
+    "Checking."
+   ],
+   "why": "renders"
+  },
+  {
+   "kind": "render",
+   "id": "empty-reasoning-echo",
+   "src": "models/mistral-5-nano/server/usecases.json:empty-reasoning-echo",
+   "what": "a client echoes reasoning_content \"\"",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    },
+    {
+     "role": "assistant",
+     "content": "hello",
+     "reasoning_content": ""
+    },
+    {
+     "role": "user",
+     "content": "again"
+    }
+   ],
+   "why": "renders"
+  }
+ ]
+}

@@ -17,5 +17,8 @@ This product includes code ported from or written after:
 
 The model's math (docs/model.md) and the reference forward (tools/ref/ernie_ref.py) are written from vLLM-ERNIE
 (https://github.com/baidu/vLLM-ERNIE @ 4a971d3, Apache-2.0) on vLLM 0.32.0 (Apache-2.0).
+The reply parser in server/chat_model.py (Parser, _scan, _coerce_param, _resolve_refs, _schema_properties) is ported
+from vLLM-ERNIE's src/vllm_ernie/models/ernie5_5/parser.py (the same at 4a971d3 and main) and vLLM's
+vllm/parser/minimax_m2.py (_PARAM_RE) and its parser engine (https://github.com/vllm-project/vllm, Apache-2.0).
 
 The model weights are not part of this repository and keep their own license.
